@@ -5,7 +5,7 @@ import qs.widgets
 
 ColumnLayout {
     id: root
-    spacing: 16
+    spacing: 10
 
     CategoryHeading {
         title: "Launcher"

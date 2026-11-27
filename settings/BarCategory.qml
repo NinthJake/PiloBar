@@ -5,7 +5,7 @@ import qs.widgets
 
 ColumnLayout {
     id: root
-    spacing: 16
+    spacing: 10
 
     CategoryHeading {
         title: "Bar"
@@ -61,11 +61,11 @@ ColumnLayout {
         }
 
         Text {
-            Layout.preferredWidth: 40
+            Layout.preferredWidth: 44
             horizontalAlignment: Text.AlignRight
             text: Settings.rounding + "px"
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 1
+            font.family: Theme.monoFontFamily
+            font.pixelSize: Theme.fontSizeSmall
             color: Theme.fg
         }
     }
@@ -111,11 +111,11 @@ ColumnLayout {
         }
 
         Text {
-            Layout.preferredWidth: 40
+            Layout.preferredWidth: 44
             horizontalAlignment: Text.AlignRight
             text: Math.round(Settings.opacity * 100) + "%"
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 1
+            font.family: Theme.monoFontFamily
+            font.pixelSize: Theme.fontSizeSmall
             color: Theme.fg
         }
     }
@@ -145,11 +145,11 @@ ColumnLayout {
         }
 
         Text {
-            Layout.preferredWidth: 40
+            Layout.preferredWidth: 44
             horizontalAlignment: Text.AlignRight
             text: (Math.round(Settings.autoHideDelay / 100) / 10) + "s"
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 1
+            font.family: Theme.monoFontFamily
+            font.pixelSize: Theme.fontSizeSmall
             color: Theme.fg
         }
     }

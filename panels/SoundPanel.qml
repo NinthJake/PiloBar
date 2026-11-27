@@ -19,21 +19,21 @@ PanelCard {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: 8
 
             Text {
                 text: "Sound"
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize
-                font.bold: true
+                font.pixelSize: Theme.fontSize + 1
+                font.weight: Font.Bold
                 color: Theme.fg
             }
 
             Text {
                 text: Audio.backendName
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 3
-                color: Theme.muted
+                font.pixelSize: Theme.fontSizeCaption
+                color: Theme.subtext
             }
         }
 
@@ -42,8 +42,8 @@ PanelCard {
             text: Audio.sinkName
             elide: Text.ElideRight
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 1
-            color: Theme.muted
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.subtext
         }
 
         RowLayout {
@@ -65,11 +65,11 @@ PanelCard {
             }
 
             Text {
-                Layout.preferredWidth: 36
+                Layout.preferredWidth: 40
                 horizontalAlignment: Text.AlignRight
                 text: Math.round(Audio.volume * 100) + "%"
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 1
+                font.family: Theme.monoFontFamily
+                font.pixelSize: Theme.fontSizeSmall
                 color: Theme.fg
             }
         }
@@ -82,8 +82,9 @@ PanelCard {
                 visible: root.sinks.length > 1
                 text: "Output"
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 2
-                color: Theme.muted
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Font.Medium
+                color: Theme.subtext
             }
 
             ListView {
@@ -111,7 +112,8 @@ PanelCard {
                         text: modelData.description.length > 0 ? modelData.description : modelData.id
                         elide: Text.ElideRight
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSize - 1
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.weight: sinkRow.modelData.isDefault ? Font.DemiBold : Font.Normal
                         color: sinkRow.modelData.isDefault ? Theme.teal : Theme.fg
                     }
 
@@ -131,8 +133,8 @@ PanelCard {
             text: Audio.lastError.length > 0 ? Audio.lastError : "No audio server found"
             wrapMode: Text.WordWrap
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 2
-            color: Audio.lastError.length > 0 ? Theme.error : Theme.muted
+            font.pixelSize: Theme.fontSizeSmall
+            color: Audio.lastError.length > 0 ? Theme.error : Theme.subtext
         }
     }
 }

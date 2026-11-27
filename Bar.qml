@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Wayland
@@ -20,13 +21,109 @@ PanelWindow {
     // edge. They are always drawn; `attachEdges` only squares the docked
     // corners that sit on a left/right screen edge. `overhang` is how far the
     // shape reaches past the body; `sideInset` keeps the outer islands clear of
-    // the window edge so a flare toward the screen edge is not clipped.
-    readonly property bool customShape: !bar.flush && (Settings.shape === "s-curve" || Settings.shape === "bevel")
+    // the screen edge so a flare toward the screen edge is not clipped.
     readonly property real shapeRadius: Math.min(Settings.rounding, Theme.barHeight / 2)
-    readonly property real overhang: !bar.customShape ? 0 : (Settings.shape === "bevel" ? Theme.barHeight : bar.shapeRadius)
-    readonly property real sideInset: (bar.islands && !Settings.attachEdges) ? bar.overhang : 0
+    readonly property real overhang: bar.flush ? 0
+        : (Settings.shape === "bevel" ? Theme.barHeight
+        : (Settings.shape === "s-curve" ? bar.shapeRadius : 0))
+
+    // Animated so a shape change glides the outer islands out of the way
+    // instead of jumping them sideways.
+    property real sideInset: (bar.islands && !Settings.attachEdges) ? bar.overhang : 0
+
+    Behavior on sideInset {
+        NumberAnimation {
+            duration: 340
+            easing.type: Easing.OutCubic
+        }
+    }
+
+    // Chrome morph state:
+    // - Flush <-> Centered uses the unified surface (`centeredBg`)
+    //   which contracts or expands across the screen width.
+    // - Flush <-> Islands (and Centered <-> Islands) uses the three physical
+    //   island shapes themselves! In Flush mode each of the 3 islands extends
+    //   all the way to the two seam points (`leftSeamX` and `rightSeamX`) with
+    //   0 corner radius, forming one solid bar. When switching to Islands, the
+    //   bar physically rips apart at the two seams (or sews back together when
+    //   combining into Flush), with viscous necking and elastic snap recoil!
+    property string prevChrome: Settings.chrome
+    property bool chromeAnimating: false
+    property bool splittingToIslands: false
+    property bool flushIslandsTransition: false
+
+    // 0.0 = fused together at the seams (Flush); 1.0 = ripped apart into
+    // content-sized islands (Islands / Centered).
+    property real ripProgress: Settings.chrome === "flush" ? 0.0 : 1.0
+
+    Behavior on ripProgress {
+        SequentialAnimation {
+            // Brief viscous resistance phase while the seam stretches taut,
+            // followed by an elastic snap when the seam rips (or sews shut)!
+            NumberAnimation {
+                duration: 460
+                easing.type: Easing.InOutBack
+                easing.overshoot: 1.15
+            }
+        }
+    }
+
+    readonly property int durChrome: 380
+    readonly property int easeChrome: Easing.OutBack
+    readonly property real overshootChrome: 0.85
+
+    Timer {
+        id: chromeAnimTimer
+        interval: 470
+        repeat: false
+        onTriggered: {
+            bar.chromeAnimating = false
+            bar.splittingToIslands = false
+            bar.flushIslandsTransition = false
+            bar.prevChrome = Settings.chrome
+        }
+    }
+
+    property real splitBounce: 1.0
+
+    SequentialAnimation {
+        id: splitPulse
+        NumberAnimation {
+            target: bar
+            property: "splitBounce"
+            from: 1.0
+            to: 0.94
+            duration: 95
+            easing.type: Easing.OutQuad
+        }
+        NumberAnimation {
+            target: bar
+            property: "splitBounce"
+            from: 0.94
+            to: 1.0
+            duration: 280
+            easing.type: Easing.OutBack
+            easing.overshoot: 1.4
+        }
+    }
+
+    Connections {
+        target: Settings
+        function onChromeChanged() {
+            const from = bar.prevChrome
+            const to = Settings.chrome
+            bar.splittingToIslands = (to === "islands")
+            bar.flushIslandsTransition = (from === "flush" && to === "islands") || (from === "islands" && to === "flush")
+            bar.chromeAnimating = true
+            splitPulse.restart()
+            chromeAnimTimer.restart()
+        }
+    }
 
     readonly property bool onTop: Settings.edge === "top"
+    readonly property int dockedOrigin: onTop ? Item.Top : Item.Bottom
+    readonly property int leftDockedOrigin: (onTop ? Item.TopLeft : Item.BottomLeft)
+    readonly property int rightDockedOrigin: (onTop ? Item.TopRight : Item.BottomRight)
 
     // Corner radius for a rounded corner. Corners that sit on a screen edge —
     // `docked` (top/bottom) or `side` (left/right) — stay square while the bar
@@ -34,6 +131,18 @@ PanelWindow {
     // touch no screen edge always round.
     function cornerRadius(docked, side) {
         return (!Settings.attachEdges || (!docked && !side)) ? Settings.rounding : 0
+    }
+
+    function capsuleCornerRadius(docked, side) {
+        return bar.flush ? 0 : bar.cornerRadius(docked, side)
+    }
+
+    // Effective radius for the three island blocks: scales with `ripProgress`
+    // so corners stay square while fused at the seams in Flush and round out
+    // as the bar rips apart into Islands.
+    function islandCornerRadius(docked, side) {
+        const t = Math.max(0, Math.min(1, bar.ripProgress))
+        return bar.cornerRadius(docked, side) * t
     }
 
     // ── auto-hide ───────────────────────────────────────────
@@ -226,56 +335,227 @@ PanelWindow {
     }
 
     // ── background ──────────────────────────────────────────
+    // Flush bottom/top 2px border rule. In Flush it spans the full width;
+    // when morphing to Centered or Islands it contracts inward and fades out.
     Rectangle {
-        id: bgRect
-        anchors.fill: parent
-        color: bar.flush ? Theme.withAlpha(Theme.bg, Settings.opacity) : "transparent"
+        id: flushRule
+        visible: bar.flush || (bar.chromeAnimating && bar.prevChrome === "flush")
+        opacity: bar.flush ? 1.0 : 0.0
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: bar.flush ? parent.width : (rightGroup.x + rightGroup.width - leftGroup.x)
+        anchors.bottom: bar.onTop ? parent.bottom : undefined
+        anchors.top: bar.onTop ? undefined : parent.top
+        height: 2
+        color: Theme.line
 
-        Rectangle {
-            visible: bar.flush
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: bar.onTop ? parent.bottom : undefined
-            anchors.top: bar.onTop ? undefined : parent.top
-            height: 2
-            color: Theme.line
+        Behavior on opacity {
+            NumberAnimation {
+                duration: 240
+                easing.type: Easing.OutCubic
+            }
+        }
+        Behavior on width {
+            NumberAnimation {
+                duration: bar.durChrome
+                easing.type: bar.easeChrome
+                easing.overshoot: bar.overshootChrome
+            }
         }
     }
 
-    // Centered chrome: one content-sized capsule behind the three groups,
-    // flush against the docked edge with the inner corners rounded. Custom
-    // shapes are drawn by `centeredShape`; this stays as the input-region
-    // geometry in that case.
-    Rectangle {
-        id: centeredBg
-        visible: bar.centered && !bar.customShape
-        anchors.verticalCenter: parent.verticalCenter
+    // Physical rip/sew geometry for Flush <-> Islands:
+    // Each island's inner edge is interpolated by `ripProgress` between the
+    // natural island boundary (1.0) and the midpoint seam where the islands
+    // meet in Flush mode (0.0). As `ripProgress` passes through 0..0.55, a
+    // stretching viscous "neck" (plus stitched threads) pulls tight at both
+    // seams before snapping apart!
+    readonly property real leftIslandBaseW: Math.min(leftRow.implicitWidth + (bar.islands ? 12 : 16), bar.maxSideWidth)
+    readonly property real centerIslandBaseW: centerRow.implicitWidth + (bar.islands ? 12 : 16)
+    readonly property real rightIslandBaseW: Math.min(rightRow.implicitWidth + (bar.islands ? 12 : 16), bar.maxSideWidth)
+
+    readonly property real centerIslandBaseX: Math.round((bar.effectiveWidth - bar.centerIslandBaseW) / 2)
+    readonly property real rightIslandBaseX: bar.effectiveWidth - bar.rightIslandBaseW - bar.sideInset
+
+    readonly property real leftSeamX: Math.round((bar.leftIslandBaseW + bar.centerIslandBaseX) / 2)
+    readonly property real rightSeamX: Math.round((bar.centerIslandBaseX + bar.centerIslandBaseW + bar.rightIslandBaseX) / 2)
+
+    // The three island fills are active whenever in Islands mode OR during a
+    // Flush <-> Islands rip/sew transition (including once settled in Flush if
+    // transitioning directly between Flush and Islands).
+    readonly property bool showIslandFills: bar.islands || bar.flushIslandsTransition
+    readonly property bool showUnifiedCapsule: (bar.flush || bar.centered || (bar.chromeAnimating && !bar.flushIslandsTransition)) && !bar.flushIslandsTransition
+
+    // Viscous tension necks + criss-cross sewing stitches at the two seam points.
+    // Visible during Flush <-> Islands while the two sides are ripping apart
+    // or sewing back together (`ripProgress` between 0 and 0.72).
+    readonly property real seamTension: Math.max(0, Math.min(1, 1.0 - (bar.ripProgress / 0.72)))
+    readonly property real leftRippedGap: Math.max(0, centerShape.x - (leftShape.x + leftShape.width))
+    readonly property real rightRippedGap: Math.max(0, rightShape.x - (centerShape.x + centerShape.width))
+
+    // Left seam concave liquid-tear meniscus + criss-cross sewing threads
+    Item {
+        id: leftSeamTendrils
+        visible: bar.flushIslandsTransition && bar.seamTension > 0.01 && bar.leftRippedGap > 0.5
+        x: leftShape.x + leftShape.width - 8
+        y: 0
+        width: bar.leftRippedGap + 16
         height: Theme.barHeight
-        x: leftGroup.x
-        width: Math.max(0, (rightGroup.x + rightGroup.width) - leftGroup.x)
-        topLeftRadius: bar.cornerRadius(bar.onTop, false)
-        topRightRadius: bar.cornerRadius(bar.onTop, false)
-        bottomLeftRadius: bar.cornerRadius(!bar.onTop, false)
-        bottomRightRadius: bar.cornerRadius(!bar.onTop, false)
-        color: Theme.withAlpha(Theme.bg, Settings.opacity)
+
+        readonly property real waist: Math.max(1.5, Theme.barHeight * Math.pow(bar.seamTension, 2.2))
+        readonly property real midX: width / 2
+        readonly property real midY: height / 2
+
+        // Concave hourglass meniscus that pinches down to a thin waist in the
+        // middle before snapping apart!
+        Shape {
+            anchors.fill: parent
+            preferredRendererType: Shape.CurveRenderer
+
+            ShapePath {
+                strokeWidth: -1
+                fillColor: Theme.withAlpha(Theme.bg, Settings.opacity)
+                PathSvg {
+                    path: {
+                        const W = leftSeamTendrils.width
+                        const H = leftSeamTendrils.height
+                        const mx = leftSeamTendrils.midX
+                        const my = leftSeamTendrils.midY
+                        const hw = leftSeamTendrils.waist / 2
+                        return "M 0 0 Q " + mx + " " + (my - hw) + " " + W + " 0"
+                             + " L " + W + " " + H
+                             + " Q " + mx + " " + (my + hw) + " 0 " + H + " Z"
+                    }
+                }
+            }
+        }
+
+        // Criss-crossing sewing threads across the seam that pull taut and snap
+        Shape {
+            anchors.fill: parent
+            preferredRendererType: Shape.CurveRenderer
+            opacity: bar.seamTension
+
+            ShapePath {
+                strokeWidth: 1.6
+                strokeColor: Theme.withAlpha(Theme.teal, 0.75)
+                fillColor: "transparent"
+                PathSvg {
+                    path: {
+                        const W = leftSeamTendrils.width
+                        const H = leftSeamTendrils.height
+                        return "M 2 5 L " + (W - 2) + " " + (H - 5)
+                             + " M 2 " + (H - 5) + " L " + (W - 2) + " 5"
+                             + " M 0 " + (H / 2) + " L " + W + " " + (H / 2)
+                    }
+                }
+            }
+        }
     }
 
-    // Centered chrome with a custom shape.
-    BarShape {
-        id: centeredShape
-        visible: bar.centered && bar.customShape
-        x: centeredBg.x
-        y: centeredBg.y
-        width: centeredBg.width
+    // Right seam concave liquid-tear meniscus + criss-cross sewing threads
+    Item {
+        id: rightSeamTendrils
+        visible: bar.flushIslandsTransition && bar.seamTension > 0.01 && bar.rightRippedGap > 0.5
+        x: centerShape.x + centerShape.width - 8
+        y: 0
+        width: bar.rightRippedGap + 16
         height: Theme.barHeight
-        shape: Settings.shape
+
+        readonly property real waist: Math.max(1.5, Theme.barHeight * Math.pow(bar.seamTension, 2.2))
+        readonly property real midX: width / 2
+        readonly property real midY: height / 2
+
+        Shape {
+            anchors.fill: parent
+            preferredRendererType: Shape.CurveRenderer
+
+            ShapePath {
+                strokeWidth: -1
+                fillColor: Theme.withAlpha(Theme.bg, Settings.opacity)
+                PathSvg {
+                    path: {
+                        const W = rightSeamTendrils.width
+                        const H = rightSeamTendrils.height
+                        const mx = rightSeamTendrils.midX
+                        const my = rightSeamTendrils.midY
+                        const hw = rightSeamTendrils.waist / 2
+                        return "M 0 0 Q " + mx + " " + (my - hw) + " " + W + " 0"
+                             + " L " + W + " " + H
+                             + " Q " + mx + " " + (my + hw) + " 0 " + H + " Z"
+                    }
+                }
+            }
+        }
+
+        Shape {
+            anchors.fill: parent
+            preferredRendererType: Shape.CurveRenderer
+            opacity: bar.seamTension
+
+            ShapePath {
+                strokeWidth: 1.6
+                strokeColor: Theme.withAlpha(Theme.teal, 0.75)
+                fillColor: "transparent"
+                PathSvg {
+                    path: {
+                        const W = rightSeamTendrils.width
+                        const H = rightSeamTendrils.height
+                        return "M 2 5 L " + (W - 2) + " " + (H - 5)
+                             + " M 2 " + (H - 5) + " L " + (W - 2) + " 5"
+                             + " M 0 " + (H / 2) + " L " + W + " " + (H / 2)
+                    }
+                }
+            }
+        }
+    }
+
+    // Unified bar surface for Flush and Centered chrome. In Flush it spans the
+    // full screen width (`0 .. effectiveWidth`); in Centered it wraps the three
+    // grouped sections (`leftGroup.x .. rightGroup.x + rightGroup.width`).
+    // It is one shape (not a rounded rectangle plus a shaped one), so changing
+    // Shape morphs this surface in place: `rounded` is the same silhouette with
+    // the cove/bevel flare collapsed to zero.
+    BarShape {
+        id: centeredBg
+        visible: bar.showUnifiedCapsule
+        opacity: (bar.flush || bar.centered) ? 1.0 : 0.0
+        anchors.verticalCenter: parent.verticalCenter
+        height: Theme.barHeight
+        x: bar.flush ? 0 : leftGroup.x
+        width: bar.flush ? bar.effectiveWidth : Math.max(0, (rightGroup.x + rightGroup.width) - leftGroup.x)
+        shape: bar.flush ? "rounded" : Settings.shape
+        radius: bar.flush ? 0 : bar.shapeRadius
         onTop: bar.onTop
-        radius: bar.shapeRadius
+        shapeLeftDocked: !bar.flush
+        shapeRightDocked: !bar.flush
+        topLeftRadius: bar.capsuleCornerRadius(bar.onTop, false)
+        topRightRadius: bar.capsuleCornerRadius(bar.onTop, false)
+        bottomLeftRadius: bar.capsuleCornerRadius(!bar.onTop, false)
+        bottomRightRadius: bar.capsuleCornerRadius(!bar.onTop, false)
         color: Theme.withAlpha(Theme.bg, Settings.opacity)
-        topLeftRadius: bar.shapeRadius
-        topRightRadius: bar.shapeRadius
-        bottomLeftRadius: bar.shapeRadius
-        bottomRightRadius: bar.shapeRadius
+
+        Behavior on x {
+            enabled: bar.chromeAnimating && !bar.splittingToIslands && !bar.flushIslandsTransition
+            NumberAnimation {
+                duration: bar.durChrome
+                easing.type: bar.easeChrome
+                easing.overshoot: bar.overshootChrome
+            }
+        }
+        Behavior on width {
+            enabled: bar.chromeAnimating && !bar.splittingToIslands && !bar.flushIslandsTransition
+            NumberAnimation {
+                duration: bar.durChrome
+                easing.type: bar.easeChrome
+                easing.overshoot: bar.overshootChrome
+            }
+        }
+        Behavior on opacity {
+            NumberAnimation {
+                duration: bar.splittingToIslands ? 140 : 260
+                easing.type: Easing.OutCubic
+            }
+        }
     }
 
     // In centered mode only the capsule is clickable; the empty sides pass
@@ -290,39 +570,54 @@ PanelWindow {
     }
 
     // ── left ────────────────────────────────────────────────
-    // Custom-shaped background for the left island (drawn behind the group, so
-    // it can flare past the group's bounds without being clipped by it).
+    // Left island background. During Flush <-> Islands its right edge stretches
+    // all the way to `leftSeamX` when `ripProgress == 0` and rips back to
+    // `leftGroup.width` as `ripProgress -> 1` with an OutBack spring snap.
     BarShape {
         id: leftShape
-        visible: bar.islands && bar.customShape
-        x: leftGroup.x
-        y: leftGroup.y
-        width: leftGroup.width
-        height: leftGroup.height
+        visible: bar.showIslandFills
+        transformOrigin: Settings.attachEdges ? bar.leftDockedOrigin : bar.dockedOrigin
+        scale: bar.splitBounce
+        anchors.verticalCenter: parent.verticalCenter
+        height: Theme.barHeight
+        x: leftGroup.x * Math.max(0, Math.min(1, bar.ripProgress))
+        width: Math.max(leftGroup.width * 0.9, leftGroup.width + (1.0 - bar.ripProgress) * Math.max(0, bar.leftSeamX - leftGroup.width))
         shape: Settings.shape
+        radius: bar.shapeRadius * Math.max(0, Math.min(1, bar.ripProgress))
         onTop: bar.onTop
-        radius: bar.shapeRadius
+        topLeftRadius: bar.islandCornerRadius(bar.onTop, true)
+        topRightRadius: bar.islandCornerRadius(bar.onTop, false)
+        bottomLeftRadius: bar.islandCornerRadius(!bar.onTop, true)
+        bottomRightRadius: bar.islandCornerRadius(!bar.onTop, false)
+        shapeLeftDocked: !Settings.attachEdges && bar.ripProgress > 0.05
+        shapeRightDocked: bar.ripProgress > 0.05
         color: Theme.withAlpha(Theme.bg, Settings.opacity)
-        topLeftRadius: bar.cornerRadius(bar.onTop, true)
-        topRightRadius: bar.cornerRadius(bar.onTop, false)
-        bottomLeftRadius: bar.cornerRadius(!bar.onTop, true)
-        bottomRightRadius: bar.cornerRadius(!bar.onTop, false)
-        shapeLeftDocked: !Settings.attachEdges
-        shapeRightDocked: true
     }
 
     Rectangle {
         id: leftGroup
         x: bar.centered ? (centerGroup.x - width - 4) : bar.sideInset
         anchors.verticalCenter: parent.verticalCenter
-        width: bar.centered ? (leftRow.implicitWidth + 16) : Math.min(leftRow.implicitWidth + (bar.islands ? 12 : 16), bar.maxSideWidth)
+        width: bar.centered ? (leftRow.implicitWidth + 16) : bar.leftIslandBaseW
         height: Theme.barHeight
-        topLeftRadius: bar.cornerRadius(bar.onTop, true)
-        topRightRadius: bar.cornerRadius(bar.onTop, false)
-        bottomLeftRadius: bar.cornerRadius(!bar.onTop, true)
-        bottomRightRadius: bar.cornerRadius(!bar.onTop, false)
-        color: (bar.islands && !bar.customShape) ? Theme.withAlpha(Theme.bg, Settings.opacity) : "transparent"
+        transformOrigin: (!bar.centered && Settings.attachEdges) ? bar.leftDockedOrigin : bar.dockedOrigin
+        scale: bar.splitBounce
+        color: "transparent"
         clip: true
+
+        Behavior on x {
+            NumberAnimation {
+                duration: bar.durChrome
+                easing.type: bar.easeChrome
+                easing.overshoot: bar.overshootChrome
+            }
+        }
+        Behavior on width {
+            NumberAnimation {
+                duration: 240
+                easing.type: Easing.OutCubic
+            }
+        }
 
         Row {
             id: leftRow
@@ -344,34 +639,47 @@ PanelWindow {
     }
 
     // ── center ──────────────────────────────────────────────
+    // Center island background. When `ripProgress == 0` (Flush), it spans from
+    // `leftSeamX` to `rightSeamX`, fusing seamlessly with the left and right
+    // islands. As `ripProgress -> 1`, both edges rip inward toward the center
+    // workspace group and snap with an elastic rebound.
     BarShape {
         id: centerShape
-        visible: bar.islands && bar.customShape
-        x: centerGroup.x
-        y: centerGroup.y
-        width: centerGroup.width
-        height: centerGroup.height
+        visible: bar.showIslandFills
+        transformOrigin: bar.dockedOrigin
+        scale: bar.splitBounce
+        anchors.verticalCenter: parent.verticalCenter
+        height: Theme.barHeight
+        x: Math.min(centerGroup.x + 6, centerGroup.x - (1.0 - bar.ripProgress) * Math.max(0, centerGroup.x - bar.leftSeamX))
+        width: Math.max(centerGroup.width * 0.9, (centerGroup.x + centerGroup.width + (1.0 - bar.ripProgress) * Math.max(0, bar.rightSeamX - (centerGroup.x + centerGroup.width))) - x)
         shape: Settings.shape
+        radius: bar.shapeRadius * Math.max(0, Math.min(1, bar.ripProgress))
         onTop: bar.onTop
-        radius: bar.shapeRadius
+        topLeftRadius: bar.islandCornerRadius(bar.onTop, false)
+        topRightRadius: bar.islandCornerRadius(bar.onTop, false)
+        bottomLeftRadius: bar.islandCornerRadius(!bar.onTop, false)
+        bottomRightRadius: bar.islandCornerRadius(!bar.onTop, false)
+        shapeLeftDocked: bar.ripProgress > 0.05
+        shapeRightDocked: bar.ripProgress > 0.05
         color: Theme.withAlpha(Theme.bg, Settings.opacity)
-        topLeftRadius: bar.cornerRadius(bar.onTop, false)
-        topRightRadius: bar.cornerRadius(bar.onTop, false)
-        bottomLeftRadius: bar.cornerRadius(!bar.onTop, false)
-        bottomRightRadius: bar.cornerRadius(!bar.onTop, false)
     }
 
     Rectangle {
         id: centerGroup
         x: Math.round((parent.width - width) / 2)
         anchors.verticalCenter: parent.verticalCenter
-        width: centerRow.implicitWidth + (bar.islands ? 12 : 16)
+        width: bar.centerIslandBaseW
         height: Theme.barHeight
-        topLeftRadius: bar.cornerRadius(bar.onTop, false)
-        topRightRadius: bar.cornerRadius(bar.onTop, false)
-        bottomLeftRadius: bar.cornerRadius(!bar.onTop, false)
-        bottomRightRadius: bar.cornerRadius(!bar.onTop, false)
-        color: (bar.islands && !bar.customShape) ? Theme.withAlpha(Theme.bg, Settings.opacity) : "transparent"
+        transformOrigin: bar.dockedOrigin
+        scale: bar.splitBounce
+        color: "transparent"
+
+        Behavior on width {
+            NumberAnimation {
+                duration: 240
+                easing.type: Easing.OutCubic
+            }
+        }
 
         Row {
             id: centerRow
@@ -389,37 +697,53 @@ PanelWindow {
     }
 
     // ── right ───────────────────────────────────────────────
+    // Right island background. Its left edge reaches `rightSeamX` when
+    // `ripProgress == 0` and rips outward to `rightGroup.x` as `ripProgress -> 1`.
     BarShape {
         id: rightShape
-        visible: bar.islands && bar.customShape
-        x: rightGroup.x
-        y: rightGroup.y
-        width: rightGroup.width
-        height: rightGroup.height
+        visible: bar.showIslandFills
+        transformOrigin: Settings.attachEdges ? bar.rightDockedOrigin : bar.dockedOrigin
+        scale: bar.splitBounce
+        anchors.verticalCenter: parent.verticalCenter
+        height: Theme.barHeight
+        x: Math.min(rightGroup.x + 6, rightGroup.x - (1.0 - bar.ripProgress) * Math.max(0, rightGroup.x - bar.rightSeamX))
+        width: Math.max(rightGroup.width * 0.9, (bar.effectiveWidth - (bar.sideInset * Math.max(0, Math.min(1, bar.ripProgress)))) - x)
         shape: Settings.shape
+        radius: bar.shapeRadius * Math.max(0, Math.min(1, bar.ripProgress))
         onTop: bar.onTop
-        radius: bar.shapeRadius
+        topLeftRadius: bar.islandCornerRadius(bar.onTop, false)
+        topRightRadius: bar.islandCornerRadius(bar.onTop, true)
+        bottomLeftRadius: bar.islandCornerRadius(!bar.onTop, false)
+        bottomRightRadius: bar.islandCornerRadius(!bar.onTop, true)
+        shapeLeftDocked: bar.ripProgress > 0.05
+        shapeRightDocked: !Settings.attachEdges && bar.ripProgress > 0.05
         color: Theme.withAlpha(Theme.bg, Settings.opacity)
-        topLeftRadius: bar.cornerRadius(bar.onTop, false)
-        topRightRadius: bar.cornerRadius(bar.onTop, true)
-        bottomLeftRadius: bar.cornerRadius(!bar.onTop, false)
-        bottomRightRadius: bar.cornerRadius(!bar.onTop, true)
-        shapeLeftDocked: true
-        shapeRightDocked: !Settings.attachEdges
     }
 
     Rectangle {
         id: rightGroup
         x: bar.centered ? (centerGroup.x + centerGroup.width + 4) : (parent.width - width - bar.sideInset)
         anchors.verticalCenter: parent.verticalCenter
-        width: bar.centered ? (rightRow.implicitWidth + 16) : Math.min(rightRow.implicitWidth + (bar.islands ? 12 : 16), bar.maxSideWidth)
+        width: bar.centered ? (rightRow.implicitWidth + 16) : bar.rightIslandBaseW
         height: Theme.barHeight
-        topLeftRadius: bar.cornerRadius(bar.onTop, false)
-        topRightRadius: bar.cornerRadius(bar.onTop, true)
-        bottomLeftRadius: bar.cornerRadius(!bar.onTop, false)
-        bottomRightRadius: bar.cornerRadius(!bar.onTop, true)
-        color: (bar.islands && !bar.customShape) ? Theme.withAlpha(Theme.bg, Settings.opacity) : "transparent"
+        transformOrigin: (!bar.centered && Settings.attachEdges) ? bar.rightDockedOrigin : bar.dockedOrigin
+        scale: bar.splitBounce
+        color: "transparent"
         clip: true
+
+        Behavior on x {
+            NumberAnimation {
+                duration: bar.durChrome
+                easing.type: bar.easeChrome
+                easing.overshoot: bar.overshootChrome
+            }
+        }
+        Behavior on width {
+            NumberAnimation {
+                duration: 240
+                easing.type: Easing.OutCubic
+            }
+        }
 
         Row {
             id: rightRow
@@ -447,7 +771,7 @@ PanelWindow {
     PanelWindow {
         id: popupOverlay
         screen: bar.screen
-        visible: Panels.ownerScreen === bar.screen && Panels.active !== "" && (Panels.active !== "launcher" || Panels.launcherAnchored)
+        visible: Panels.displayedScreen === bar.screen && Panels.displayed !== "" && (Panels.displayed !== "launcher" || Panels.launcherAnchored)
         color: "transparent"
         exclusiveZone: -1
         focusable: true
@@ -479,7 +803,8 @@ PanelWindow {
 
         CalendarPanel {
             id: calendarPanel
-            visible: Panels.isOpen("calendar", bar.screen)
+            visible: Panels.isDisplayed("calendar", bar.screen)
+            open: Panels.isOpen("calendar", bar.screen)
             width: calendarPanel.implicitWidth
             height: calendarPanel.implicitHeight
             x: bar.panelX(width)
@@ -488,7 +813,8 @@ PanelWindow {
 
         NetworkPanel {
             id: networkPanel
-            visible: Panels.isOpen("network", bar.screen)
+            visible: Panels.isDisplayed("network", bar.screen)
+            open: Panels.isOpen("network", bar.screen)
             width: 340
             height: networkPanel.implicitHeight
             x: bar.panelX(width)
@@ -497,7 +823,8 @@ PanelWindow {
 
         SoundPanel {
             id: soundPanel
-            visible: Panels.isOpen("sound", bar.screen)
+            visible: Panels.isDisplayed("sound", bar.screen)
+            open: Panels.isOpen("sound", bar.screen)
             width: 380
             height: soundPanel.implicitHeight
             x: bar.panelX(width)
@@ -506,7 +833,8 @@ PanelWindow {
 
         WindowsMenu {
             id: windowsMenu
-            visible: Panels.isOpen("windows", bar.screen)
+            visible: Panels.isDisplayed("windows", bar.screen)
+            open: Panels.isOpen("windows", bar.screen)
             width: 320
             height: windowsMenu.implicitHeight
             x: bar.panelX(width)
@@ -516,7 +844,9 @@ PanelWindow {
         // Anchored launcher, opened by the bar icon.
         AppLauncher {
             id: anchoredLauncher
-            visible: Panels.isOpen("launcher", bar.screen) && Panels.launcherAnchored
+            visible: Panels.isDisplayed("launcher", bar.screen) && Panels.launcherAnchored
+            open: Panels.isOpen("launcher", bar.screen) && Panels.launcherAnchored
+            centered: false
             width: 460
             height: 520
             x: bar.panelX(width)
@@ -528,7 +858,7 @@ PanelWindow {
     PanelWindow {
         id: launcherWindow
         screen: bar.screen
-        visible: Panels.isOpen("launcher", bar.screen) && !Panels.launcherAnchored
+        visible: Panels.isDisplayed("launcher", bar.screen) && !Panels.launcherAnchored
         color: "transparent"
         exclusiveZone: -1
         focusable: true
@@ -552,7 +882,9 @@ PanelWindow {
         // Centered launcher, opened by Super / IPC.
         AppLauncher {
             id: launcher
-            visible: Panels.isOpen("launcher", bar.screen) && !Panels.launcherAnchored
+            visible: Panels.isDisplayed("launcher", bar.screen) && !Panels.launcherAnchored
+            open: Panels.isOpen("launcher", bar.screen) && !Panels.launcherAnchored
+            centered: true
             anchors.centerIn: parent
             width: Math.min(680, parent.width - 40)
             height: Math.min(560, parent.height - 40)
@@ -586,6 +918,7 @@ PanelWindow {
         }
 
         Rectangle {
+            id: identifyCard
             anchors.centerIn: parent
             width: 260
             height: 180
@@ -593,17 +926,33 @@ PanelWindow {
             color: Theme.withAlpha(Theme.bg, 0.94)
             border.width: 2
             border.color: Theme.teal
+            scale: Displays.identifyActive ? 1.0 : 0.85
+            opacity: Displays.identifyActive ? 1.0 : 0.0
+
+            Behavior on scale {
+                NumberAnimation {
+                    duration: 210
+                    easing.type: Easing.OutBack
+                    easing.overshoot: 1.15
+                }
+            }
+            Behavior on opacity {
+                NumberAnimation {
+                    duration: 150
+                    easing.type: Easing.OutCubic
+                }
+            }
 
             ColumnLayout {
                 anchors.centerIn: parent
-                spacing: 2
+                spacing: 4
 
                 Text {
                     Layout.alignment: Qt.AlignHCenter
                     text: bar.identifyId > 0 ? String(bar.identifyId) : "?"
-                    font.family: Theme.fontFamily
+                    font.family: Theme.monoFontFamily
                     font.pixelSize: 72
-                    font.bold: true
+                    font.weight: Font.Bold
                     color: Theme.teal
                 }
 
@@ -612,15 +961,16 @@ PanelWindow {
                     text: bar.identifyName
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontSize + 2
+                    font.weight: Font.DemiBold
                     color: Theme.fg
                 }
 
                 Text {
                     Layout.alignment: Qt.AlignHCenter
                     text: bar.identifyResolution
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 1
-                    color: Theme.muted
+                    font.family: Theme.monoFontFamily
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.subtext
                 }
             }
         }
@@ -667,3 +1017,4 @@ PanelWindow {
         BarSpacer {}
     }
 }
+

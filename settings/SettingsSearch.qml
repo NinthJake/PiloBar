@@ -64,7 +64,7 @@ ColumnLayout {
         return out
     }
 
-    spacing: 12
+    spacing: 10
 
     CategoryHeading {
         title: "Search"
@@ -77,7 +77,7 @@ ColumnLayout {
         text: "No settings match."
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fontSize
-        color: Theme.muted
+        color: Theme.subtext
     }
 
     Repeater {
@@ -88,29 +88,32 @@ ColumnLayout {
             required property var modelData
 
             Layout.fillWidth: true
-            implicitHeight: 40
-            radius: 6
-            color: resultMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.2) : "transparent"
+            implicitHeight: 44
+            radius: 8
+            color: resultMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.22) : Theme.withAlpha(Theme.line, 0.25)
+            border.width: 1
+            border.color: resultMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.5) : Theme.withAlpha(Theme.line, 0.65)
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 10
-                anchors.rightMargin: 10
-                spacing: 8
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
+                spacing: 10
 
                 Text {
                     Layout.fillWidth: true
                     text: resultRow.modelData.label
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontSize
+                    font.weight: Font.Medium
                     color: Theme.fg
                 }
 
                 Text {
                     text: root.categoryLabel(resultRow.modelData.category)
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 1
-                    color: Theme.muted
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.subtext
                 }
             }
 

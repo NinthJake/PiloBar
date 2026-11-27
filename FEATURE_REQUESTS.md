@@ -14,7 +14,7 @@ Gruvbox/Frost/Everforest/Rosé Pine/Catppuccin/Dracula/Material/Nord),
 `Theme.qml` resolving
 it, a persisted `Settings.theme`, and the **Theming** category picker.
 Dolphin/KDE shipped: `KdeTheme.qml` generates and applies a KDE colour scheme;
-foot shipped too. Notifications no longer depend on pibble:
+foot and kitty shipped too. Notifications no longer depend on pibble:
 `Notifications.qml` is pilo's own daemon and follows `Theme`. Hyprland's look
 and feel is no longer Pilo's job: HyprMod owns `hyprland-gui.lua`, and Theming
 links to it. **Remaining:** pibble's remaining surfaces, and the Dynamic/Custom
@@ -53,9 +53,10 @@ means the files app (Dolphin) and other KDE apps — with one persisted choice.
   - **pibble** — set pibble's theme so its surfaces follow.
   - **Dolphin / KDE apps** — write a KDE colour scheme and update the active
     `kdeglobals` colours so Dolphin follows (see below).
-  - ~~Optionally other apps (foot, btop, GTK/Qt) through per-app templates, the
-    way matugen already does for Hyprland and waybar.~~ foot is done
-    (`FootTheme.qml` + `foot.ini` include). btop / GTK / Qt still open.
+  - ~~Optionally other apps (foot, kitty, btop, GTK/Qt) through per-app
+    templates, the way matugen already does for Hyprland and waybar.~~ foot and
+    kitty are done (`FootTheme.qml` + each terminal's include). btop / GTK / Qt
+    still open.
 
 ### Theme sources
 
@@ -102,8 +103,8 @@ untouched. The generated schemes are per-theme files under
 ### Applying and persisting
 
 - ~~Persist the selected theme in pilo's `Settings.qml`.~~ (done)
-- On change: bar palette instantly (done); KDE and foot (done); tell pibble
-  (remaining). Hyprland is intentionally untouched.
+- On change: bar palette instantly (done); KDE, foot and kitty (done); tell
+  pibble (remaining). Hyprland is intentionally untouched.
 - On login: the bar re-applies the persisted theme (done).
 
 ### Technical notes

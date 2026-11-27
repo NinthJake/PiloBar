@@ -11,8 +11,39 @@ Rectangle {
 
     required property var notification
     property int timeoutMs: 0
+    property bool closing: false
+    property string closeMode: ""
 
     signal expired()
+
+    function dismissAnimated() {
+        if (root.closing)
+            return
+        root.closing = true
+        root.closeMode = "dismiss"
+        life.stop()
+        enter.stop()
+        exit.start()
+    }
+
+    function expireAnimated() {
+        if (root.closing)
+            return
+        root.closing = true
+        root.closeMode = "expire"
+        life.stop()
+        enter.stop()
+        exit.start()
+    }
+
+    function invokeDefaultAnimated() {
+        if (root.closing)
+            return
+        if (root.defaultAction)
+            root.defaultAction.invoke()
+        else
+            root.dismissAnimated()
+    }
 
     readonly property color accent: {
         if (root.notification.urgency === NotificationUrgency.Critical)
@@ -63,8 +94,10 @@ Rectangle {
     border.color: Theme.withAlpha(root.accent, root.notification.urgency === NotificationUrgency.Critical ? 0.75 : 0.35)
     clip: true
 
-    // Fade in without relying on the compositor's slow layer fade.
+    // Grow + fade in without relying on the compositor's slow layer fade.
+    transformOrigin: Settings.edge === "top" ? Item.TopRight : Item.BottomRight
     opacity: 0
+    scale: 0.88
     Component.onCompleted: enter.start()
 
     ParallelAnimation {
@@ -74,15 +107,48 @@ Rectangle {
             property: "opacity"
             from: 0
             to: 1
-            duration: Theme.durMed
-            easing.type: Theme.ease
+            duration: 160
+            easing.type: Easing.OutCubic
+        }
+        NumberAnimation {
+            target: root
+            property: "scale"
+            from: 0.88
+            to: 1.0
+            duration: 220
+            easing.type: Easing.OutBack
+            easing.overshoot: 1.15
+        }
+    }
+
+    ParallelAnimation {
+        id: exit
+        NumberAnimation {
+            target: root
+            property: "opacity"
+            to: 0
+            duration: 120
+            easing.type: Easing.OutQuad
+        }
+        NumberAnimation {
+            target: root
+            property: "scale"
+            to: 0.88
+            duration: 130
+            easing.type: Easing.InCubic
+        }
+        onFinished: {
+            if (root.closeMode === "expire")
+                root.expired()
+            else if (root.notification)
+                root.notification.dismiss()
         }
     }
 
     HoverHandler {
         id: hover
         onHoveredChanged: {
-            if (!life.running && !life.pausedByHover)
+            if (root.closing || (!life.running && !life.pausedByHover))
                 return
             if (hovered) {
                 life.pausedByHover = true
@@ -101,7 +167,7 @@ Rectangle {
         running: root.timeoutMs > 0
         repeat: false
         property bool pausedByHover: false
-        onTriggered: root.expired()
+        onTriggered: root.expireAnimated()
     }
 
     // Accent rail. Critical notifications are visibly louder.
@@ -120,11 +186,9 @@ Rectangle {
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         onClicked: (mouse) => {
             if (mouse.button === Qt.RightButton) {
-                root.notification.dismiss()
-            } else if (root.defaultAction) {
-                root.defaultAction.invoke()
+                root.dismissAnimated()
             } else {
-                root.notification.dismiss()
+                root.invokeDefaultAnimated()
             }
         }
     }
@@ -157,7 +221,7 @@ Rectangle {
                     anchors.centerIn: parent
                     visible: root.iconSource.length === 0
                     text: Theme.glyphNotifications
-                    font.family: Theme.fontFamily
+                    font.family: Theme.iconFontFamily
                     font.pixelSize: 16
                     color: root.accent
                 }
@@ -186,8 +250,8 @@ Rectangle {
                     text: root.notification.appName.length > 0 ? root.notification.appName : "Notification"
                     elide: Text.ElideRight
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 2
-                    font.bold: true
+                    font.pixelSize: Theme.fontSizeCaption
+                    font.weight: Font.Bold
                     color: root.accent
                 }
 
@@ -200,7 +264,7 @@ Rectangle {
                     elide: Text.ElideRight
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontSize
-                    font.bold: true
+                    font.weight: Font.Bold
                     color: Theme.fg
                 }
             }
@@ -212,16 +276,16 @@ Rectangle {
                 Text {
                     anchors.centerIn: parent
                     text: Theme.glyphClose
-                    font.family: Theme.fontFamily
+                    font.family: Theme.iconFontFamily
                     font.pixelSize: 12
-                    color: closeMouse.containsMouse ? Theme.error : Theme.muted
+                    color: closeMouse.containsMouse ? Theme.error : Theme.subtext
                 }
 
                 MouseArea {
                     id: closeMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    onClicked: root.notification.dismiss()
+                    onClicked: root.dismissAnimated()
                 }
             }
         }
@@ -234,9 +298,10 @@ Rectangle {
             wrapMode: Text.WordWrap
             maximumLineCount: 4
             elide: Text.ElideRight
+            lineHeight: 1.2
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 1
-            color: Theme.muted
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.subtext
         }
 
         Rectangle {
@@ -284,7 +349,8 @@ Rectangle {
                         anchors.centerIn: parent
                         text: actionChip.modelData.text
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSize - 2
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.weight: Font.Medium
                         color: Theme.fg
                     }
 

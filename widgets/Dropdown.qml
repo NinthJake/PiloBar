@@ -15,8 +15,8 @@ Item {
 
     signal selected(string key)
 
-    implicitWidth: 132
-    implicitHeight: 30
+    implicitWidth: 140
+    implicitHeight: 32
 
     readonly property var current: {
         for (let i = 0; i < options.length; i++) {
@@ -29,10 +29,10 @@ Item {
     Rectangle {
         id: field
         anchors.fill: parent
-        radius: 5
-        color: Theme.withAlpha(Theme.line, 0.5)
+        radius: 6
+        color: Theme.withAlpha(Theme.line, 0.55)
         border.width: 1
-        border.color: popup.visible ? Theme.steel : (fieldMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.6) : "transparent")
+        border.color: popup.visible ? Theme.steel : (fieldMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.6) : Theme.withAlpha(Theme.line, 0.85))
 
         Behavior on border.color {
             ColorAnimation { duration: Theme.durFast }
@@ -40,24 +40,25 @@ Item {
 
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 7
-            spacing: 4
+            anchors.leftMargin: 10
+            anchors.rightMargin: 9
+            spacing: 6
 
             Text {
                 Layout.fillWidth: true
                 text: root.current ? root.current.label : root.placeholder
                 elide: Text.ElideRight
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 1
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Font.Medium
                 color: Theme.fg
             }
 
             Text {
                 text: Theme.glyphChevronDown
-                font.family: Theme.fontFamily
+                font.family: Theme.iconFontFamily
                 font.pixelSize: 11
-                color: Theme.muted
+                color: Theme.subtext
             }
         }
 
@@ -77,8 +78,47 @@ Item {
         padding: 4
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
+        enter: Transition {
+            ParallelAnimation {
+                NumberAnimation {
+                    property: "opacity"
+                    from: 0.0
+                    to: 1.0
+                    duration: 130
+                    easing.type: Easing.OutCubic
+                }
+                NumberAnimation {
+                    property: "scale"
+                    from: 0.92
+                    to: 1.0
+                    duration: 160
+                    easing.type: Easing.OutBack
+                    easing.overshoot: 1.1
+                }
+            }
+        }
+
+        exit: Transition {
+            ParallelAnimation {
+                NumberAnimation {
+                    property: "opacity"
+                    from: 1.0
+                    to: 0.0
+                    duration: 100
+                    easing.type: Easing.OutQuad
+                }
+                NumberAnimation {
+                    property: "scale"
+                    from: 1.0
+                    to: 0.94
+                    duration: 100
+                    easing.type: Easing.InCubic
+                }
+            }
+        }
+
         background: Rectangle {
-            radius: 6
+            radius: 7
             color: Theme.withAlpha(Theme.bg, 0.98)
             border.width: 1
             border.color: Theme.line
@@ -95,20 +135,21 @@ Item {
                 readonly property bool isCurrent: modelData.key === root.value
 
                 width: ListView.view.width
-                height: 28
-                radius: 4
-                color: isCurrent ? Theme.withAlpha(Theme.teal, 0.85) : (itemMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.22) : "transparent")
+                height: 30
+                radius: 5
+                color: isCurrent ? Theme.withAlpha(Theme.teal, 0.88) : (itemMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.22) : "transparent")
 
                 Text {
                     anchors.left: parent.left
-                    anchors.leftMargin: 8
+                    anchors.leftMargin: 10
                     anchors.right: parent.right
-                    anchors.rightMargin: 8
+                    anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
                     text: modelData.label
                     elide: Text.ElideRight
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 1
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: isCurrent ? Font.DemiBold : Font.Normal
                     color: isCurrent ? Theme.bg : Theme.fg
                 }
 

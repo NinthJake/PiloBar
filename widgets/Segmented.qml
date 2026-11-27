@@ -10,19 +10,21 @@ Item {
 
     signal selected(string key)
 
-    implicitWidth: row.implicitWidth + 4
-    implicitHeight: 28
+    implicitWidth: row.implicitWidth + 6
+    implicitHeight: 30
 
     Rectangle {
         anchors.fill: parent
-        radius: 6
-        color: Theme.withAlpha(Theme.line, 0.6)
+        radius: 7
+        color: Theme.withAlpha(Theme.line, 0.65)
+        border.width: 1
+        border.color: Theme.withAlpha(Theme.line, 0.9)
     }
 
     RowLayout {
         id: row
         anchors.fill: parent
-        anchors.margins: 2
+        anchors.margins: 3
         spacing: 2
 
         Repeater {
@@ -34,9 +36,9 @@ Item {
                 readonly property bool selected: root.value === modelData.key
 
                 Layout.fillHeight: true
-                Layout.preferredWidth: label.implicitWidth + 14
-                radius: 4
-                color: selected ? Theme.withAlpha(Theme.teal, 0.9) : (chipMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.25) : "transparent")
+                Layout.preferredWidth: label.implicitWidth + 18
+                radius: 5
+                color: selected ? Theme.withAlpha(Theme.teal, 0.92) : (chipMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.25) : "transparent")
                 Behavior on color {
                     ColorAnimation { duration: Theme.durFast }
                 }
@@ -46,7 +48,8 @@ Item {
                     anchors.centerIn: parent
                     text: chip.modelData.label
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 1
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: chip.selected ? Font.DemiBold : Font.Medium
                     color: chip.selected ? Theme.bg : Theme.fg
                 }
 

@@ -30,7 +30,7 @@ Item {
         text: ClockFormat.barText(clock.date)
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fontSize
-        font.bold: true
+        font.weight: Font.DemiBold
         color: Theme.teal
     }
 

@@ -102,9 +102,9 @@ PanelCard {
                 Text {
                     anchors.centerIn: parent
                     text: Theme.glyphLeft
-                    font.family: Theme.fontFamily
+                    font.family: Theme.iconFontFamily
                     font.pixelSize: 13
-                    color: prevMouse.containsMouse ? Theme.teal : Theme.muted
+                    color: prevMouse.containsMouse ? Theme.teal : Theme.subtext
                 }
 
                 MouseArea {
@@ -120,8 +120,8 @@ PanelCard {
                 horizontalAlignment: Text.AlignHCenter
                 text: Qt.formatDateTime(root.cursor, "MMMM yyyy")
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize
-                font.bold: true
+                font.pixelSize: Theme.fontSize + 1
+                font.weight: Font.Bold
                 color: Theme.fg
             }
 
@@ -132,9 +132,9 @@ PanelCard {
                 Text {
                     anchors.centerIn: parent
                     text: Theme.glyphRight
-                    font.family: Theme.fontFamily
+                    font.family: Theme.iconFontFamily
                     font.pixelSize: 13
-                    color: nextMouse.containsMouse ? Theme.teal : Theme.muted
+                    color: nextMouse.containsMouse ? Theme.teal : Theme.subtext
                 }
 
                 MouseArea {
@@ -166,8 +166,9 @@ PanelCard {
                     horizontalAlignment: Text.AlignHCenter
                     text: modelData
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 2
-                    color: Theme.muted
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: Font.Medium
+                    color: Theme.subtext
                 }
             }
         }
@@ -190,8 +191,8 @@ PanelCard {
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                     text: weekRow.modelData.week
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 3
+                    font.family: Theme.monoFontFamily
+                    font.pixelSize: Theme.fontSizeCaption
                     color: Theme.muted
                 }
 
@@ -220,10 +221,10 @@ PanelCard {
                             anchors.centerIn: parent
                             visible: modelData !== null
                             text: modelData !== null ? modelData.getDate() : ""
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize - 1
+                            font.family: Theme.monoFontFamily
+                            font.pixelSize: Theme.fontSizeSmall
                             color: parent.isToday ? Theme.teal : (parent.isHoliday ? Theme.warning : Theme.fg)
-                            font.bold: parent.isToday || parent.isHoliday
+                            font.weight: (parent.isToday || parent.isHoliday) ? Font.Bold : Font.Normal
                         }
 
                         Rectangle {
@@ -261,7 +262,8 @@ PanelCard {
                 text: root.footerText
                 elide: Text.ElideRight
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 2
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Font.Medium
                 color: Theme.warning
             }
         }

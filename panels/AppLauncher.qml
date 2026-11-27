@@ -15,6 +15,8 @@ Item {
     property var fileResults: []
     property string confirm: ""
     property bool locateAvailable: false
+    property bool open: true
+    property bool centered: false
 
     readonly property var apps: DesktopEntries.applications.values
 
@@ -192,6 +194,8 @@ Item {
 
     PanelCard {
         anchors.fill: parent
+        open: root.open
+        transformOriginEdge: root.centered ? Item.Center : (Settings.edge === "top" ? Item.Top : Item.Bottom)
 
         ColumnLayout {
             anchors.fill: parent
@@ -202,20 +206,22 @@ Item {
             Rectangle {
                 Layout.fillWidth: true
                 implicitHeight: 42
-                radius: 6
-                color: Theme.withAlpha(Theme.line, 0.5)
+                radius: 7
+                color: Theme.withAlpha(Theme.line, 0.55)
+                border.width: 1
+                border.color: search.activeFocus ? Theme.withAlpha(Theme.steel, 0.5) : Theme.withAlpha(Theme.line, 0.85)
 
                 RowLayout {
                     anchors.fill: parent
                     anchors.leftMargin: 12
                     anchors.rightMargin: 10
-                    spacing: 8
+                    spacing: 10
 
                     Text {
                         text: Theme.glyphSearch
-                        font.family: Theme.fontFamily
+                        font.family: Theme.iconFontFamily
                         font.pixelSize: 14
-                        color: Theme.muted
+                        color: Theme.subtext
                     }
 
                     TextInput {
@@ -233,10 +239,10 @@ Item {
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             visible: search.text.length === 0
-                            text: root.mode === "files" ? "Search files" : "Search applications"
+                            text: root.mode === "files" ? "Search files…" : "Search applications…"
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontSize + 1
-                            color: Theme.muted
+                            color: Theme.subtext
                         }
 
                         Keys.onDownPressed: root.move(1)
@@ -248,9 +254,9 @@ Item {
                     Text {
                         visible: search.text.length > 0
                         text: Theme.glyphClose
-                        font.family: Theme.fontFamily
+                        font.family: Theme.iconFontFamily
                         font.pixelSize: 13
-                        color: clearMouse.containsMouse ? Theme.teal : Theme.muted
+                        color: clearMouse.containsMouse ? Theme.teal : Theme.subtext
 
                         MouseArea {
                             id: clearMouse
@@ -287,7 +293,7 @@ Item {
                     visible: root.mode === "files" && !root.locateAvailable
                     text: "plocate not installed"
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 2
+                    font.pixelSize: Theme.fontSizeSmall
                     color: Theme.warning
                 }
 
@@ -295,8 +301,8 @@ Item {
                     visible: root.mode === "apps"
                     text: root.results.length + " apps"
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 2
-                    color: Theme.muted
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.subtext
                 }
 
                 // Sorting on the right.
@@ -329,7 +335,7 @@ Item {
                     readonly property bool selected: index === root.currentIndex
 
                     width: ListView.view.width
-                    height: 44
+                    height: 46
                     radius: 6
                     color: selected ? Theme.withAlpha(Theme.steel, 0.3) : (rowMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.15) : "transparent")
                     Behavior on color {
@@ -340,7 +346,7 @@ Item {
                         anchors.fill: parent
                         anchors.leftMargin: 10
                         anchors.rightMargin: 10
-                        spacing: 10
+                        spacing: 12
 
                         IconImage {
                             visible: row.modelData.kind === "app"
@@ -355,14 +361,14 @@ Item {
                             Layout.preferredWidth: 26
                             horizontalAlignment: Text.AlignHCenter
                             text: Theme.glyphFile
-                            font.family: Theme.fontFamily
+                            font.family: Theme.iconFontFamily
                             font.pixelSize: 16
-                            color: Theme.muted
+                            color: Theme.subtext
                         }
 
                         ColumnLayout {
                             Layout.fillWidth: true
-                            spacing: 0
+                            spacing: 2
 
                             Text {
                                 Layout.fillWidth: true
@@ -370,6 +376,7 @@ Item {
                                 elide: Text.ElideRight
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontSize
+                                font.weight: Font.Medium
                                 color: Theme.fg
                             }
 
@@ -378,8 +385,8 @@ Item {
                                 text: row.modelData.kind === "app" ? (row.modelData.entry.genericName || row.modelData.entry.comment || "") : row.modelData.path
                                 elide: Text.ElideMiddle
                                 font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSize - 2
-                                color: Theme.muted
+                                font.pixelSize: Theme.fontSizeSmall
+                                color: Theme.subtext
                             }
                         }
                     }
@@ -402,7 +409,7 @@ Item {
                 RowLayout {
                     anchors.fill: parent
                     visible: root.confirm.length === 0
-                    spacing: 4
+                    spacing: 6
 
                     ActionButton {
                         glyph: Theme.glyphShutdown
@@ -440,6 +447,7 @@ Item {
                         text: "Confirm " + root.confirm + "?"
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSize
+                        font.weight: Font.Medium
                         color: Theme.fg
                     }
 

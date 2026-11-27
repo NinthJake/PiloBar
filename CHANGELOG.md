@@ -9,6 +9,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Shape morph animation** — changing **Shape** between **Rounded**,
+  **S-curve**, and **Bevel** now morphs the bar's silhouette instead of snapping.
+  `widgets/BarShape.qml` samples every silhouette into a 42-vertex polygon with
+  an identical segment structure and interpolates vertex-for-vertex over 340 ms
+  (`InOutCubic`), so the flat edge grows into a cove, a cove straightens into a
+  bevel and vice versa. The bar surfaces (flush/centered block and the three
+  islands) are now a single `BarShape` each — Rounded included — so nothing has
+  to crossfade, and corner radii/rounding changes glide with them.
+- **Bar chrome morph & split animations** — switching **Chrome** among **Flush**,
+  **Centered**, and **Islands** in `Bar.qml` now plays physical transitions:
+  **Flush ↔ Centered** smoothly contracts/expands the bar surface between full
+  screen width and the centered capsule while sliding the left and right widget
+  groups inward/outward with an `OutBack` spring overshoot and morphing the
+  corner radii and bottom border rule; **Centered ↔ Islands** splits the unified
+  capsule into three islands that shoot out to the screen edges (or snap back
+  together into the center); **Flush ↔ Islands** physically rips the bar apart
+  at two midpoint seams (`leftSeamX` / `rightSeamX`) — the three islands themselves
+  extend across the full width in Flush mode and tear back to their content bounds
+  with an `InOutBack` elastic recoil, pulling a concave liquid hourglass meniscus
+  and criss-cross sewing threads (`leftSeamTendrils` / `rightSeamTendrils`) taut
+  across the tearing gap before snapping (and reversing to sew the seams shut when
+  combining back into Flush). The squash pulse scales from the docked screen edge
+  (`transformOrigin`), so the bar stays attached to the monitor instead of
+  opening a 1px gap at the top.
+- **Window & panel grow/shrink animations** — Hyprland desktop windows (`lookandfeel.lua` + `hyprland.lua`) now spawn with a snappy spring-overshoot scale animation (`popin 78%` with custom `popOut` bezier `{0.16, 1.08, 0.30, 1.0}`) and shrink away cleanly on close (`popin 82%` with `smoothOut` bezier), paired with fluid window moves (`fluidMove`) and smooth fades (`smoothFade`). In Pilo, all panels (`PanelCard.qml` / `Panels.qml`), the centered and anchored `AppLauncher`, `NotificationCard` toasts, `Dropdown` popups, and the display `Identify` overlay now grow into existence with a subtle `OutBack` spring overshoot and shrink+fade out on close before unmapping.
 - **Disable displays from Settings** — each display card has an **Enabled**
   switch. Disabling writes `disabled = true` through `hl.monitor`/`hyprctl eval`,
   hides that output from the arrangement canvas, keeps its card so it can be
@@ -64,6 +89,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in `[colors-dark]`. The 16-colour ANSI palette maps the bar tokens (black=line,
   red=error, green=plus, yellow=warning, blue=steel, magenta=accent, cyan=a
   lightened steel, white=fg), with selection and cursor on the accent.
+- **kitty terminal themes with the bar** — `FootTheme.qml` now also writes
+  `~/.config/kitty/colors.conf` and sends running kitty instances `SIGUSR1` to
+  reload. `kitty.conf` includes that file and mirrors foot's non-colour setup:
+  FiraCode Nerd Font 14, 10k scrollback, beam cursor with 500 ms blink, 0.85
+  background opacity, Wayland background blur, no window decorations, and
+  right-click clipboard paste.
 - **Settings app** — a standalone `FloatingWindow` (`SettingsWindow.qml`),
   opened from the gear or `qs -c pilo ipc call pilo toggle settings`. A
   searchable category sidebar holds **Bar**, **Displays**, **Widgets**,
@@ -127,6 +158,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Typography and Settings window layout** — UI prose across the bar, panels,
+  notifications, and Settings window now uses a proportional sans-serif
+  (`Adwaita Sans` via `Theme.fontFamily`), while numeric readouts, workspace
+  numbers, and icons keep monospace (`FiraCode Nerd Font` via
+  `Theme.monoFontFamily` / `Theme.iconFontFamily`). A new derived
+  `Theme.subtext` token (blended from each theme's `fg` and `muted`) improves
+  secondary-text contrast without altering any theme palette. In
+  `SettingsWindow.qml`, `SettingRow` is now a surface card with breathing room,
+  clearer hierarchy, and refined control styling (`ActionButton`, `Segmented`,
+  `Dropdown`, `TextField`, `Pills`).
 - **Hyprland look and feel moved to HyprMod** — the inner/outer gap, border
   size, window rounding, and blur controls are gone from **Theming**, along
   with their `Settings.hypr*` keys and the `HyprTheme.qml` singleton. Pilo no
@@ -162,6 +203,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The bar's drawn surface now lines up with its widgets again: `BarShape` builds
+  its outline with one bar-height of padding on each side (so a flare is never
+  clipped) and the drawing item is offset back by that padding. Without the
+  offset the whole surface sat one bar height (32px) to the right, so a Centered
+  bar's launcher icon hung outside the capsule and the right end overhung it.
+- Rounded chrome is rounded on both sides again. The right edge of the shared
+  outline fell through to a straight segment instead of the corner arc, which
+  chamfered the Centered bar's bottom-right corner (and the same corner of the
+  outer islands).
+- Running-app custom icons now match beyond the exact window class. Matching
+  also accepts reverse-DNS filenames, desktop-entry ids/icons, and wrapper
+  aliases, so `org.mozilla.firefox.svg` applies to the `firefox` window and the
+  renamed `discord.svg` applies to Discord/Vesktop (`vesktop`,
+  `com.discordapp.Discord`, PTB, and Canary). Firefox and Discord now show the
+  bundled white icons instead of falling back to their colourful system icons.
 - Dolphin and other KDE apps now follow the bar's theme without Plasma.
   `KdeTheme` falls back to `scripts/kde-apply-colorscheme.sh` when
   `plasma-apply-colorscheme` is absent (it ships with `plasma-workspace`),

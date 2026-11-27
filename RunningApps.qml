@@ -19,6 +19,16 @@ Singleton {
     readonly property string iconsDir: Qt.resolvedUrl("assets/icons").toString().replace("file://", "")
     property var customIcons: []
 
+    // Window classes do not always equal icon filenames. Keep the common
+    // aliases here; normal matching also tolerates reverse-DNS prefixes and
+    // desktop-entry ids/icons.
+    readonly property var iconAliases: ({
+        "vesktop": "discord",
+        "com.discordapp.discord": "discord",
+        "discord-ptb": "discord",
+        "discord-canary": "discord"
+    })
+
     Process {
         id: iconsProc
         command: ["sh", "-c", "ls -1 '" + root.iconsDir + "' 2>/dev/null"]
@@ -76,21 +86,78 @@ Singleton {
             clientsProc.running = true
     }
 
-    // Resolve an app's icon: a custom asset if one exists for the class, else
-    // the desktop-entry icon, else a generic fallback.
+    function lastSegment(value) {
+        const s = String(value || "").toLowerCase()
+        // `.desktop` is a file suffix, not an app-id segment; treating it as
+        // "desktop" would match every other desktop entry.
+        if (s.endsWith(".desktop"))
+            return s.substring(0, s.length - 8)
+        const dot = s.lastIndexOf(".")
+        return dot !== -1 ? s.substring(dot + 1) : s
+    }
+
+    function addIconCandidate(list, value) {
+        const s = String(value || "").toLowerCase().trim()
+        if (s.length === 0)
+            return
+        if (list.indexOf(s) === -1)
+            list.push(s)
+        // A path's last dot segment is the file extension, not an icon name.
+        if (s.indexOf("/") === -1) {
+            const last = root.lastSegment(s)
+            if (last !== s && list.indexOf(last) === -1)
+                list.push(last)
+            if (s.endsWith(".desktop")) {
+                const id = s.substring(0, s.length - 8)
+                if (list.indexOf(id) === -1)
+                    list.push(id)
+            }
+        }
+    }
+
+    function iconCandidates(key, entry) {
+        let names = []
+        root.addIconCandidate(names, key)
+        if (entry) {
+            root.addIconCandidate(names, entry.id)
+            root.addIconCandidate(names, entry.icon)
+        }
+        // Apply explicit aliases to each candidate and its last dotted segment.
+        const aliases = root.iconAliases
+        const base = names.slice()
+        for (let i = 0; i < base.length; i++) {
+            const alias = aliases[base[i]] || aliases[root.lastSegment(base[i])]
+            if (alias)
+                root.addIconCandidate(names, alias)
+        }
+        return names
+    }
+
+    function customIconMatches(name, candidates) {
+        const c = String(name || "").toLowerCase()
+        const cLast = root.lastSegment(c)
+        for (let i = 0; i < candidates.length; i++) {
+            const candidate = candidates[i]
+            if (c === candidate || c === root.lastSegment(candidate)
+                    || cLast === candidate || cLast === root.lastSegment(candidate))
+                return true
+        }
+        return false
+    }
+
+    // Resolve an app's icon: a custom asset if one exists for the class, a
+    // desktop-entry id/icon, or a filename alias, else the desktop-entry icon,
+    // else a generic fallback.
     function iconFor(key, entry) {
-        const keyLc = key.toLowerCase()
-        const dot = keyLc.lastIndexOf(".")
-        const last = dot !== -1 ? keyLc.substring(dot + 1) : keyLc
+        const candidates = root.iconCandidates(key, entry)
         const custom = root.customIcons
         for (let i = 0; i < custom.length; i++) {
-            const c = custom[i].toLowerCase()
-            if (c === keyLc || c === last)
+            if (root.customIconMatches(custom[i], candidates))
                 return Qt.resolvedUrl("assets/icons/" + custom[i] + ".svg").toString()
         }
         if (entry && entry.icon && entry.icon.length > 0)
             return Quickshell.iconPath(entry.icon, "application-x-executable")
-        return Quickshell.iconPath(keyLc, "application-x-executable")
+        return Quickshell.iconPath(String(key).toLowerCase(), "application-x-executable")
     }
 
     function monitorName(id) {

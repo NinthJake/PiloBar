@@ -27,7 +27,7 @@ Item {
     Text {
         anchors.centerIn: parent
         text: root.glyph
-        font.family: Theme.fontFamily
+        font.family: Theme.iconFontFamily
         font.pixelSize: 12
         color: (root.enabled && mouse.containsMouse) ? root.hoverColor : root.baseColor
     }

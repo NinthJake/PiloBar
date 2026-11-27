@@ -21,10 +21,10 @@ Flow {
             required property var modelData
             readonly property bool selected: root.value === modelData.key
 
-            width: pillLabel.implicitWidth + 14
+            width: pillLabel.implicitWidth + 16
             height: 26
             radius: height / 2
-            color: pill.selected ? Theme.withAlpha(Theme.teal, 0.9) : (pillMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.25) : Theme.withAlpha(Theme.line, 0.55))
+            color: pill.selected ? Theme.withAlpha(Theme.teal, 0.92) : (pillMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.25) : Theme.withAlpha(Theme.line, 0.6))
 
             Behavior on color {
                 ColorAnimation { duration: Theme.durFast }
@@ -35,7 +35,8 @@ Flow {
                 anchors.centerIn: parent
                 text: pill.modelData.label
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 1
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: pill.selected ? Font.DemiBold : Font.Medium
                 color: pill.selected ? Theme.bg : Theme.fg
             }
 

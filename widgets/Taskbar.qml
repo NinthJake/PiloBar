@@ -104,8 +104,9 @@ Item {
             Text {
                 anchors.centerIn: parent
                 text: "+" + root.hiddenCount
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 1
+                font.family: Theme.monoFontFamily
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Font.Medium
                 color: overflowMouse.containsMouse ? Theme.teal : Theme.fg
             }
 

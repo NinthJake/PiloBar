@@ -68,8 +68,8 @@ ColumnLayout {
                             Layout.fillWidth: true
                             text: card.modelData.name
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize
-                            font.bold: true
+                            font.pixelSize: Theme.fontSize + 1
+                            font.weight: Font.Bold
                             color: card.modelData.fg
                         }
 
@@ -113,7 +113,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                         text: card.modelData.id === "vague" ? "Default" : " "
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSize - 3
+                        font.pixelSize: Theme.fontSizeCaption
                         color: card.modelData.muted
                     }
                 }
@@ -133,8 +133,8 @@ ColumnLayout {
         text: "The choice is saved to the settings file and restored on login."
         wrapMode: Text.WordWrap
         font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontSize - 2
-        color: Theme.muted
+        font.pixelSize: Theme.fontSizeSmall
+        color: Theme.subtext
     }
 
     CategoryHeading {

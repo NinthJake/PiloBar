@@ -11,24 +11,29 @@ Rectangle {
 
     signal triggered()
 
-    implicitWidth: content.implicitWidth + 20
+    implicitWidth: content.implicitWidth + 24
     implicitHeight: 32
     radius: 6
     opacity: root.enabled ? 1 : 0.4
-    color: mouse.containsMouse ? Theme.withAlpha(root.danger ? Theme.error : Theme.steel, 0.25) : "transparent"
+    color: mouse.containsMouse ? Theme.withAlpha(root.danger ? Theme.error : Theme.steel, 0.25) : Theme.withAlpha(Theme.line, 0.45)
+    border.width: 1
+    border.color: mouse.containsMouse ? Theme.withAlpha(root.danger ? Theme.error : Theme.steel, 0.45) : Theme.withAlpha(Theme.line, 0.8)
     Behavior on color {
+        ColorAnimation { duration: Theme.durFast }
+    }
+    Behavior on border.color {
         ColorAnimation { duration: Theme.durFast }
     }
 
     RowLayout {
         id: content
         anchors.centerIn: parent
-        spacing: 6
+        spacing: 7
 
         Text {
             visible: root.glyph.length > 0
             text: root.glyph
-            font.family: Theme.fontFamily
+            font.family: Theme.iconFontFamily
             font.pixelSize: 13
             color: root.danger ? Theme.error : Theme.fg
         }
@@ -36,7 +41,8 @@ Rectangle {
         Text {
             text: root.label
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 1
+            font.pixelSize: Theme.fontSizeSmall
+            font.weight: Font.Medium
             color: root.danger ? Theme.error : Theme.fg
         }
     }

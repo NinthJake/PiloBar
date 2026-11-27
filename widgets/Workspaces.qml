@@ -69,8 +69,9 @@ Item {
                 Text {
                     anchors.centerIn: parent
                     text: cell.wsId
-                    font.family: Theme.fontFamily
+                    font.family: Theme.monoFontFamily
                     font.pixelSize: Theme.fontSize
+                    font.weight: cell.isActive ? Font.Bold : Font.Medium
                     color: cell.isActive ? Theme.teal : (cell.isUrgent ? Theme.error : (cell.isOccupied ? Theme.fg : Theme.muted))
                     Behavior on color {
                         ColorAnimation { duration: Theme.durFast }

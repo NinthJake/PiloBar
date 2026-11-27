@@ -23,8 +23,9 @@ Rectangle {
         width: Math.min(implicitWidth, root.maxWidth - 20)
         text: root.text
         wrapMode: Text.WordWrap
+        lineHeight: 1.25
         color: Theme.fg
         font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontSize - 2
+        font.pixelSize: Theme.fontSizeSmall
     }
 }

@@ -189,8 +189,8 @@ Item {
                             Layout.fillWidth: true
                             text: sectionDelegate.modelData.label
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize
-                            font.bold: true
+                            font.pixelSize: Theme.fontSize + 1
+                            font.weight: Font.Bold
                             color: Theme.fg
                         }
 
@@ -206,18 +206,18 @@ Item {
                         Layout.fillWidth: true
                         Layout.preferredWidth: 0
                         Layout.minimumWidth: 0
-                        implicitHeight: Math.max(listColumn.implicitHeight + 8, 44)
-                        radius: 6
-                        color: root.hoverSection === sectionDelegate.sectionKey ? Theme.withAlpha(Theme.steel, 0.12) : Theme.withAlpha(Theme.line, 0.22)
-                        border.width: root.hoverSection === sectionDelegate.sectionKey ? 1 : 0
-                        border.color: Theme.steel
+                        implicitHeight: Math.max(listColumn.implicitHeight + 12, 48)
+                        radius: 8
+                        color: root.hoverSection === sectionDelegate.sectionKey ? Theme.withAlpha(Theme.steel, 0.14) : Theme.withAlpha(Theme.line, 0.25)
+                        border.width: 1
+                        border.color: root.hoverSection === sectionDelegate.sectionKey ? Theme.steel : Theme.withAlpha(Theme.line, 0.65)
 
                         ColumnLayout {
                             id: listColumn
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.top: parent.top
-                            anchors.margins: 4
+                            anchors.margins: 6
                             spacing: 4
 
                             Repeater {
@@ -269,7 +269,8 @@ Item {
                                             text: BarWidgets.label(widgetRow.key)
                                             elide: Text.ElideRight
                                             font.family: Theme.fontFamily
-                                            font.pixelSize: Theme.fontSize - 1
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: Font.Medium
                                             color: Theme.fg
                                         }
 
@@ -300,8 +301,8 @@ Item {
                             visible: sectionDelegate.count === 0 && !root.dragActive
                             text: "Drop here"
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize - 2
-                            color: Theme.muted
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: Theme.subtext
                         }
                     }
                 }
@@ -322,8 +323,8 @@ Item {
                     Layout.fillWidth: true
                     text: "Available widgets"
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize
-                    font.bold: true
+                    font.pixelSize: Theme.fontSize + 1
+                    font.weight: Font.Bold
                     color: Theme.fg
                 }
 
@@ -336,18 +337,18 @@ Item {
 
             Rectangle {
                 Layout.fillWidth: true
-                implicitHeight: paletteFlow.implicitHeight + 16
-                radius: 6
-                color: root.paletteHover ? Theme.withAlpha(Theme.steel, 0.15) : Theme.withAlpha(Theme.line, 0.22)
-                border.width: root.paletteHover ? 1 : 0
-                border.color: Theme.steel
+                implicitHeight: paletteFlow.implicitHeight + 20
+                radius: 8
+                color: root.paletteHover ? Theme.withAlpha(Theme.steel, 0.15) : Theme.withAlpha(Theme.line, 0.25)
+                border.width: 1
+                border.color: root.paletteHover ? Theme.steel : Theme.withAlpha(Theme.line, 0.65)
 
                 Flow {
                     id: paletteFlow
-                    x: 8
-                    y: 8
-                    width: parent.width - 16
-                    spacing: 6
+                    x: 10
+                    y: 10
+                    width: parent.width - 20
+                    spacing: 8
 
                     Repeater {
                         model: BarWidgets.available
@@ -356,7 +357,7 @@ Item {
                             id: chip
                             required property var modelData
 
-                            width: chipLabel.implicitWidth + 18
+                            width: chipLabel.implicitWidth + 20
                             height: 30
                             radius: 6
                             color: chipMouse.containsMouse ? Theme.withAlpha(Theme.teal, 0.28) : Theme.withAlpha(Theme.line, 0.6)
@@ -372,7 +373,8 @@ Item {
                                 anchors.centerIn: parent
                                 text: chip.modelData.label
                                 font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSize - 1
+                                font.pixelSize: Theme.fontSizeSmall
+                                font.weight: Font.Medium
                                 color: Theme.fg
                             }
 
@@ -419,7 +421,8 @@ Item {
             anchors.centerIn: parent
             text: root.dragKey.length > 0 ? BarWidgets.label(root.dragKey) : ""
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 1
+            font.pixelSize: Theme.fontSizeSmall
+            font.weight: Font.DemiBold
             color: Theme.bg
         }
     }
@@ -480,7 +483,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         text: menuItem.modelData.label
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSize - 1
+                        font.pixelSize: Theme.fontSizeSmall
                         color: Theme.fg
                     }
 

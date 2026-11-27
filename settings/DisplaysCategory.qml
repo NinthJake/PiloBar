@@ -168,7 +168,9 @@ ColumnLayout {
         Rectangle {
             anchors.fill: parent
             radius: 8
-            color: Theme.withAlpha(Theme.line, 0.22)
+            color: Theme.withAlpha(Theme.line, 0.25)
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.line, 0.65)
         }
 
         Repeater {
@@ -199,7 +201,7 @@ ColumnLayout {
                 Column {
                     anchors.centerIn: parent
                     width: parent.width - 8
-                    spacing: 1
+                    spacing: 2
 
                     Text {
                         width: parent.width
@@ -208,7 +210,7 @@ ColumnLayout {
                         text: "Display " + Displays.idFor(monBox.name)
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSize
-                        font.bold: true
+                        font.weight: Font.Bold
                         color: Theme.teal
                     }
 
@@ -218,7 +220,7 @@ ColumnLayout {
                         elide: Text.ElideRight
                         text: monBox.name
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSize - 2
+                        font.pixelSize: Theme.fontSizeSmall
                         color: Theme.fg
                     }
 
@@ -228,9 +230,9 @@ ColumnLayout {
                         elide: Text.ElideRight
                         visible: parent.width > 130
                         text: Displays.resolutionKey(monBox.name)
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSize - 2
-                        color: Theme.muted
+                        font.family: Theme.monoFontFamily
+                        font.pixelSize: Theme.fontSizeCaption
+                        color: Theme.subtext
                     }
                 }
 
@@ -300,7 +302,7 @@ ColumnLayout {
                     const cols = Math.max(1, Math.floor((avail + boxesFlow.boxGap) / (280 + boxesFlow.boxGap)))
                     return Math.floor((avail - (cols - 1) * boxesFlow.boxGap) / cols)
                 }
-                implicitHeight: 174
+                implicitHeight: 184
                 visible: mon !== null
                 opacity: mon && mon.disabled ? 0.65 : 1
                 radius: 8
@@ -310,8 +312,8 @@ ColumnLayout {
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 12
-                    spacing: 8
+                    anchors.margins: 14
+                    spacing: 10
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -320,8 +322,8 @@ ColumnLayout {
                         Text {
                             text: "Display " + Displays.idFor(box.modelData)
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize - 1
-                            font.bold: true
+                            font.pixelSize: Theme.fontSize
+                            font.weight: Font.Bold
                             color: Theme.teal
                         }
 
@@ -330,15 +332,16 @@ ColumnLayout {
                             text: box.modelData
                             elide: Text.ElideRight
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize - 1
+                            font.pixelSize: Theme.fontSize
+                            font.weight: Font.Medium
                             color: Theme.fg
                         }
 
                         Text {
                             text: "Enabled"
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize - 2
-                            color: Theme.muted
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: Theme.subtext
                         }
 
                         Toggle {
@@ -353,11 +356,11 @@ ColumnLayout {
                         spacing: 8
 
                         Text {
-                            Layout.preferredWidth: 66
+                            Layout.preferredWidth: 74
                             text: "Resolution"
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize - 1
-                            color: Theme.muted
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: Theme.subtext
                         }
 
                         Dropdown {
@@ -373,11 +376,11 @@ ColumnLayout {
                         spacing: 8
 
                         Text {
-                            Layout.preferredWidth: 66
+                            Layout.preferredWidth: 74
                             text: "Refresh"
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize - 1
-                            color: Theme.muted
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: Theme.subtext
                         }
 
                         Dropdown {
@@ -390,13 +393,13 @@ ColumnLayout {
 
                     ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 4
+                        spacing: 6
 
                         Text {
                             text: "Scale"
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSize - 1
-                            color: Theme.muted
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: Theme.subtext
                         }
 
                         Pills {

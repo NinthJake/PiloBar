@@ -72,11 +72,12 @@ ideas. Keep those docs updated with behavior changes.
   NetworkManager/iwd/ConnMan/wpa/generic link state, `BluetoothManager` wraps
   Quickshell/BlueZ with a `bluetoothctl` fallback, and `Audio` wraps
   PipeWire/PulseAudio/ALSA and owns the `PwObjectTracker`.
-  `KdeTheme`/`FootTheme` push the active theme to KDE apps and the foot
-  terminal; both apply once from `shell.qml` and re-apply on
+  `KdeTheme`/`FootTheme` push the active theme to KDE apps and the terminals
+  (foot, kitty); both apply once from `shell.qml` and re-apply on
   `Settings.onThemeChanged`. Hyprland's look and feel is delegated to HyprMod.
-  (`FootTheme` writes `~/.config/foot/colors.ini`, included from `foot.ini`, and
-  reloads foot with `pkill -USR1 -x foot`.)
+  (`FootTheme` writes `~/.config/foot/colors.ini` and
+  `~/.config/kitty/colors.conf`, included by each terminal's config, and
+  reloads them with `pkill -USR1 -x foot` / `-x kitty`.)
 - `widgets/` bar buttons/controls; `panels/` panel contents (no windows);
   `notifications/` toast cards; `settings/` settings-window categories. Cross-dir
   imports: `qs.widgets`, `qs.panels`, `qs.notifications`; same-dir types use the
@@ -107,6 +108,6 @@ ideas. Keep those docs updated with behavior changes.
 
 ## Requirements
 
-Hyprland 0.56+ (Lua config), Quickshell 0.3.1, FiraCode Nerd Font. Optional
+Hyprland 0.56+ (Lua config), Quickshell 0.3.1, Adwaita Sans + FiraCode Nerd Font. Optional
 features degrade gracefully without NetworkManager, BlueZ, PipeWire (`wpctl`),
 `powerprofilesctl`, or `plocate`.

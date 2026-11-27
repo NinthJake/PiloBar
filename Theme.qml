@@ -18,9 +18,19 @@ Singleton {
     readonly property color error: scheme.error
     readonly property color warning: scheme.warning
     readonly property color plus: scheme.plus
+    readonly property color subtext: Qt.rgba(
+        fg.r * 0.56 + muted.r * 0.44,
+        fg.g * 0.56 + muted.g * 0.44,
+        fg.b * 0.56 + muted.b * 0.44,
+        1
+    )
 
-    readonly property string fontFamily: "FiraCode Nerd Font"
+    readonly property string fontFamily: "Adwaita Sans"
+    readonly property string monoFontFamily: "FiraCode Nerd Font"
+    readonly property string iconFontFamily: "FiraCode Nerd Font"
     readonly property int fontSize: 13
+    readonly property int fontSizeSmall: 12
+    readonly property int fontSizeCaption: 11
     readonly property int iconSize: 15
 
     readonly property int barHeight: 32
@@ -63,7 +73,7 @@ Singleton {
     readonly property string glyphTrash: "\uf1f8"
     readonly property string glyphLayout: "\uf00a"
     readonly property string glyphCalendar: "\uf073"
-    readonly property string glyphTheme: "\uf53f"
+    readonly property string glyphTheme: "\uf1fc"
     readonly property string glyphOpen: "\uf08e"
     readonly property string glyphNotifications: "\uf0f3"
 

@@ -43,9 +43,9 @@ FloatingWindow {
     title: "Pilo Settings"
     screen: SettingsApp.targetScreen
     color: Theme.bg
-    implicitWidth: 940
-    implicitHeight: 640
-    minimumSize: Qt.size(720, 440)
+    implicitWidth: 960
+    implicitHeight: 660
+    minimumSize: Qt.size(740, 460)
 
     RowLayout {
         anchors.fill: parent
@@ -53,26 +53,28 @@ FloatingWindow {
 
         // ── sidebar ─────────────────────────────────────────
         Rectangle {
-            Layout.preferredWidth: 210
+            Layout.preferredWidth: 224
             Layout.fillHeight: true
             color: Theme.withAlpha(Theme.line, 0.35)
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: 14
-                spacing: 10
+                anchors.margins: 16
+                spacing: 8
 
                 Text {
                     text: "Pilo Settings"
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize + 3
-                    font.bold: true
+                    font.pixelSize: Theme.fontSize + 4
+                    font.weight: Font.Bold
                     color: Theme.fg
                 }
 
                 TextField {
                     Layout.fillWidth: true
-                    placeholder: "Search settings"
+                    Layout.topMargin: 2
+                    Layout.bottomMargin: 6
+                    placeholder: "Search settings…"
                     text: SettingsApp.search
                     onTextChanged: {
                         if (SettingsApp.search !== text)
@@ -90,9 +92,9 @@ FloatingWindow {
                         readonly property bool selected: SettingsApp.search.length === 0 && SettingsApp.category === categoryRow.modelData.key
 
                         Layout.fillWidth: true
-                        implicitHeight: 34
-                        radius: 6
-                        color: categoryRow.selected ? Theme.withAlpha(Theme.teal, 0.85) : (categoryMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.2) : "transparent")
+                        implicitHeight: 36
+                        radius: 7
+                        color: categoryRow.selected ? Theme.withAlpha(Theme.teal, 0.9) : (categoryMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.22) : "transparent")
 
                         Behavior on color {
                             ColorAnimation { duration: Theme.durFast }
@@ -100,22 +102,25 @@ FloatingWindow {
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 10
-                            spacing: 8
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            spacing: 10
 
                             Text {
+                                Layout.preferredWidth: 16
+                                horizontalAlignment: Text.AlignHCenter
                                 text: categoryRow.modelData.glyph
-                                font.family: Theme.fontFamily
+                                font.family: Theme.iconFontFamily
                                 font.pixelSize: 13
-                                color: categoryRow.selected ? Theme.bg : Theme.muted
+                                color: categoryRow.selected ? Theme.bg : Theme.subtext
                             }
 
                             Text {
                                 Layout.fillWidth: true
                                 text: categoryRow.modelData.label
                                 font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSize - 1
+                                font.pixelSize: Theme.fontSize
+                                font.weight: categoryRow.selected ? Font.DemiBold : Font.Medium
                                 color: categoryRow.selected ? Theme.bg : Theme.fg
                             }
                         }
@@ -139,10 +144,16 @@ FloatingWindow {
                     text: "Changes apply instantly."
                     wrapMode: Text.WordWrap
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 2
-                    color: Theme.muted
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.subtext
                 }
             }
+        }
+
+        Rectangle {
+            Layout.preferredWidth: 1
+            Layout.fillHeight: true
+            color: Theme.withAlpha(Theme.line, 0.85)
         }
 
         // ── content ─────────────────────────────────────────
@@ -154,9 +165,12 @@ FloatingWindow {
             Flickable {
                 id: flick
                 anchors.fill: parent
-                anchors.margins: 24
+                anchors.leftMargin: 28
+                anchors.rightMargin: 28
+                anchors.topMargin: 24
+                anchors.bottomMargin: 24
                 contentWidth: width
-                contentHeight: contentColumn.implicitHeight + 16
+                contentHeight: contentColumn.implicitHeight + 20
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
 

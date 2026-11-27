@@ -29,7 +29,7 @@ Item {
     Text {
         anchors.centerIn: parent
         text: root.glyph
-        font.family: Theme.fontFamily
+        font.family: Theme.iconFontFamily
         font.pixelSize: Theme.iconSize
         color: root.active ? Theme.teal : (mouse.containsMouse ? Theme.teal : root.baseColor)
         Behavior on color {

@@ -13,7 +13,7 @@ ColumnLayout {
 
     readonly property string settingsDir: Settings.path.substring(0, Settings.path.lastIndexOf("/"))
 
-    spacing: 16
+    spacing: 10
 
     CategoryHeading {
         title: "Advanced"
@@ -88,30 +88,42 @@ ColumnLayout {
         }
     }
 
-    RowLayout {
+    Rectangle {
         visible: root.confirmReset
         Layout.fillWidth: true
-        spacing: 8
+        implicitHeight: 54
+        radius: 8
+        color: Theme.withAlpha(Theme.error, 0.1)
+        border.width: 1
+        border.color: Theme.withAlpha(Theme.error, 0.4)
 
-        Text {
-            Layout.fillWidth: true
-            text: "Reset every setting to its default?"
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize
-            color: Theme.fg
-        }
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            spacing: 10
 
-        ActionButton {
-            label: "Cancel"
-            onTriggered: root.confirmReset = false
-        }
+            Text {
+                Layout.fillWidth: true
+                text: "Reset every setting to its default?"
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSize + 1
+                font.weight: Font.Medium
+                color: Theme.fg
+            }
 
-        ActionButton {
-            label: "Reset"
-            danger: true
-            onTriggered: {
-                Settings.resetAll()
-                root.confirmReset = false
+            ActionButton {
+                label: "Cancel"
+                onTriggered: root.confirmReset = false
+            }
+
+            ActionButton {
+                label: "Reset"
+                danger: true
+                onTriggered: {
+                    Settings.resetAll()
+                    root.confirmReset = false
+                }
             }
         }
     }

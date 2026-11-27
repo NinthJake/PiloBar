@@ -90,8 +90,8 @@ PanelCard {
             text: root.title
             elide: Text.ElideRight
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize
-            font.bold: true
+            font.pixelSize: Theme.fontSize + 1
+            font.weight: Font.Bold
             color: Theme.fg
         }
 
@@ -108,7 +108,7 @@ PanelCard {
                 required property var modelData
 
                 width: ListView.view.width
-                height: modelData.type === "window" ? 40 : (modelData.type === "action" ? 32 : 22)
+                height: modelData.type === "window" ? 42 : (modelData.type === "action" ? 32 : 24)
                 radius: 5
                 color: "transparent"
 
@@ -120,9 +120,9 @@ PanelCard {
                     anchors.verticalCenter: parent.verticalCenter
                     text: row.modelData.label
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 2
-                    font.bold: row.modelData.type === "app"
-                    color: row.modelData.type === "app" ? Theme.fg : Theme.muted
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: row.modelData.type === "app" ? Font.Bold : Font.Medium
+                    color: row.modelData.type === "app" ? Theme.fg : Theme.subtext
                 }
 
                 // Desktop Entry action
@@ -146,9 +146,9 @@ PanelCard {
                         Layout.preferredWidth: 18
                         horizontalAlignment: Text.AlignHCenter
                         text: Theme.glyphArrowRight
-                        font.family: Theme.fontFamily
+                        font.family: Theme.iconFontFamily
                         font.pixelSize: 12
-                        color: Theme.muted
+                        color: Theme.subtext
                     }
 
                     Text {
@@ -156,7 +156,7 @@ PanelCard {
                         text: row.modelData.label
                         elide: Text.ElideRight
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSize - 1
+                        font.pixelSize: Theme.fontSizeSmall
                         color: actionMouse.containsMouse ? Theme.teal : Theme.fg
                     }
                 }
@@ -198,14 +198,15 @@ PanelCard {
 
                             ColumnLayout {
                                 Layout.fillWidth: true
-                                spacing: 0
+                                spacing: 1
 
                                 Text {
                                     Layout.fillWidth: true
                                     text: row.modelData.title.length > 0 ? row.modelData.title : row.modelData.appName
                                     elide: Text.ElideRight
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSize - 1
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    font.weight: Font.Medium
                                     color: Theme.fg
                                 }
 
@@ -214,8 +215,8 @@ PanelCard {
                                     text: "ws " + row.modelData.workspaceId + (row.modelData.monitor.length > 0 ? "  ·  " + row.modelData.monitor : "")
                                     elide: Text.ElideRight
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSize - 2
-                                    color: Theme.muted
+                                    font.pixelSize: Theme.fontSizeCaption
+                                    color: Theme.subtext
                                 }
                             }
                         }

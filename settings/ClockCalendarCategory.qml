@@ -5,7 +5,7 @@ import qs.widgets
 
 ColumnLayout {
     id: root
-    spacing: 16
+    spacing: 10
 
     readonly property bool showDate: Settings.clockShow === "datetime" || Settings.clockShow === "daydatetime"
     readonly property bool showDay: Settings.clockShow === "daytime" || Settings.clockShow === "daydatetime"
@@ -17,10 +17,11 @@ ColumnLayout {
 
     // ── Clock ───────────────────────────────────────────────
     Text {
+        Layout.topMargin: 4
         text: "Clock"
         font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontSize
-        font.bold: true
+        font.pixelSize: Theme.fontSize + 1
+        font.weight: Font.Bold
         color: Theme.fg
     }
 
@@ -119,11 +120,11 @@ ColumnLayout {
 
     // ── Calendar ────────────────────────────────────────────
     Text {
-        Layout.topMargin: 4
+        Layout.topMargin: 10
         text: "Calendar"
         font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontSize
-        font.bold: true
+        font.pixelSize: Theme.fontSize + 1
+        font.weight: Font.Bold
         color: Theme.fg
     }
 

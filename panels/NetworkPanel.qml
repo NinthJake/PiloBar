@@ -61,8 +61,8 @@ PanelCard {
             Text {
                 text: "Network"
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize
-                font.bold: true
+                font.pixelSize: Theme.fontSize + 1
+                font.weight: Font.Bold
                 color: Theme.fg
             }
 
@@ -70,8 +70,8 @@ PanelCard {
                 visible: !Network.networkManager
                 text: Network.backendName
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 3
-                color: Theme.muted
+                font.pixelSize: Theme.fontSizeCaption
+                color: Theme.subtext
             }
 
             Item { Layout.fillWidth: true }
@@ -81,8 +81,8 @@ PanelCard {
                 elide: Text.ElideRight
                 Layout.maximumWidth: 150
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 1
-                color: Theme.muted
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.subtext
             }
 
             Toggle {
@@ -117,7 +117,8 @@ PanelCard {
                     text: netRow.modelData.name
                     elide: Text.ElideRight
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 1
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: netRow.modelData.connected ? Font.DemiBold : Font.Normal
                     color: netRow.modelData.connected ? Theme.teal : Theme.fg
                 }
 
@@ -126,9 +127,9 @@ PanelCard {
                     anchors.rightMargin: 8
                     anchors.verticalCenter: parent.verticalCenter
                     text: (netRow.modelData.secured ? "\uf023  " : "") + (netRow.modelData.signal > 0 ? root.signalText(netRow.modelData.signal) : "")
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 2
-                    color: netRow.modelData.connected ? Theme.teal : Theme.muted
+                    font.family: Theme.monoFontFamily
+                    font.pixelSize: Theme.fontSizeCaption
+                    color: netRow.modelData.connected ? Theme.teal : Theme.subtext
                 }
 
                 MouseArea {
@@ -150,7 +151,7 @@ PanelCard {
                 elide: Text.ElideRight
                 Layout.fillWidth: true
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 1
+                font.pixelSize: Theme.fontSizeSmall
                 color: Theme.fg
             }
 
@@ -169,7 +170,7 @@ PanelCard {
                     echoMode: TextInput.Password
                     color: Theme.fg
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 1
+                    font.pixelSize: Theme.fontSizeSmall
                     selectByMouse: true
                     focus: root.pskNetwork !== null
                     onTextChanged: root.psk = text
@@ -203,8 +204,8 @@ PanelCard {
             text: Network.lastError.length > 0 ? Network.lastError : Network.note
             wrapMode: Text.WordWrap
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 2
-            color: Network.lastError.length > 0 ? Theme.error : Theme.muted
+            font.pixelSize: Theme.fontSizeSmall
+            color: Network.lastError.length > 0 ? Theme.error : Theme.subtext
         }
 
         Rectangle {
@@ -221,8 +222,8 @@ PanelCard {
             Text {
                 text: "Bluetooth"
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize
-                font.bold: true
+                font.pixelSize: Theme.fontSize + 1
+                font.weight: Font.Bold
                 color: Theme.fg
             }
 
@@ -230,8 +231,8 @@ PanelCard {
                 visible: BluetoothManager.available
                 text: BluetoothManager.backendName
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 3
-                color: Theme.muted
+                font.pixelSize: Theme.fontSizeCaption
+                color: Theme.subtext
             }
 
             Item { Layout.fillWidth: true }
@@ -239,8 +240,8 @@ PanelCard {
             Text {
                 text: BluetoothManager.available ? (BluetoothManager.enabled ? "On" : "Off") : "Unavailable"
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 1
-                color: Theme.muted
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.subtext
             }
 
             Toggle {
@@ -275,7 +276,8 @@ PanelCard {
                     text: btRow.modelData.name.length > 0 ? btRow.modelData.name : btRow.modelData.address
                     elide: Text.ElideRight
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 1
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: btRow.modelData.connected ? Font.DemiBold : Font.Normal
                     color: btRow.modelData.connected ? Theme.teal : Theme.fg
                 }
 
@@ -285,8 +287,8 @@ PanelCard {
                     anchors.verticalCenter: parent.verticalCenter
                     text: btRow.modelData.connected ? "Connected" : "Disconnected"
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSize - 2
-                    color: btRow.modelData.connected ? Theme.teal : Theme.muted
+                    font.pixelSize: Theme.fontSizeCaption
+                    color: btRow.modelData.connected ? Theme.teal : Theme.subtext
                 }
 
                 MouseArea {
@@ -304,7 +306,7 @@ PanelCard {
             text: BluetoothManager.lastError
             wrapMode: Text.WordWrap
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSize - 2
+            font.pixelSize: Theme.fontSizeSmall
             color: Theme.error
         }
     }

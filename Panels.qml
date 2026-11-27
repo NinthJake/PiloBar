@@ -12,6 +12,12 @@ Singleton {
     property var ownerScreen: null
     property real openedAt: 0
 
+    // Kept across the close animation (~140ms) so the closing panel can shrink
+    // and fade out before the overlay surface hides.
+    property string displayed: ""
+    property var displayedScreen: null
+    property bool closing: false
+
     // Window menu (running apps taskbar): which app keys to list.
     property var windowsMenuApps: []
 
@@ -24,6 +30,19 @@ Singleton {
     // Launcher has two presentations: anchored under the bar icon (bar button)
     // or centered spotlight (Super / IPC).
     property bool launcherAnchored: true
+
+    Timer {
+        id: closeTimer
+        interval: 140
+        repeat: false
+        onTriggered: {
+            if (root.active === "") {
+                root.displayed = ""
+                root.displayedScreen = null
+                root.closing = false
+            }
+        }
+    }
 
     function focusedScreen() {
         const screens = Quickshell.screens
@@ -39,9 +58,17 @@ Singleton {
         return root.active === name && root.ownerScreen === screen
     }
 
+    function isDisplayed(name, screen) {
+        return root.displayed === name && root.displayedScreen === screen
+    }
+
     function open(name, screen, item) {
+        closeTimer.stop()
+        root.closing = false
         root.active = name
         root.ownerScreen = screen
+        root.displayed = name
+        root.displayedScreen = screen
         root.openedAt = Date.now()
         setAnchor(item)
     }
@@ -58,8 +85,12 @@ Singleton {
     }
 
     function close() {
+        if (root.active === "" && !root.closing)
+            return
         root.active = ""
         root.ownerScreen = null
+        root.closing = true
+        closeTimer.restart()
     }
 
     // HyprlandFocusGrab can report a clear while the popup is still mapping.

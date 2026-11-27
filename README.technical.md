@@ -23,7 +23,7 @@ technical map and the place to record implementation gotchas.
 
 - Hyprland 0.56+ with the Lua config (`hyprland.lua`).
 - Quickshell 0.3.1.
-- FiraCode Nerd Font (bar text and glyphs).
+- Adwaita Sans (UI prose) and FiraCode Nerd Font (monospace readouts and glyphs).
 - NetworkManager, iwd (`iwctl`), ConnMan (`connmanctl`), or wpa_supplicant
   (`wpa_cli`) for Wi-Fi controls; any other stack gets read-only kernel status.
 - BlueZ (Quickshell native or `bluetoothctl`).
@@ -45,7 +45,7 @@ pilo/
   Themes.qml           colour-scheme registry (palettes)           (singleton)
   Settings.qml         persisted settings                         (singleton)
   KdeTheme.qml         writes + applies a KDE colour scheme for Dolphin (singleton)
-  FootTheme.qml        writes foot colors.ini + SIGUSR1 reloads foot (singleton)
+  FootTheme.qml        writes foot/kitty colours + SIGUSR1 reloads them (singleton)
   Panels.qml           which panel is open, on which screen        (singleton)
   Network.qml          network backend facade                      (singleton)
   BluetoothManager.qml Bluetooth backend facade                    (singleton)
@@ -136,7 +136,10 @@ use the same stable order instead of re-sorting by physical position.
 Panels size their height to their content (`implicitHeight`), with caps on long
 lists so they scroll instead of growing forever. The bar sets each panel's
 height from that. Widths are fixed. The centered launcher is deliberately fixed
-size.
+size. `PanelCard.qml` animates `scale` and `opacity` on open (`Easing.OutBack`
+spring overshoot from `0.88` to `1.0`) and close (`0.90` shrink + fade);
+`Panels.qml` keeps `displayed` / `displayedScreen` alive across the ~140ms close
+transition so the closing card can finish shrinking before the overlay unmaps.
 
 ## Notifications
 
@@ -281,15 +284,47 @@ centre island and the inner corners keep the shape. `overhang` is how far the
 shape flares past the body (`rounding` capped at half the bar height for S-curve,
 the full bar height for Bevel) and `sideInset` insets the outer islands while
 detached so a flare toward the screen edge is not clipped. Islands are always
-flush — the old Gap is gone — so `rounded`, or an attached bar, uses the existing
-`centeredBg`/group `Rectangle`s. For a custom shape, `widgets/BarShape.qml` draws
-the block with `QtQuick.Shapes`/`PathSvg`: S-curve is a concave cove at the docked
-corners with convex outer corners; Bevel is a straight flare that blends
-tangentially into a rounded outer corner (the fillet is scaled so its corner cut
-matches a plain rounded corner). Island shapes are drawn as unclipped siblings
-behind the groups (the groups themselves are `clip: true`); the outer groups sit
-at `sideInset` and `maxSideWidth` is reduced by it so they can't overlap the
+flush — the old Gap is gone. Every chrome surface is drawn by
+`widgets/BarShape.qml` (`QtQuick.Shapes` + `PathSvg`): Rounded is a plain block
+with per-corner radii, S-curve is a concave cove at the docked corners with
+convex outer corners, and Bevel is a straight flare that blends tangentially
+into a rounded outer corner (the fillet is scaled so its corner cut matches a
+plain rounded corner). Island shapes are drawn as unclipped siblings behind the
+groups (the groups themselves are `clip: true`); the outer groups sit at
+`sideInset` and `maxSideWidth` is reduced by it so they can't overlap the
 centre.
+
+Switching `Settings.chrome` between **Flush**, **Centered**, and **Islands**
+animates continuously in `Bar.qml`: `centeredBg` is the shared unified surface
+for both Flush (`x: 0`, `width: effectiveWidth`, radius 0) and Centered
+(`x: leftGroup.x`, content width, rounded corners) so the bar physically shrinks
+or expands while `leftGroup` and `rightGroup` slide with an `Easing.OutBack`
+spring overshoot. When transitioning between **Flush** and **Islands**, the
+three island fills (the `leftShape`/`centerShape`/`rightShape` `BarShape`s) meet
+at two midpoint seams (`leftSeamX`, `rightSeamX`) when `ripProgress == 0` and
+physically rip apart to their content bounds as `ripProgress -> 1`
+(`Easing.InOutBack`), pulling a concave hourglass meniscus and criss-crossing
+sewing threads (`leftSeamTendrils`/`rightSeamTendrils`) taut across each seam
+before snapping.
+
+Switching `Settings.shape` between **Rounded**, **S-curve**, and **Bevel**
+morphs the bar rather than snapping it. `widgets/BarShape.qml` draws every
+chrome surface (`centeredBg` and the three island shapes — the same item now
+also draws Rounded, so there is no crossfade between a `Rectangle` and a
+shape). Each silhouette is sampled into a 42-vertex polygon with a fixed
+segment structure (left profile, left fillet, free edge, right fillet, right
+profile), so changing `shape` interpolates vertex for vertex over 340 ms
+(`Easing.InOutCubic`), while corner radii and the cove/bevel size glide through
+`Behavior`s. Outlines are emitted as an SVG path string (`PathSvg`); binding a
+point list to `PathPolyline` silently produced nothing.
+
+All chrome-transition scaling (the islands, their `BarShape` counterparts and
+the three widget groups, which share the `splitBounce` squash) sets
+`transformOrigin` to the docked edge — `Item.Top`/`Item.Bottom`, or
+`TopLeft`/`TopRight` (and bottom equivalents) when the bar is attached to the
+side edges. With the default `Item.Center` origin, a `0.94` squash of the 32px
+bar opened a ~1px transparent gap at the top of the monitor, briefly detaching
+the bar from its screen edge.
 
 ## Theming
 
@@ -326,15 +361,18 @@ from the palette (`shade()` lightens/darkens). `shell.qml` calls
 when `plasma-integration` provides the KDE platform theme
 (`QT_QPA_PLATFORMTHEME=kde`).
 
-The **foot** terminal follows too: `FootTheme.qml` writes
-`~/.config/foot/colors.ini` (generated, gitignored) with the active theme and
-sends running foot instances `SIGUSR1` to reload (`foot` re-reads its config on
-that signal). `foot.ini` includes the file from its `[main]` section
-(`include=~/.config/foot/colors.ini`) and keeps only the structural options
-(`alpha`, `blur`) in `[colors-dark]`. foot has a 16-colour ANSI palette, so the
-bar tokens are mapped: black=`line`, red=`error`, green=`plus`, yellow=`warning`,
-blue=`steel`, magenta=`teal`, cyan=a lightened `steel`, white=`fg`; brights are
-lightened and `bright0`=`muted`; selection and cursor use `teal`.
+The **foot** and **kitty** terminals follow too: `FootTheme.qml` writes
+`~/.config/foot/colors.ini` and `~/.config/kitty/colors.conf` (both generated)
+with the active theme and sends running instances `SIGUSR1` to
+reload (both terminals re-read their config on that signal). `foot.ini` includes
+the file from its `[main]` section (`include=~/.config/foot/colors.ini`) and
+`kitty.conf` includes its own (`include ~/.config/kitty/colors.conf`); each keeps
+only structural options outside that file (`alpha`, `blur` for foot; opacity,
+blur, font, cursor and mouse bindings for kitty). Both have a 16-colour ANSI
+palette, so the bar tokens are mapped: black=`line`, red=`error`, green=`plus`,
+yellow=`warning`, blue=`steel`, magenta=`teal`, cyan=a lightened `steel`,
+white=`fg`; brights are lightened and `bright0`=`muted`; selection and cursor use
+`teal`.
 
 Still future work: pibble, and a wallpaper-derived dynamic scheme (see
 `FEATURE_REQUESTS.md` #1).
@@ -355,10 +393,13 @@ dispatchers:
 - **Running windows** come from `hyprctl clients -j` and are rebuilt on
   Hyprland events (debounced), not bound to `Hyprland.toplevels`, which did not
   stay live.
-- **Custom app icons.** `RunningApps.qml` looks up `assets/icons/<class>.svg`
-  (matched by window class, or its last dotted segment) and uses it when it
-  exists, falling back to the desktop-entry icon. The bundled SVGs are drawn
-  white so they read on the dark bar (OpenCode is inverted).
+- **Custom app icons.** `RunningApps.qml` looks up `assets/icons/<name>.svg`.
+  Matching accepts the window class, its last dotted segment, the desktop-entry
+  id/icon, and reverse-DNS forms (`firefox` matches
+  `org.mozilla.firefox.svg`), plus a small alias map for wrappers (Vesktop,
+  Flatpak Discord). Apps without a custom asset fall back to the desktop-entry
+  icon. The bundled SVGs are drawn white so they read on the dark bar (OpenCode
+  is inverted); `discord.svg` covers Discord and Vesktop.
 - **Monitors are configured in a separate file.** `hyprland.lua` no longer
   lists monitors; it does
   `for _, m in ipairs(require("monitors")) do hl.monitor(m) end`, reading
@@ -425,7 +466,7 @@ Prefer native Quickshell services; shell out only where needed.
 | Monitors | `Displays.qml`: `hyprctl monitors all -j`; `hyprctl keyword monitor` for active layout, `hyprctl eval` for enable/disable/reset |
 | Hyprland look and feel | HyprMod (`hyprland-gui.lua`); launched from Theming |
 | KDE apps | `KdeTheme.qml`: writes `~/.local/share/color-schemes/Pilo-*.colors`, applies with `plasma-apply-colorscheme` (fallback: `scripts/kde-apply-colorscheme.sh`) |
-| foot terminal | `FootTheme.qml`: writes `~/.config/foot/colors.ini`, `pkill -USR1 -x foot` |
+| foot / kitty terminal | `FootTheme.qml`: writes `~/.config/foot/colors.ini` + `~/.config/kitty/colors.conf`, `pkill -USR1 -x foot` / `-x kitty` |
 | Notifications | Quickshell `NotificationServer` in `Notifications.qml`; no external daemon |
 | Session | `systemctl` / `hyprctl`, as in the old power menu |
 
