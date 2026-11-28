@@ -67,9 +67,71 @@ PanelCard {
         return a && b && a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
     }
 
-    function shiftMonth(delta) {
+    // Month changes slide the grid out one side and in from the other, and
+    // crossfade the header while it changes text.
+    property int monthDir: 1
+    property int pendingDelta: 1
+    property real gridShift: 0
+    property real gridFade: 1
+
+    function applyMonth(delta) {
         root.hovered = null
         root.cursor = new Date(root.cursor.getFullYear(), root.cursor.getMonth() + delta, 1)
+    }
+
+    function shiftMonth(delta) {
+        if (!Theme.motionOn) {
+            applyMonth(delta)
+            return
+        }
+        monthSlide.stop()
+        root.monthDir = delta
+        root.pendingDelta = delta
+        monthSlide.restart()
+    }
+
+    SequentialAnimation {
+        id: monthSlide
+
+        ParallelAnimation {
+            NumberAnimation {
+                target: root
+                property: "gridShift"
+                to: -root.monthDir * 22
+                duration: Theme.durFast * 0.6
+                easing.type: Easing.InCubic
+            }
+            NumberAnimation {
+                target: root
+                property: "gridFade"
+                to: 0
+                duration: Theme.durFast * 0.6
+            }
+        }
+
+        ScriptAction { script: root.applyMonth(root.pendingDelta) }
+
+        PropertyAction {
+            target: root
+            property: "gridShift"
+            value: root.monthDir * 22
+        }
+
+        ParallelAnimation {
+            NumberAnimation {
+                target: root
+                property: "gridShift"
+                to: 0
+                duration: Theme.durMed + 40 * Theme.motionScale
+                easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+                target: root
+                property: "gridFade"
+                to: 1
+                duration: Theme.durFast
+            }
+        }
     }
 
     readonly property string footerText: {
@@ -123,6 +185,9 @@ PanelCard {
                 font.pixelSize: Theme.fontSize + 1
                 font.weight: Font.Bold
                 color: Theme.fg
+                // Crossfades with the grid, so the new month name appears while
+                // the grid is out of sight.
+                opacity: root.gridFade
             }
 
             Item {
@@ -173,75 +238,91 @@ PanelCard {
             }
         }
 
-        // One row per week, with an optional ISO week number column.
-        Repeater {
-            model: root.weeks
+        // One row per week, with an optional ISO week number column. The grid
+        // slides and fades as a block on a month change.
+        Item {
+            id: gridClip
+            Layout.fillWidth: true
+            Layout.preferredHeight: grid.implicitHeight
+            clip: true
 
-            delegate: RowLayout {
-                id: weekRow
-                required property var modelData
-
-                Layout.fillWidth: true
-                spacing: 0
-
-                Text {
-                    visible: root.showWeeks
-                    Layout.preferredWidth: root.showWeeks ? root.weekColWidth : 0
-                    Layout.fillHeight: true
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                    text: weekRow.modelData.week
-                    font.family: Theme.monoFontFamily
-                    font.pixelSize: Theme.fontSizeCaption
-                    color: Theme.muted
-                }
+            Column {
+                id: grid
+                width: gridClip.width
+                x: root.gridShift
+                opacity: root.gridFade
 
                 Repeater {
-                    model: weekRow.modelData.days
+                    model: root.weeks
 
-                    delegate: Item {
+                    delegate: RowLayout {
+                        id: weekRow
                         required property var modelData
 
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 30
-
-                        readonly property bool isToday: root.sameDay(modelData, root.today)
-                        readonly property string holiday: modelData ? Holidays.nameFor(modelData, root.region) : ""
-                        readonly property bool isHoliday: holiday.length > 0
-
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: 24
-                            height: 24
-                            radius: 12
-                            color: parent.isToday ? Theme.withAlpha(Theme.teal, 0.25) : "transparent"
-                        }
+                        width: grid.width
+                        height: 30
+                        spacing: 0
 
                         Text {
-                            anchors.centerIn: parent
-                            visible: modelData !== null
-                            text: modelData !== null ? modelData.getDate() : ""
+                            visible: root.showWeeks
+                            Layout.preferredWidth: root.showWeeks ? root.weekColWidth : 0
+                            Layout.fillHeight: true
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            text: weekRow.modelData.week
                             font.family: Theme.monoFontFamily
-                            font.pixelSize: Theme.fontSizeSmall
-                            color: parent.isToday ? Theme.teal : (parent.isHoliday ? Theme.warning : Theme.fg)
-                            font.weight: (parent.isToday || parent.isHoliday) ? Font.Bold : Font.Normal
+                            font.pixelSize: Theme.fontSizeCaption
+                            color: Theme.muted
                         }
 
-                        Rectangle {
-                            visible: parent.isHoliday
-                            width: 4
-                            height: 4
-                            radius: 2
-                            color: Theme.warning
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.bottom: parent.bottom
-                            anchors.bottomMargin: 2
-                        }
+                        Repeater {
+                            model: weekRow.modelData.days
 
-                        HoverHandler {
-                            onHoveredChanged: {
-                                if (hovered)
-                                    root.hovered = modelData
+                            delegate: Item {
+                                required property var modelData
+
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 30
+
+                                readonly property bool isToday: root.sameDay(modelData, root.today)
+                                readonly property string holiday: modelData ? Holidays.nameFor(modelData, root.region) : ""
+                                readonly property bool isHoliday: holiday.length > 0
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 24
+                                    height: 24
+                                    radius: 12
+                                    color: parent.isToday ? Theme.withAlpha(Theme.teal, 0.25) : "transparent"
+                                }
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    visible: modelData !== null
+                                    text: modelData !== null ? modelData.getDate() : ""
+                                    font.family: Theme.monoFontFamily
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: parent.isToday ? Theme.teal : (parent.isHoliday ? Theme.warning : Theme.fg)
+                                    font.weight: (parent.isToday || parent.isHoliday) ? Font.Bold : Font.Normal
+                                }
+
+                                Rectangle {
+                                    visible: parent.isHoliday
+                                    width: 4
+                                    height: 4
+                                    radius: 2
+                                    color: Theme.warning
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    anchors.bottom: parent.bottom
+                                    anchors.bottomMargin: 2
+                                }
+
+                                HoverHandler {
+                                    onHoveredChanged: {
+                                        if (hovered)
+                                            root.hovered = modelData
+                                    }
+                                }
                             }
                         }
                     }
@@ -282,3 +363,4 @@ PanelCard {
         }
     }
 }
+

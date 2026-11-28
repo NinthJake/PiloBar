@@ -39,9 +39,23 @@ Singleton {
     readonly property int panelRadius: 8
     readonly property int panelWidth: 340
 
-    readonly property int durFast: 160
-    readonly property int durMed: 200
+    readonly property int durFast: Math.round(160 * motionScale)
+    readonly property int durMed: Math.round(200 * motionScale)
+    readonly property int durGlide: Math.round(280 * motionScale)
+    readonly property int durSlow: Math.round(340 * motionScale)
+    readonly property int durChrome: Math.round(380 * motionScale)
+    readonly property int durSlide: Math.round(260 * motionScale)
+    readonly property int durReveal: Math.round(360 * motionScale)
     readonly property int ease: Easing.OutCubic
+    readonly property int easeSpring: Easing.OutBack
+    readonly property real overshoot: 1.15
+
+    // Motion intensity, from Settings → Advanced. Every duration in the shell
+    // multiplies through this, so "Off" snaps straight to the end state and
+    // "Subtle" keeps the shape of the motion at 60% length.
+    readonly property real motionScale: Settings.motion === "off" ? 0.0
+        : (Settings.motion === "subtle" ? 0.6 : 1.0)
+    readonly property bool motionOn: motionScale > 0.01
 
     // nerd font glyphs
     readonly property string glyphLauncher: "\uf00a"
@@ -81,3 +95,4 @@ Singleton {
         return Qt.rgba(c.r, c.g, c.b, a)
     }
 }
+

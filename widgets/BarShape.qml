@@ -33,6 +33,11 @@ Item {
     property bool shapeLeftDocked: true
     property bool shapeRightDocked: true
 
+    // Flare depth multiplier. 1 draws the configured shape; smaller values pull
+    // the cove/bevel back toward a plain block (the auto-hide flourish). Values
+    // above 1 bloom the flare past its resting size.
+    property real flare: 1
+
     // Vertices per outline segment. Every silhouette is sampled with these
     // counts, so two outlines always lerp vertex for vertex.
     readonly property int _segProfile: 12
@@ -118,16 +123,18 @@ Item {
 
         const dockL = root.shapeLeftDocked
         const dockR = root.shapeRightDocked
-        const cove = Math.min(root.radius, H / 2)
-        const o = name === "bevel" ? H : (name === "s-curve" ? cove : 0)
+        const flare = Math.max(0, Math.min(1.2, root.flare))
+        const cove = Math.min(root.radius, H / 2) * flare
+        const o = name === "bevel" ? H * flare : (name === "s-curve" ? cove : 0)
 
         // Free-edge (non-docked) corner radii. The bevel blends its flare into a
-        // larger fillet so the two meet tangentially.
+        // larger fillet so the two meet tangentially; the fillet tightens with
+        // the flare so a retracted bevel reads as a plain block.
         let fl = root.onTop ? root._bl : root._tl
         let fr = root.onTop ? root._br : root._tr
         if (name === "bevel") {
-            fl = dockL ? Math.min(fl * 2.4142136, H) : 0
-            fr = dockR ? Math.min(fr * 2.4142136, H) : 0
+            fl = dockL ? Math.min(fl * 2.4142136, H) * flare : 0
+            fr = dockR ? Math.min(fr * 2.4142136, H) * flare : 0
         }
         const k = 0.2928932
         const m = 0.4142136
@@ -229,6 +236,7 @@ Item {
     onBottomRightRadiusChanged: root._refresh()
     onShapeLeftDockedChanged: root._refresh()
     onShapeRightDockedChanged: root._refresh()
+    onFlareChanged: root._refresh()
 
     Component.onCompleted: root._refresh()
 
@@ -236,31 +244,31 @@ Item {
     // setting changes underneath them.
     Behavior on radius {
         NumberAnimation {
-            duration: 280
+            duration: Theme.durGlide
             easing.type: Easing.OutCubic
         }
     }
     Behavior on topLeftRadius {
         NumberAnimation {
-            duration: 280
+            duration: Theme.durGlide
             easing.type: Easing.OutCubic
         }
     }
     Behavior on topRightRadius {
         NumberAnimation {
-            duration: 280
+            duration: Theme.durGlide
             easing.type: Easing.OutCubic
         }
     }
     Behavior on bottomLeftRadius {
         NumberAnimation {
-            duration: 280
+            duration: Theme.durGlide
             easing.type: Easing.OutCubic
         }
     }
     Behavior on bottomRightRadius {
         NumberAnimation {
-            duration: 280
+            duration: Theme.durGlide
             easing.type: Easing.OutCubic
         }
     }
@@ -271,7 +279,7 @@ Item {
         property: "_morph"
         from: 0
         to: 1
-        duration: 340
+        duration: Theme.durSlow
         easing.type: Easing.InOutCubic
         onFinished: root._refresh()
     }

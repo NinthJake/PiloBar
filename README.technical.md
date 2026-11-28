@@ -141,6 +141,44 @@ spring overshoot from `0.88` to `1.0`) and close (`0.90` shrink + fade);
 `Panels.qml` keeps `displayed` / `displayedScreen` alive across the ~140ms close
 transition so the closing card can finish shrinking before the overlay unmaps.
 
+## Motion
+
+`Theme.qml` carries the whole shell's timing: `durFast` (160), `durMed` (200),
+`durGlide` (280), `durSlow` (340), `durChrome` (380), `durSlide` (260) and
+`durReveal` (360), plus `ease` (`OutCubic`), `easeSpring` (`OutBack`) and
+`overshoot`. Every duration multiplies through `Theme.motionScale`, which comes
+from **Settings → Advanced → Motion**:
+
+| Motion | scale | effect |
+|---|---|---|
+| Lively | 1.0 | the designed motion |
+| Subtle | 0.6 | same shape, 60% of the time |
+| Off | 0.0 | every duration is 0, i.e. snap to the end state |
+
+`Theme.motionOn` is the "is any motion enabled" flag for code that must skip
+work rather than animate for zero milliseconds (the workspace mark pulse, the
+calendar month slide).
+
+Two motion helpers sit on top of the tokens:
+
+- `widgets/RowReveal.qml` — fades a row in and settles it from `scale: 0.97`,
+  delayed by `index` (16ms steps, capped at 90ms). `tick` decides the trigger:
+  `0` waits for the owner to call `play()`, `1` plays on creation, and a bumped
+  counter replays it on rows that already exist. It animates `opacity`/`scale`
+  (never `y`), so `ListView`/`Column`/`ColumnLayout` geometry is untouched.
+  Used by `SettingRow` (which numbers itself by counting the `SettingRow`
+  siblings above it), the network/Bluetooth/sound/window-menu list delegates
+  (`tick: openTick`, bumped by `PanelCard` on every open) and the launcher
+  results (only rows created within 250ms of a query change).
+- `ListView.highlight` — the launcher result list uses one travelling highlight
+  (`highlightFollowsCurrentItem`, `highlightMoveDuration`) instead of a
+  per-row selected colour, so the selection glides after hover and the arrow
+  keys.
+
+The calendar slides its month grid (`gridShift`/`gridFade`) 22px out, applies
+the month at the midpoint and slides in from the opposite side, crossfading the
+header with it; the direction follows the arrow/wheel that was used.
+
 ## Notifications
 
 `Notifications.qml` is instantiated once from `shell.qml` and owns the single
@@ -317,6 +355,16 @@ profile), so changing `shape` interpolates vertex for vertex over 340 ms
 (`Easing.InOutCubic`), while corner radii and the cove/bevel size glide through
 `Behavior`s. Outlines are emitted as an SVG path string (`PathSvg`); binding a
 point list to `PathPolyline` silently produced nothing.
+
+With **Auto-hide** on and a shaped bar (S-curve or Bevel), the flare is tied to
+the slide: `Bar.hideFlare` runs to `0` as the bar leaves and back to `1` as it
+returns, and every `BarShape` takes it as `flare`, which scales the cove depth
+(and the bevel's reach and fillet) toward a plain block. The flare retracts
+faster than the bar slides away (160 ms vs 200 ms) and blooms back over 360 ms
+with an `OutBack` overshoot after the bar has landed, so hiding reads as
+"flatten, then slip away" and revealing as "slide in, then unfurl". `overhang`
+(and therefore `sideInset` for detached islands) follows the same value, so the
+outer groups never sit inside a clipped flare.
 
 All chrome-transition scaling (the islands, their `BarShape` counterparts and
 the three widget groups, which share the `splitBounce` squash) sets

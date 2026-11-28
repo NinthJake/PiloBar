@@ -21,6 +21,23 @@ ColumnLayout {
     }
 
     SettingRow {
+        label: "Motion"
+        hint: "How much the bar, panels and popups animate. Off snaps everything straight to its end state."
+
+        Item { Layout.fillWidth: true }
+
+        Segmented {
+            options: [
+                { key: "lively", label: "Lively" },
+                { key: "subtle", label: "Subtle" },
+                { key: "off", label: "Off" }
+            ]
+            value: Settings.motion
+            onSelected: (key) => Settings.setMotion(key)
+        }
+    }
+
+    SettingRow {
         label: "Settings file"
         hint: Settings.path
 

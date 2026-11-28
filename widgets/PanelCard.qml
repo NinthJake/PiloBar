@@ -10,6 +10,9 @@ Rectangle {
     property bool open: true
     property int transformOriginEdge: Settings.edge === "top" ? Item.Top : Item.Bottom
 
+    // Bumped on every open so rows inside the card can replay their reveal.
+    property int openTick: 0
+
     property real _animScale: 0.88
     property real _animOpacity: 0
 
@@ -40,6 +43,7 @@ Rectangle {
 
     onOpenChanged: {
         if (open) {
+            root.openTick++
             if (visible)
                 playEnter()
         } else if (visible) {
@@ -59,7 +63,7 @@ Rectangle {
             property: "_animScale"
             from: 0.88
             to: 1.0
-            duration: 210
+            duration: Theme.durMed
             easing.type: Easing.OutBack
             easing.overshoot: 1.15
         }
@@ -68,7 +72,7 @@ Rectangle {
             property: "_animOpacity"
             from: 0.0
             to: 1.0
-            duration: 150
+            duration: Theme.durFast
             easing.type: Easing.OutCubic
         }
     }
@@ -79,14 +83,14 @@ Rectangle {
             target: root
             property: "_animScale"
             to: 0.90
-            duration: 130
+            duration: Theme.durFast
             easing.type: Easing.InCubic
         }
         NumberAnimation {
             target: root
             property: "_animOpacity"
             to: 0.0
-            duration: 120
+            duration: Theme.durFast
             easing.type: Easing.OutQuad
         }
     }

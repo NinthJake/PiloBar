@@ -84,14 +84,14 @@ Item {
                     property: "opacity"
                     from: 0.0
                     to: 1.0
-                    duration: 130
+                    duration: Theme.durFast
                     easing.type: Easing.OutCubic
                 }
                 NumberAnimation {
                     property: "scale"
                     from: 0.92
                     to: 1.0
-                    duration: 160
+                    duration: Theme.durFast
                     easing.type: Easing.OutBack
                     easing.overshoot: 1.1
                 }

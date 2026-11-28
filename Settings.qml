@@ -21,6 +21,8 @@ Singleton {
             property string theme: Themes.defaultId
             property string chrome: "flush"
             property string shape: "rounded"
+            // lively | subtle | off — scales every animation in the shell.
+            property string motion: "lively"
             property string edge: "top"
             property real opacity: 0.92
             property int rounding: 14
@@ -64,6 +66,7 @@ Singleton {
     readonly property alias theme: store.theme
     readonly property alias chrome: store.chrome
     readonly property alias shape: store.shape
+    readonly property alias motion: store.motion
     readonly property alias edge: store.edge
     readonly property alias opacity: store.opacity
     readonly property alias rounding: store.rounding
@@ -89,6 +92,7 @@ Singleton {
     function setTheme(v) { store.theme = Themes.has(v) ? v : Themes.defaultId }
     function setChrome(v) { store.chrome = v }
     function setShape(v) { store.shape = v }
+    function setMotion(v) { store.motion = (v === "subtle" || v === "off") ? v : "lively" }
     function setEdge(v) { store.edge = v }
     function setOpacity(v) { store.opacity = v }
     function setRounding(v) { store.rounding = Math.max(0, Math.min(24, Math.round(v))) }
@@ -198,6 +202,8 @@ Singleton {
             store.chrome = "flush"
         if (store.shape !== "rounded" && store.shape !== "s-curve" && store.shape !== "bevel")
             store.shape = "rounded"
+        if (store.motion !== "subtle" && store.motion !== "off")
+            store.motion = "lively"
         // Clock / calendar values.
         if (store.clockFormat !== "24" && store.clockFormat !== "12" && store.clockFormat !== "custom")
             store.clockFormat = "24"
@@ -242,6 +248,7 @@ Singleton {
         store.theme = Themes.defaultId
         store.chrome = "flush"
         store.shape = "rounded"
+        store.motion = "lively"
         store.edge = "top"
         store.opacity = 0.92
         store.rounding = 14

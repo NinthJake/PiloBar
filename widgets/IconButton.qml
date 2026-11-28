@@ -19,8 +19,16 @@ Item {
         anchors.fill: parent
         radius: 5
         color: Theme.withAlpha(Theme.steel, (root.enabled && mouse.containsMouse) ? 0.25 : 0)
+        scale: (root.enabled && mouse.pressed) ? 0.9 : ((root.enabled && mouse.containsMouse) ? 1.0 : 0.85)
         Behavior on color {
             ColorAnimation { duration: Theme.durFast }
+        }
+        Behavior on scale {
+            NumberAnimation {
+                duration: Theme.durFast
+                easing.type: Theme.easeSpring
+                easing.overshoot: 1.4
+            }
         }
     }
 
@@ -30,6 +38,10 @@ Item {
         font.family: Theme.iconFontFamily
         font.pixelSize: 12
         color: (root.enabled && mouse.containsMouse) ? root.hoverColor : root.baseColor
+        scale: (root.enabled && mouse.pressed) ? 0.92 : 1.0
+        Behavior on scale {
+            NumberAnimation { duration: Theme.durFast; easing.type: Theme.ease }
+        }
     }
 
     MouseArea {

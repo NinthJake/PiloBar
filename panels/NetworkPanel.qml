@@ -103,6 +103,13 @@ PanelCard {
             delegate: Rectangle {
                 id: netRow
                 required property var modelData
+                required property int index
+
+                RowReveal {
+                    target: netRow
+                    index: netRow.index
+                    tick: (Date.now() - Panels.openedAt < 400) ? root.openTick : 0
+                }
 
                 width: ListView.view.width
                 height: 32
@@ -262,6 +269,13 @@ PanelCard {
             delegate: Rectangle {
                 id: btRow
                 required property var modelData
+                required property int index
+
+                RowReveal {
+                    target: btRow
+                    index: btRow.index
+                    tick: (Date.now() - Panels.openedAt < 400) ? root.openTick : 0
+                }
 
                 width: ListView.view.width
                 height: 32

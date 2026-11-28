@@ -98,6 +98,13 @@ PanelCard {
                 delegate: Rectangle {
                     id: sinkRow
                     required property var modelData
+                    required property int index
+
+                    RowReveal {
+                        target: sinkRow
+                        index: sinkRow.index
+                        tick: (Date.now() - Panels.openedAt < 400) ? root.openTick : 0
+                    }
 
                     width: ListView.view.width
                     height: 30

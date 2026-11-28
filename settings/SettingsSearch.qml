@@ -35,6 +35,7 @@ ColumnLayout {
         { category: "calendar", label: "Week numbers", keywords: "iso week number calendar row" },
         { category: "calendar", label: "Holiday name", keywords: "footer holiday name calendar" },
         { category: "system", label: "Power profile", keywords: "battery balanced performance powerprofilesctl" },
+        { category: "advanced", label: "Motion", keywords: "animation animations transitions speed duration lively subtle off reduce motion spring" },
         { category: "advanced", label: "Settings file", keywords: "path export import backup reset defaults json" }
     ]
 
@@ -86,6 +87,13 @@ ColumnLayout {
         delegate: Rectangle {
             id: resultRow
             required property var modelData
+            required property int index
+
+            RowReveal {
+                target: resultRow
+                index: resultRow.index
+                tick: 1
+            }
 
             Layout.fillWidth: true
             implicitHeight: 44

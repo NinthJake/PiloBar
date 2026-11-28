@@ -21,8 +21,18 @@ Item {
         anchors.margins: 3
         radius: 6
         color: Theme.withAlpha(Theme.steel, mouse.containsMouse ? 0.25 : 0)
+        // The hover pill grows out of the icon and squashes on press, which is
+        // what makes the bar feel handled rather than painted.
+        scale: mouse.pressed ? 0.93 : (mouse.containsMouse ? 1.0 : 0.82)
         Behavior on color {
             ColorAnimation { duration: Theme.durFast }
+        }
+        Behavior on scale {
+            NumberAnimation {
+                duration: mouse.pressed ? Math.round(80 * Theme.motionScale) : Theme.durFast
+                easing.type: mouse.pressed ? Easing.OutQuad : Theme.easeSpring
+                easing.overshoot: 1.4
+            }
         }
     }
 
@@ -32,8 +42,15 @@ Item {
         font.family: Theme.iconFontFamily
         font.pixelSize: Theme.iconSize
         color: root.active ? Theme.teal : (mouse.containsMouse ? Theme.teal : root.baseColor)
+        scale: mouse.pressed ? 0.94 : (mouse.containsMouse ? 1.06 : 1.0)
         Behavior on color {
             ColorAnimation { duration: Theme.durFast }
+        }
+        Behavior on scale {
+            NumberAnimation {
+                duration: Theme.durFast
+                easing.type: Theme.ease
+            }
         }
     }
 
@@ -57,3 +74,4 @@ Item {
         onWheel: (wheel) => root.scrolled(wheel.angleDelta.y)
     }
 }
+

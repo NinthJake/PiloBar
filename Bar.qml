@@ -23,9 +23,13 @@ PanelWindow {
     // shape reaches past the body; `sideInset` keeps the outer islands clear of
     // the screen edge so a flare toward the screen edge is not clipped.
     readonly property real shapeRadius: Math.min(Settings.rounding, Theme.barHeight / 2)
-    readonly property real overhang: bar.flush ? 0
+    readonly property real shapeDepth: bar.flush ? 0
         : (Settings.shape === "bevel" ? Theme.barHeight
         : (Settings.shape === "s-curve" ? bar.shapeRadius : 0))
+
+    // How far the current shape reaches past the body. It follows the auto-hide
+    // flourish, so the flare retracts while the bar slides away.
+    readonly property real overhang: bar.shapeDepth * bar.flareClamped
 
     // Animated so a shape change glides the outer islands out of the way
     // instead of jumping them sideways.
@@ -33,7 +37,7 @@ PanelWindow {
 
     Behavior on sideInset {
         NumberAnimation {
-            duration: 340
+            duration: Theme.durSlow
             easing.type: Easing.OutCubic
         }
     }
@@ -61,20 +65,20 @@ PanelWindow {
             // Brief viscous resistance phase while the seam stretches taut,
             // followed by an elastic snap when the seam rips (or sews shut)!
             NumberAnimation {
-                duration: 460
+                duration: bar.durChrome + 80 * Theme.motionScale
                 easing.type: Easing.InOutBack
                 easing.overshoot: 1.15
             }
         }
     }
 
-    readonly property int durChrome: 380
+    readonly property int durChrome: Theme.durChrome
     readonly property int easeChrome: Easing.OutBack
     readonly property real overshootChrome: 0.85
 
     Timer {
         id: chromeAnimTimer
-        interval: 470
+        interval: bar.durChrome + 40 + 90 * Theme.motionScale
         repeat: false
         onTriggered: {
             bar.chromeAnimating = false
@@ -93,7 +97,7 @@ PanelWindow {
             property: "splitBounce"
             from: 1.0
             to: 0.94
-            duration: 95
+            duration: Math.round(95 * Theme.motionScale)
             easing.type: Easing.OutQuad
         }
         NumberAnimation {
@@ -101,7 +105,7 @@ PanelWindow {
             property: "splitBounce"
             from: 0.94
             to: 1.0
-            duration: 280
+            duration: Theme.durGlide
             easing.type: Easing.OutBack
             easing.overshoot: 1.4
         }
@@ -162,10 +166,27 @@ PanelWindow {
 
     Behavior on slide {
         NumberAnimation {
-            duration: Theme.durMed
-            easing.type: Theme.ease
+            // Slips away a little quicker than it comes back, so the reveal can
+            // land with its own flourish.
+            duration: bar.hiddenNow ? Theme.durMed : Theme.durSlide
+            easing.type: bar.hiddenNow ? Easing.InCubic : Theme.ease
         }
     }
+
+    // Auto-hide flourish: the chrome's flare — the S-curve cove / Bevel flare —
+    // collapses as the bar slides off its edge and blooms back with a slight
+    // overshoot when it returns. 1 = the configured shape, 0 = flattened.
+    property real hideFlare: hiddenNow ? 0 : 1
+
+    Behavior on hideFlare {
+        NumberAnimation {
+            duration: bar.hiddenNow ? Theme.durFast : Theme.durReveal
+            easing.type: bar.hiddenNow ? Easing.InCubic : Easing.OutBack
+            easing.overshoot: bar.hiddenNow ? 1.0 : 1.15
+        }
+    }
+
+    readonly property real flareClamped: Math.max(0, Math.min(1.2, bar.hideFlare))
 
     function reveal() {
         bar.barHidden = false
@@ -350,7 +371,7 @@ PanelWindow {
 
         Behavior on opacity {
             NumberAnimation {
-                duration: 240
+                duration: Theme.durMed
                 easing.type: Easing.OutCubic
             }
         }
@@ -525,6 +546,7 @@ PanelWindow {
         width: bar.flush ? bar.effectiveWidth : Math.max(0, (rightGroup.x + rightGroup.width) - leftGroup.x)
         shape: bar.flush ? "rounded" : Settings.shape
         radius: bar.flush ? 0 : bar.shapeRadius
+        flare: bar.flareClamped
         onTop: bar.onTop
         shapeLeftDocked: !bar.flush
         shapeRightDocked: !bar.flush
@@ -552,7 +574,7 @@ PanelWindow {
         }
         Behavior on opacity {
             NumberAnimation {
-                duration: bar.splittingToIslands ? 140 : 260
+                duration: bar.splittingToIslands ? Theme.durFast : Theme.durMed
                 easing.type: Easing.OutCubic
             }
         }
@@ -584,6 +606,7 @@ PanelWindow {
         width: Math.max(leftGroup.width * 0.9, leftGroup.width + (1.0 - bar.ripProgress) * Math.max(0, bar.leftSeamX - leftGroup.width))
         shape: Settings.shape
         radius: bar.shapeRadius * Math.max(0, Math.min(1, bar.ripProgress))
+        flare: bar.flareClamped
         onTop: bar.onTop
         topLeftRadius: bar.islandCornerRadius(bar.onTop, true)
         topRightRadius: bar.islandCornerRadius(bar.onTop, false)
@@ -614,7 +637,7 @@ PanelWindow {
         }
         Behavior on width {
             NumberAnimation {
-                duration: 240
+                duration: Theme.durMed
                 easing.type: Easing.OutCubic
             }
         }
@@ -654,6 +677,7 @@ PanelWindow {
         width: Math.max(centerGroup.width * 0.9, (centerGroup.x + centerGroup.width + (1.0 - bar.ripProgress) * Math.max(0, bar.rightSeamX - (centerGroup.x + centerGroup.width))) - x)
         shape: Settings.shape
         radius: bar.shapeRadius * Math.max(0, Math.min(1, bar.ripProgress))
+        flare: bar.flareClamped
         onTop: bar.onTop
         topLeftRadius: bar.islandCornerRadius(bar.onTop, false)
         topRightRadius: bar.islandCornerRadius(bar.onTop, false)
@@ -676,7 +700,7 @@ PanelWindow {
 
         Behavior on width {
             NumberAnimation {
-                duration: 240
+                duration: Theme.durMed
                 easing.type: Easing.OutCubic
             }
         }
@@ -710,6 +734,7 @@ PanelWindow {
         width: Math.max(rightGroup.width * 0.9, (bar.effectiveWidth - (bar.sideInset * Math.max(0, Math.min(1, bar.ripProgress)))) - x)
         shape: Settings.shape
         radius: bar.shapeRadius * Math.max(0, Math.min(1, bar.ripProgress))
+        flare: bar.flareClamped
         onTop: bar.onTop
         topLeftRadius: bar.islandCornerRadius(bar.onTop, false)
         topRightRadius: bar.islandCornerRadius(bar.onTop, true)
@@ -740,7 +765,7 @@ PanelWindow {
         }
         Behavior on width {
             NumberAnimation {
-                duration: 240
+                duration: Theme.durMed
                 easing.type: Easing.OutCubic
             }
         }
@@ -931,14 +956,14 @@ PanelWindow {
 
             Behavior on scale {
                 NumberAnimation {
-                    duration: 210
+                    duration: Theme.durMed
                     easing.type: Easing.OutBack
                     easing.overshoot: 1.15
                 }
             }
             Behavior on opacity {
                 NumberAnimation {
-                    duration: 150
+                    duration: Theme.durFast
                     easing.type: Easing.OutCubic
                 }
             }

@@ -73,8 +73,18 @@ Item {
                     font.pixelSize: Theme.fontSize
                     font.weight: cell.isActive ? Font.Bold : Font.Medium
                     color: cell.isActive ? Theme.teal : (cell.isUrgent ? Theme.error : (cell.isOccupied ? Theme.fg : Theme.muted))
+                    // The active number swells as it takes over (with a small
+                    // spring overshoot); the others shrink away a touch.
+                    scale: cell.isActive ? 1.1 : 0.96
                     Behavior on color {
                         ColorAnimation { duration: Theme.durFast }
+                    }
+                    Behavior on scale {
+                        NumberAnimation {
+                            duration: Theme.durMed
+                            easing.type: Theme.easeSpring
+                            easing.overshoot: 1.4
+                        }
                     }
                 }
 
@@ -87,6 +97,35 @@ Item {
         }
     }
 
+    // The underline slides to the new workspace and stretches on arrival, so a
+    // workspace switch has a moment of travel instead of a jump.
+    property real markStretch: 1.0
+
+    SequentialAnimation {
+        id: markPulse
+        NumberAnimation {
+            target: root
+            property: "markStretch"
+            from: 1.0
+            to: 1.3
+            duration: Math.round(90 * Theme.motionScale)
+            easing.type: Easing.OutQuad
+        }
+        NumberAnimation {
+            target: root
+            property: "markStretch"
+            from: 1.3
+            to: 1.0
+            duration: Theme.durMed
+            easing.type: Easing.OutCubic
+        }
+    }
+
+    onActivePosChanged: {
+        if (root.activePos >= 0 && Theme.motionOn)
+            markPulse.restart()
+    }
+
     Rectangle {
         id: mark
         visible: root.activePos >= 0
@@ -95,14 +134,8 @@ Item {
         color: Theme.teal
         x: row.x + root.activePos * (root.itemWidth + root.itemSpacing)
         y: row.y + row.height - 2
-        width: root.itemWidth
+        width: root.itemWidth * root.markStretch
         Behavior on x {
-            NumberAnimation {
-                duration: Theme.durFast
-                easing: Theme.ease
-            }
-        }
-        Behavior on width {
             NumberAnimation {
                 duration: Theme.durFast
                 easing: Theme.ease

@@ -9,6 +9,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Bar micro-tactility** — bar buttons now grow their hover pill in from
+  `scale: 0.82` (`OutBack`) and squash to `0.93` on press with the glyph
+  following (`1.06` on hover, `0.94` pressed); `IconButton`, `ActionButton` and
+  the clock do the same. The active workspace number swells to `1.1` with a
+  spring while the others sit at `0.96`, and the active underline does a short
+  stretch-and-settle after each switch instead of jumping width.
+- **Motion setting and shared motion tokens** — every animation now runs on
+  `Theme.durFast/Med/Glide/Slow/Chrome/Slide/Reveal` and two easings, all scaled
+  by a new **Settings → Advanced → Motion** choice: **Lively** (as designed),
+  **Subtle** (same motion at 60% length) or **Off** (every duration is 0, so
+  everything snaps to its end state). `Theme.motionOn` lets code skip the work
+  entirely when motion is off.
+- **Staggered reveals** — a `RowReveal` helper fades a row in from
+  `scale: 0.97` after a delay proportional to its position. Settings pages
+  cascade row by row, and the network, Bluetooth, sound and window-menu lists
+  (plus launcher results and search hits) settle in when they appear instead of
+  popping. Rows created later — scrolling a long list — stay still.
+- **Launcher selection glide** — the result list uses one highlight that
+  travels between rows (`highlightFollowsCurrentItem`) rather than each row
+  lighting up on its own, so hovering and the arrow keys make the selection
+  glide.
+- **Calendar month slide** — changing month slides the grid 22px out and back
+  in from the opposite side (direction follows the arrow/wheel) and crossfades
+  the month header with it.
+- **Auto-hide flare flourish** — with **Auto-hide** on and a shaped bar
+  (**S-curve** or **Bevel**), the chrome's flare now animates with the slide:
+  the cove/bevel collapses toward a plain block as the bar slips off its edge and
+  blooms back (with a short spring overshoot) once it has landed. Centered and
+  Islands bars reserve the shrinking flare in their island inset, so nothing is
+  clipped mid-animation.
 - **Shape morph animation** — changing **Shape** between **Rounded**,
   **S-curve**, and **Bevel** now morphs the bar's silhouette instead of snapping.
   `widgets/BarShape.qml` samples every silhouette into a 42-vertex polygon with

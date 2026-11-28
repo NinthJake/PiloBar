@@ -15,6 +15,10 @@ Rectangle {
     property string disabledReason: ""
     default property alias controlData: controlSlot.data
 
+    // Settings pages cascade: each row settles in after the one above it.
+    readonly property bool isSettingRow: true
+    property int revealIndex: 0
+
     Layout.fillWidth: true
     implicitHeight: Math.max(54, rowLayout.implicitHeight + 24)
     radius: 8
@@ -74,4 +78,30 @@ Rectangle {
         enabled: !root.available && root.disabledReason.length > 0
         onTapped: (eventPoint) => SettingsApp.showTip(root.disabledReason, eventPoint.scenePosition.x, eventPoint.scenePosition.y)
     }
+
+    RowReveal {
+        id: reveal
+        target: root
+    }
+
+    // Count the rows above this one so the page reveals top to bottom. A
+    // binding would not see siblings being added, so this runs once the page
+    // has been built.
+    Component.onCompleted: {
+        let n = 0
+        const p = root.parent
+        if (p) {
+            for (let i = 0; i < p.children.length; i++) {
+                const c = p.children[i]
+                if (c === root)
+                    break
+                if (c && c.isSettingRow === true)
+                    n++
+            }
+        }
+        reveal.index = n
+        reveal.play()
+    }
 }
+
+

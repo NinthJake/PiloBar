@@ -18,6 +18,10 @@ Item {
     property bool open: true
     property bool centered: false
 
+    // New results settle in with a short cascade; only rows created inside this
+    // window animate, so scrolling the list later stays quiet.
+    property real staggerUntil: 0
+
     readonly property var apps: DesktopEntries.applications.values
 
     readonly property var scopes: Settings.fileSearch ? [{ key: "apps", label: "Apps" }, { key: "files", label: "Files" }] : [{ key: "apps", label: "Apps" }]
@@ -140,6 +144,7 @@ Item {
 
     onQueryChanged: {
         currentIndex = 0
+        staggerUntil = Date.now() + 250
         if (mode === "files") {
             if (query.length >= 2 && locateAvailable)
                 locateDebounce.restart()
@@ -150,6 +155,7 @@ Item {
 
     onModeChanged: {
         currentIndex = 0
+        staggerUntil = Date.now() + 250
         if (mode === "files" && query.length >= 2 && locateAvailable)
             locateDebounce.restart()
     }
@@ -328,19 +334,37 @@ Item {
                 model: root.results
                 currentIndex: root.currentIndex
 
+                // One highlight that travels between rows instead of each row
+                // lighting up on its own. Hovering sets currentIndex, so the
+                // selection glides after the pointer and the arrow keys.
+                highlightFollowsCurrentItem: true
+                highlightMoveDuration: Theme.durFast + 60 * Theme.motionScale
+                highlightResizeDuration: Theme.durFast
+                highlight: Rectangle {
+                    width: list.width
+                    height: 46
+                    radius: 6
+                    color: Theme.withAlpha(Theme.steel, 0.3)
+                }
+
                 delegate: Rectangle {
                     id: row
                     required property var modelData
                     required property int index
-                    readonly property bool selected: index === root.currentIndex
+
+                    RowReveal {
+                        target: row
+                        index: row.index
+                        tick: (Date.now() < root.staggerUntil) ? 1 : 0
+                        stagger: 10
+                        maxDelay: 70
+                        fromScale: 0.98
+                    }
 
                     width: ListView.view.width
                     height: 46
                     radius: 6
-                    color: selected ? Theme.withAlpha(Theme.steel, 0.3) : (rowMouse.containsMouse ? Theme.withAlpha(Theme.steel, 0.15) : "transparent")
-                    Behavior on color {
-                        ColorAnimation { duration: Theme.durFast }
-                    }
+                    color: "transparent"
 
                     RowLayout {
                         anchors.fill: parent
@@ -468,3 +492,4 @@ Item {
         }
     }
 }
+

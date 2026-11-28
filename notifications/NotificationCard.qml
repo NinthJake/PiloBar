@@ -107,7 +107,7 @@ Rectangle {
             property: "opacity"
             from: 0
             to: 1
-            duration: 160
+            duration: Theme.durFast
             easing.type: Easing.OutCubic
         }
         NumberAnimation {
@@ -115,7 +115,7 @@ Rectangle {
             property: "scale"
             from: 0.88
             to: 1.0
-            duration: 220
+            duration: Theme.durMed
             easing.type: Easing.OutBack
             easing.overshoot: 1.15
         }
@@ -127,14 +127,14 @@ Rectangle {
             target: root
             property: "opacity"
             to: 0
-            duration: 120
+            duration: Theme.durFast
             easing.type: Easing.OutQuad
         }
         NumberAnimation {
             target: root
             property: "scale"
             to: 0.88
-            duration: 130
+            duration: Theme.durFast
             easing.type: Easing.InCubic
         }
         onFinished: {

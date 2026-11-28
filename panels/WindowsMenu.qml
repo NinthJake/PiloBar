@@ -106,6 +106,15 @@ PanelCard {
             delegate: Rectangle {
                 id: row
                 required property var modelData
+                required property int index
+
+                RowReveal {
+                    target: row
+                    index: row.index
+                    tick: (Date.now() - Panels.openedAt < 400) ? root.openTick : 0
+                    stagger: 12
+                    maxDelay: 70
+                }
 
                 width: ListView.view.width
                 height: modelData.type === "window" ? 42 : (modelData.type === "action" ? 32 : 24)

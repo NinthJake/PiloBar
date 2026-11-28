@@ -19,8 +19,16 @@ Item {
         anchors.margins: 3
         radius: 6
         color: Theme.withAlpha(Theme.steel, mouse.containsMouse ? 0.25 : 0)
+        scale: mouse.pressed ? 0.93 : (mouse.containsMouse ? 1.0 : 0.85)
         Behavior on color {
             ColorAnimation { duration: Theme.durFast }
+        }
+        Behavior on scale {
+            NumberAnimation {
+                duration: Theme.durFast
+                easing.type: Theme.easeSpring
+                easing.overshoot: 1.4
+            }
         }
     }
 

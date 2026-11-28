@@ -18,11 +18,19 @@ Rectangle {
     color: mouse.containsMouse ? Theme.withAlpha(root.danger ? Theme.error : Theme.steel, 0.25) : Theme.withAlpha(Theme.line, 0.45)
     border.width: 1
     border.color: mouse.containsMouse ? Theme.withAlpha(root.danger ? Theme.error : Theme.steel, 0.45) : Theme.withAlpha(Theme.line, 0.8)
+    scale: (root.enabled && mouse.pressed) ? 0.96 : 1.0
     Behavior on color {
         ColorAnimation { duration: Theme.durFast }
     }
     Behavior on border.color {
         ColorAnimation { duration: Theme.durFast }
+    }
+    Behavior on scale {
+        NumberAnimation {
+            duration: mouse.pressed ? Math.round(80 * Theme.motionScale) : Theme.durFast
+            easing.type: Theme.easeSpring
+            easing.overshoot: 1.3
+        }
     }
 
     RowLayout {
