@@ -124,6 +124,9 @@ fn taskbar(app: &AppState) -> Node {
     row.into()
 }
 
+/// Workspace cell width: two 18 px mono digits advance 21.6 px.
+const WS_CELL_W: u32 = 26;
+
 fn workspaces(app: &AppState, out_idx: usize) -> Node {
     let s = scheme();
     let name = &app.outs[out_idx].name;
@@ -162,7 +165,7 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
             s.muted
         };
         let mut cell = Stack::new()
-            .child(RectNode::new().size(22, BAR_H).tag(Target::Workspace(id)))
+            .child(RectNode::new().size(WS_CELL_W, BAR_H).tag(Target::Workspace(id)))
             .child(
                 TextNode::new(id.to_string())
                     .size(if is_active {
@@ -178,9 +181,9 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         if is_active {
             cell = cell.child(
                 Frame::new(
-                    Place::new(RectNode::new().size(22, 2).radius(1.0).bg(s.teal)).at(0, 30),
+                    Place::new(RectNode::new().size(WS_CELL_W, 2).radius(1.0).bg(s.teal)).at(0, 30),
                 )
-                .size(22, BAR_H),
+                .size(WS_CELL_W, BAR_H),
             );
         }
         row = row.child(cell);

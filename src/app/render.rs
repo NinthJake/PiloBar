@@ -240,7 +240,7 @@ fn identify_items(app: &AppState, i: usize) -> Vec<Item> {
             )
             .child(
                 TextNode::new(out.name.clone())
-                    .size(16.0)
+                    .size(crate::config::FONT_TITLE)
                     .family(crate::ui::render::font::Family::Sans)
                     .color(s.fg)
                     .width(240)
@@ -248,7 +248,7 @@ fn identify_items(app: &AppState, i: usize) -> Vec<Item> {
             )
             .child(
                 TextNode::new(format!("{}×{}", sw, sh))
-                    .size(12.0)
+                    .size(crate::config::FONT_MICRO)
                     .family(crate::ui::render::font::Family::Mono)
                     .color(s.muted)
                     .width(240)
@@ -256,9 +256,9 @@ fn identify_items(app: &AppState, i: usize) -> Vec<Item> {
             )
             .child(
                 TextNode::new("Click to dismiss")
-                    .size(9.5)
+                    .size(crate::config::FONT_MICRO)
                     .family(crate::ui::render::font::Family::Sans)
-                    .color(crate::config::alpha(s.muted, 0.8))
+                    .color(s.muted)
                     .width(240)
                     .halign(crate::ui::scene::HAlign::Center),
             ),

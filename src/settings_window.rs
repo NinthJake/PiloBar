@@ -1162,11 +1162,18 @@ impl SettingsWindow {
         );
         y += ROW_H;
 
+        let hint_w = right.saturating_sub(x);
         text(
             items,
             fonts,
-            "App results use the chosen order after fuzzy relevance. File results come from plocate (or fd) while you type (at least two characters) and open with xdg-open.",
-            Rect::new(x, y, right.saturating_sub(x), 54),
+            &crate::panels::wrap(
+                "App results use the chosen order after fuzzy relevance. File results come from plocate (or fd) while you type (at least two characters) and open with xdg-open.",
+                hint_w,
+                3,
+                fonts,
+                config::FONT_MICRO,
+            ),
+            Rect::new(x, y, hint_w, 54),
             config::FONT_MICRO,
             scheme().muted,
             Family::Sans,
@@ -1470,8 +1477,14 @@ impl SettingsWindow {
         text(
             items,
             fonts,
-            "Drag to arrange; edges and centres snap. Changes apply live and rewrite ~/.config/hypr/monitors.lua. Identify shows the numbers for 5 seconds.",
-            Rect::new(x, 260 + monitors.len() as u32 * 112 + 6, cw, 20),
+            &crate::panels::wrap(
+                "Drag to arrange; edges and centres snap. Changes apply live and rewrite ~/.config/hypr/monitors.lua. Identify shows the numbers for 5 seconds.",
+                cw,
+                2,
+                fonts,
+                config::FONT_MICRO,
+            ),
+            Rect::new(x, 260 + monitors.len() as u32 * 112 + 6, cw, 36),
             config::FONT_MICRO,
             s.muted,
             Family::Sans,
