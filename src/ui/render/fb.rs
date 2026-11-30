@@ -8,6 +8,8 @@
 //! Foundational primitive library — some ops exist for API completeness
 //! before callers need them, so dead-code lints are muted.
 
+use std::sync::OnceLock;
+
 /// A premultiplied ARGB pixel: `0xAARRGGBB`.
 pub type Premul = u32;
 
@@ -532,6 +534,100 @@ impl<'a> Buf<'a> {
         let ob = (src & 0xFF) * cov as u32 / 255 + (d & 0xFF) * inv / 255;
         self.px[i] = oa << 24 | or_ << 16 | og << 8 | ob;
     }
+
+    /// Source-over of glyph coverage in **linear light**.
+    ///
+    /// Glyph coverage is the fraction of a pixel the outline covers, so it is
+    /// a fraction of *light*, not of the sRGB-encoded value. [`blend_cov`]
+    /// blends it straight in sRGB, where a half-covered white pixel comes out
+    /// at 128 instead of the 188 that half the light encodes to; on a dark bar
+    /// that is exactly the "thin, faint stems" look of unhinted 1x text. Here
+    /// coverage is applied with the sRGB transfer functions (16-bit tables), so
+    /// the antialiased edge of a glyph keeps the light it should and small text
+    /// gains weight without moving a single glyph or advance.
+    ///
+    /// Text sits on cards that are 94–96 % opaque, so a translucent
+    /// destination is blended as if the card were opaque (its antialiased alpha
+    /// is still respected when the result is premultiplied); over a near-black
+    /// card that is within a few percent, and it keeps the path division-free.
+    #[inline]
+    pub fn blend_text(&mut self, x: u32, y: u32, src: Premul, cov: u8) {
+        let a = src >> 24;
+        // Fast path: fully covered opaque source simply replaces the pixel.
+        if cov == 255 && a == 255 {
+            if let Some(i) = self.idx(x, y) {
+                self.px[i] = src;
+            }
+            return;
+        }
+        let sa = a * cov as u32 / 255;
+        if sa == 0 {
+            return;
+        }
+        let Some(i) = self.idx(x, y) else { return };
+        let (dec, enc) = srgb_tables();
+        let d = self.px[i];
+        let inv = 255 - sa;
+        let da = d >> 24;
+        // `src` is premultiplied; recover the straight colour it carries.
+        let (sr, sg, sb) = if a == 255 {
+            (src >> 16 & 0xFF, src >> 8 & 0xFF, src & 0xFF)
+        } else {
+            (
+                (src >> 16 & 0xFF) * 255 / a,
+                (src >> 8 & 0xFF) * 255 / a,
+                (src & 0xFF) * 255 / a,
+            )
+        };
+        let lr = (dec[sr as usize] as u32 * sa + dec[(d >> 16 & 0xFF) as usize] as u32 * inv) / 255;
+        let lg = (dec[sg as usize] as u32 * sa + dec[(d >> 8 & 0xFF) as usize] as u32 * inv) / 255;
+        let lb = (dec[sb as usize] as u32 * sa + dec[(d & 0xFF) as usize] as u32 * inv) / 255;
+        let oa = sa + da * inv / 255;
+        let (or_, og, ob) = if oa == 255 {
+            (
+                enc[lr as usize] as u32,
+                enc[lg as usize] as u32,
+                enc[lb as usize] as u32,
+            )
+        } else {
+            // Re-premultiply by the true composite alpha.
+            (
+                enc[lr as usize] as u32 * oa / 255,
+                enc[lg as usize] as u32 * oa / 255,
+                enc[lb as usize] as u32 * oa / 255,
+            )
+        };
+        self.px[i] = oa << 24 | or_ << 16 | og << 8 | ob;
+    }
+}
+
+/// sRGB transfer tables: 8-bit channel → linear light (0..=65535), and linear
+/// light → 8-bit channel. Built once; 64 KiB, which the bar's RSS can ignore.
+fn srgb_tables() -> &'static ([u16; 256], [u8; 65536]) {
+    static TABLES: OnceLock<([u16; 256], [u8; 65536])> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut decode = [0u16; 256];
+        for (i, d) in decode.iter_mut().enumerate() {
+            let c = i as f32 / 255.0;
+            let lin = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+            *d = (lin * 65535.0).round() as u16;
+        }
+        let mut encode = [0u8; 65536];
+        for (i, e) in encode.iter_mut().enumerate() {
+            let lin = i as f32 / 65535.0;
+            let c = if lin <= 0.0031308 {
+                lin * 12.92
+            } else {
+                1.055 * lin.powf(1.0 / 2.4) - 0.055
+            };
+            *e = (c * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        (decode, encode)
+    })
 }
 
 #[cfg(test)]
@@ -711,6 +807,61 @@ mod tests {
         fb.view().fill(0xAA_11_22_33);
         fb.view().blend_cov(0, 0, 0xFF_FF_FF_FF, 0);
         assert_eq!(fb.pixel(0, 0), 0xAA_11_22_33);
+    }
+
+    #[test]
+    fn gamma_blend_keeps_half_the_light() {
+        // Half coverage of white over black is half the light, i.e. sRGB 188,
+        // not the 128 a straight sRGB blend gives.
+        let mut fb = Framebuf::new(1, 1);
+        fb.view().fill(0xFF_00_00_00);
+        fb.view().blend_text(0, 0, 0xFF_FF_FF_FF, 128);
+        let lit = (fb.pixel(0, 0) >> 16) & 0xFF;
+        assert!((184..=192).contains(&lit), "half light got {lit}");
+
+        let mut old = Framebuf::new(1, 1);
+        old.view().fill(0xFF_00_00_00);
+        old.view().blend_cov(0, 0, 0xFF_FF_FF_FF, 128);
+        let straight = (old.pixel(0, 0) >> 16) & 0xFF;
+        assert!(straight < 132, "straight sRGB blend got {straight}");
+        assert!(lit > straight + 50, "gamma blend must add real light");
+    }
+
+    #[test]
+    fn gamma_blend_full_coverage_is_the_source() {
+        let mut fb = Framebuf::new(1, 1);
+        fb.view().fill(0xFF_20_20_20);
+        fb.view().blend_text(0, 0, 0xFF_CD_CD_CD, 255);
+        assert_eq!(fb.pixel(0, 0), 0xFF_CD_CD_CD);
+    }
+
+    #[test]
+    fn gamma_blend_dark_text_on_light_thins() {
+        // The same law the other way: a dark stroke over a light card keeps the
+        // light it should, so its edges are lighter (thinner) than the sRGB
+        // blend would make them. No light theme is affected in the bar today,
+        // but text over an inverted card must not gain a halo.
+        let mut fb = Framebuf::new(1, 1);
+        fb.view().fill(0xFF_FF_FF_FF);
+        fb.view().blend_text(0, 0, 0xFF_00_00_00, 128);
+        let lit = (fb.pixel(0, 0) >> 16) & 0xFF;
+        assert!((184..=192).contains(&lit), "half light got {lit}");
+    }
+
+    #[test]
+    fn gamma_blend_keeps_translucent_dest_alpha() {
+        // Text over a 50 % card: full coverage becomes opaque, partial coverage
+        // ends between the two alphas, and the colour never exceeds its alpha.
+        let mut fb = Framebuf::new(1, 1);
+        fb.view().fill(premul([128, 128, 128, 128]));
+        fb.view().blend_text(0, 0, 0xFF_FF_FF_FF, 64);
+        let p = fb.pixel(0, 0);
+        let a = p >> 24;
+        assert!((130..=200).contains(&a), "composite alpha {a}");
+        let r = (p >> 16) & 0xFF;
+        assert!(r <= a, "premultiplied colour {r} exceeds alpha {a}");
+        fb.view().blend_text(0, 0, 0xFF_FF_FF_FF, 255);
+        assert_eq!(fb.pixel(0, 0), 0xFF_FF_FF_FF);
     }
 
     #[test]

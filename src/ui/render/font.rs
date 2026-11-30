@@ -193,7 +193,10 @@ impl Painter {
                     }
                     let cov = g.cov[row + i as usize];
                     if cov != 0 {
-                        b.blend_cov(x as u32, y, src, cov);
+                        // Glyph coverage is a fraction of light: composite it in
+                        // linear light, or small text comes out thin and faint
+                        // on the dark bar (see `Buf::blend_text`).
+                        b.blend_text(x as u32, y, src, cov);
                     }
                 }
             }
@@ -320,6 +323,46 @@ mod tests {
         );
         let lit = fb.count_where(|px| (px >> 24) == 0xFF && (px & 0x00FF_FFFF) > 0);
         assert!(lit > 20, "expected visible glyph pixels, got {lit}");
+    }
+
+    #[test]
+    fn small_text_keeps_its_light() {
+        // At 10 px an "l" stem is one pixel column: coverage blending in sRGB
+        // leaves it around half the text colour, linear light keeps most of it.
+        let p = painter();
+        let mut fb = Framebuf::new(40, 20);
+        fb.view().fill(0xFF_14_14_15);
+        p.text(
+            &mut fb.view(),
+            4,
+            15,
+            "l",
+            [205, 205, 205, 255],
+            10.0,
+            0.0,
+            None,
+        );
+        let mut max = 0u32;
+        let mut strong = 0u32;
+        for y in 0..20 {
+            for x in 0..40 {
+                let v = (fb.pixel(x, y) >> 16) & 0xFF;
+                if v > 0x30 {
+                    max = max.max(v);
+                    if v > 0xB4 {
+                        strong += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("10px stem: max {max}, near-full ink px {strong}");
+        // A straight sRGB blend would cap this stem near 0x9F; linear light
+        // has to keep it above 0xB0 or the fix is not reaching the glyphs.
+        assert!(
+            max >= 0xB0,
+            "stem should keep most of the text colour: {max}"
+        );
+        assert!(strong >= 1, "expected an inked stem column, got {strong}");
     }
 
     #[test]
