@@ -66,7 +66,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 inner.saturating_sub(110),
                 1,
                 &app.fonts,
-                11.0,
+                config::FONT_CAPTION,
             );
             let meta = if c.monitor.is_empty() {
                 format!("ws {}", c.workspace)
@@ -77,15 +77,15 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 .gap(1)
                 .child(
                     TextNode::new(title)
-                        .size(11.0)
+                        .size(config::FONT_CAPTION)
                         .family(Family::Sans)
                         .color(if active { s.teal } else { s.fg }),
                 )
                 .child(
                     TextNode::new(meta)
-                        .size(9.0)
+                        .size(config::FONT_MICRO)
                         .family(Family::Mono)
-                        .color(alpha(s.muted, 0.9)),
+                        .color(s.muted),
                 );
             let close_hover = app.input.hover.as_ref() == Some(&Target::WinClose(ci));
             let close = Stack::new()
@@ -97,12 +97,12 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 }))
                 .child(
                     TextNode::new(glyph::CLOSE)
-                        .size(10.0)
+                        .size(config::FONT_MICRO)
                         .family(Family::Mono)
                         .color(if close_hover {
                             s.error
                         } else {
-                            alpha(s.muted, 0.9)
+                            s.muted
                         }),
                 );
             let content = Row::new().gap(4).child(text).spacer().child(close);
@@ -124,10 +124,10 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     if !entry.actions.is_empty() {
                         col = col.child(
                             TextNode::new("Actions")
-                                .size(9.0)
+                                .size(config::FONT_MICRO)
                                 .family(Family::Sans)
                                 .tracking(0.7)
-                                .color(alpha(s.muted, 0.9)),
+                                .color(s.muted),
                         );
                         for (action_i, action) in entry.actions.iter().enumerate() {
                             let target = Target::AppAction(ai, action_i);
@@ -136,7 +136,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                                 .gap(8)
                                 .child(
                                     TextNode::new(glyph::RIGHT)
-                                        .size(10.0)
+                                        .size(config::FONT_MICRO)
                                         .family(Family::Mono)
                                         .color(if hov { s.teal } else { s.muted }),
                                 )
@@ -157,7 +157,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                             .gap(8)
                             .child(
                                 TextNode::new(glyph::SHUTDOWN)
-                                    .size(10.0)
+                                    .size(config::FONT_MICRO)
                                     .family(Family::Mono)
                                     .color(if hov { s.error } else { s.muted }),
                             )
@@ -188,9 +188,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         } else {
             "Click a window to focus · × closes"
         })
-        .size(9.5)
+        .size(config::FONT_MICRO)
         .family(Family::Sans)
-        .color(alpha(s.muted, 0.8)),
+        .color(s.muted),
     );
     col.into()
 }

@@ -946,7 +946,7 @@ impl SettingsWindow {
             fonts,
             "Pilo Settings",
             Rect::new(16, 16, SIDEBAR - 32, 28),
-            17.0,
+            config::FONT_TITLE,
             s.fg,
             Family::Sans,
             HAlign::Left,
@@ -969,9 +969,9 @@ impl SettingsWindow {
             fonts,
             &field_text,
             Rect::new(field.x + 10, field.y, field.w - 20, field.h),
-            10.5,
+            config::FONT_MICRO,
             if self.search.is_empty() {
-                alpha(s.muted, 0.85)
+                s.muted
             } else {
                 s.fg
             },
@@ -1002,7 +1002,7 @@ impl SettingsWindow {
                     fonts,
                     g,
                     Rect::new(area.x + 10, area.y, 16, area.h),
-                    13.0,
+                    config::FONT_SIZE,
                     if selected { s.bg } else { s.muted },
                     Family::Mono,
                     HAlign::Center,
@@ -1012,7 +1012,7 @@ impl SettingsWindow {
                     fonts,
                     label,
                     Rect::new(area.x + 34, area.y, area.w - 40, area.h),
-                    12.0,
+                    config::FONT_SMALL,
                     if selected { s.bg } else { s.fg },
                     Family::Sans,
                     HAlign::Left,
@@ -1027,8 +1027,8 @@ impl SettingsWindow {
                     fonts,
                     "No matches",
                     Rect::new(22, 98, SIDEBAR - 44, 24),
-                    10.5,
-                    alpha(s.muted, 0.85),
+                    config::FONT_MICRO,
+                    s.muted,
                     Family::Sans,
                     HAlign::Left,
                 );
@@ -1052,7 +1052,7 @@ impl SettingsWindow {
                     fonts,
                     label,
                     Rect::new(area.x + 10, area.y, area.w - 60, area.h),
-                    10.5,
+                    config::FONT_MICRO,
                     if hovered { s.teal } else { s.fg },
                     Family::Sans,
                     HAlign::Left,
@@ -1062,8 +1062,8 @@ impl SettingsWindow {
                     fonts,
                     CATEGORIES[*cat].0,
                     Rect::new(area.x + area.w - 64, area.y, 56, area.h),
-                    9.0,
-                    alpha(s.muted, 0.8),
+                    config::FONT_MICRO,
+                    s.muted,
                     Family::Sans,
                     HAlign::Right,
                 );
@@ -1075,8 +1075,8 @@ impl SettingsWindow {
             fonts,
             "Esc closes",
             Rect::new(16, h.saturating_sub(28), SIDEBAR - 32, 16),
-            9.5,
-            alpha(s.muted, 0.75),
+            config::FONT_MICRO,
+            s.muted,
             Family::Sans,
             HAlign::Left,
         );
@@ -1089,7 +1089,7 @@ impl SettingsWindow {
             fonts,
             title,
             Rect::new(x, 16, right.saturating_sub(x), 28),
-            16.0,
+            config::FONT_TITLE,
             s.fg,
             Family::Sans,
             HAlign::Left,
@@ -1167,8 +1167,8 @@ impl SettingsWindow {
             fonts,
             "App results use the chosen order after fuzzy relevance. File results come from plocate (or fd) while you type (at least two characters) and open with xdg-open.",
             Rect::new(x, y, right.saturating_sub(x), 54),
-            10.5,
-            alpha(scheme().muted, 0.85),
+            config::FONT_MICRO,
+            scheme().muted,
             Family::Sans,
             HAlign::Left,
         );
@@ -1202,8 +1202,8 @@ impl SettingsWindow {
                 "Reads and writes power-profiles-daemon; the selected profile is the real state."
             },
             Rect::new(x, y + ROW_H, right.saturating_sub(x), 40),
-            10.5,
-            alpha(scheme().muted, 0.85),
+            config::FONT_MICRO,
+            scheme().muted,
             Family::Sans,
             HAlign::Left,
         );
@@ -1236,7 +1236,7 @@ impl SettingsWindow {
                 fonts,
                 "No monitors reported by the compositor.",
                 Rect::new(x, 60, cw, 24),
-                11.0,
+                config::FONT_CAPTION,
                 s.muted,
                 Family::Sans,
                 HAlign::Left,
@@ -1292,7 +1292,7 @@ impl SettingsWindow {
                             if selected || hovered {
                                 s.teal
                             } else {
-                                alpha(s.muted, 0.8)
+                                s.muted
                             },
                         ),
                     tag: None,
@@ -1312,7 +1312,7 @@ impl SettingsWindow {
                     fonts,
                     &format!("{}  {}", i + 1, m.name),
                     Rect::new(r.x + 4, top, inner, 14),
-                    9.5,
+                    config::FONT_MICRO,
                     if selected { s.teal } else { s.fg },
                     Family::Sans,
                     HAlign::Center,
@@ -1324,8 +1324,8 @@ impl SettingsWindow {
                         fonts,
                         &format!("{}×{}", m.w, m.h),
                         Rect::new(r.x + 4, ty, inner, 13),
-                        8.5,
-                        alpha(s.muted, 0.9),
+                        config::FONT_MICRO,
+                        s.muted,
                         Family::Mono,
                         HAlign::Center,
                     );
@@ -1338,7 +1338,7 @@ impl SettingsWindow {
                         fonts,
                         &format!("{dx},{dy}"),
                         Rect::new(r.x + 4, ty, inner, 13),
-                        8.5,
+                        config::FONT_MICRO,
                         s.teal,
                         Family::Mono,
                         HAlign::Center,
@@ -1363,8 +1363,8 @@ impl SettingsWindow {
                     view.area.w.saturating_sub(12),
                     14,
                 ),
-                9.5,
-                alpha(s.muted, 0.8),
+                config::FONT_MICRO,
+                s.muted,
                 Family::Sans,
                 HAlign::Left,
             );
@@ -1380,7 +1380,7 @@ impl SettingsWindow {
                 tag: None,
             });
             let dim = if m.disabled {
-                alpha(s.muted, 0.7)
+                s.muted
             } else {
                 s.fg
             };
@@ -1389,7 +1389,7 @@ impl SettingsWindow {
                 fonts,
                 &m.name,
                 Rect::new(area.x + 14, area.y + 10, 150, 20),
-                12.5,
+                config::FONT_SMALL,
                 dim,
                 Family::Sans,
                 HAlign::Left,
@@ -1411,8 +1411,8 @@ impl SettingsWindow {
                     fmt_scale(m.scale)
                 ),
                 Rect::new(area.x + 14, area.y + 32, cw.saturating_sub(190), 18),
-                10.0,
-                alpha(s.muted, 0.9),
+                config::FONT_MICRO,
+                s.muted,
                 Family::Mono,
                 HAlign::Left,
             );
@@ -1431,7 +1431,7 @@ impl SettingsWindow {
                     fonts,
                     "Disabled",
                     Rect::new(area.x + 14, area.y + 58, 120, 26),
-                    11.0,
+                    config::FONT_CAPTION,
                     s.error,
                     Family::Sans,
                     HAlign::Left,
@@ -1472,8 +1472,8 @@ impl SettingsWindow {
             fonts,
             "Drag to arrange; edges and centres snap. Changes apply live and rewrite ~/.config/hypr/monitors.lua. Identify shows the numbers for 5 seconds.",
             Rect::new(x, 260 + monitors.len() as u32 * 112 + 6, cw, 20),
-            10.0,
-            alpha(s.muted, 0.8),
+            config::FONT_MICRO,
+            s.muted,
             Family::Sans,
             HAlign::Left,
         );
@@ -1513,8 +1513,8 @@ impl SettingsWindow {
             fonts,
             &settings::path().display().to_string(),
             Rect::new(x + 180, y, right.saturating_sub(x + 180), ROW_H),
-            9.5,
-            alpha(s.muted, 0.9),
+            config::FONT_MICRO,
+            s.muted,
             Family::Mono,
             HAlign::Left,
         );
@@ -1584,7 +1584,7 @@ impl SettingsWindow {
                 fonts,
                 "Reset every setting to its default?",
                 Rect::new(x + 180, y, right.saturating_sub(x + 360), ROW_H),
-                11.0,
+                config::FONT_CAPTION,
                 s.error,
                 Family::Sans,
                 HAlign::Left,
@@ -1608,7 +1608,7 @@ impl SettingsWindow {
                 fonts,
                 &self.notice,
                 Rect::new(x, y + 8, right.saturating_sub(x), 20),
-                10.0,
+                config::FONT_MICRO,
                 s.teal,
                 Family::Sans,
                 HAlign::Left,
@@ -1892,7 +1892,7 @@ impl SettingsWindow {
                 &app.fonts,
                 t.name,
                 Rect::new(area.x + 12, area.y + 8, card_w.saturating_sub(24), 20),
-                11.5,
+                config::FONT_CAPTION,
                 t.fg,
                 Family::Sans,
                 HAlign::Left,
@@ -1910,7 +1910,7 @@ impl SettingsWindow {
                     &app.fonts,
                     glyph::CHECK,
                     Rect::new(area.right().saturating_sub(28), area.y + 8, 16, 16),
-                    11.0,
+                    config::FONT_CAPTION,
                     t.teal,
                     Family::Mono,
                     HAlign::Center,
@@ -2053,8 +2053,8 @@ impl SettingsWindow {
             fonts,
             "Subtle keeps the shape of every animation at 60% of its time; Off snaps.",
             Rect::new(x, y + ROW_H, right.saturating_sub(x), 40),
-            10.5,
-            alpha(scheme().muted, 0.85),
+            config::FONT_MICRO,
+            scheme().muted,
             Family::Sans,
             HAlign::Left,
         );
@@ -2080,7 +2080,7 @@ impl SettingsWindow {
                 fonts,
                 section.label(),
                 Rect::new(cx, 60, col_w, 20),
-                11.5,
+                config::FONT_CAPTION,
                 s.fg,
                 Family::Sans,
                 HAlign::Left,
@@ -2111,7 +2111,7 @@ impl SettingsWindow {
                     fonts,
                     "≡",
                     Rect::new(area.x + 3, area.y, 14, area.h),
-                    9.0,
+                    config::FONT_MICRO,
                     if hovered {
                         alpha(s.teal, 0.85)
                     } else {
@@ -2125,7 +2125,7 @@ impl SettingsWindow {
                     fonts,
                     w.label(),
                     Rect::new(area.x + 20, area.y, area.w.saturating_sub(80), area.h),
-                    10.5,
+                    config::FONT_MICRO,
                     alpha(s.fg, if held { 0.45 } else { 1.0 }),
                     Family::Sans,
                     HAlign::Left,
@@ -2157,7 +2157,7 @@ impl SettingsWindow {
                         fonts,
                         g,
                         r,
-                        9.0,
+                        config::FONT_MICRO,
                         if hov && a == Action::RemoveWidget(*section, *w) {
                             s.error
                         } else if hov {
@@ -2202,8 +2202,8 @@ impl SettingsWindow {
                     fonts,
                     "Add",
                     Rect::new(cx, y, col_w, 16),
-                    9.0,
-                    alpha(s.muted, 0.8),
+                    config::FONT_MICRO,
+                    s.muted,
                     Family::Sans,
                     HAlign::Left,
                 );
@@ -2216,7 +2216,7 @@ impl SettingsWindow {
                         fonts,
                         glyph::PLUS,
                         Rect::new(area.x + 4, area.y, 14, area.h),
-                        9.5,
+                        config::FONT_MICRO,
                         if hov { s.teal } else { s.muted },
                         Family::Mono,
                         HAlign::Center,
@@ -2226,8 +2226,8 @@ impl SettingsWindow {
                         fonts,
                         w.label(),
                         Rect::new(area.x + 24, area.y, area.w.saturating_sub(24), area.h),
-                        10.5,
-                        if hov { s.teal } else { alpha(s.muted, 0.9) },
+                        config::FONT_MICRO,
+                        if hov { s.teal } else { s.muted },
                         Family::Sans,
                         HAlign::Left,
                     );
@@ -2262,7 +2262,7 @@ impl SettingsWindow {
                         fonts,
                         "≡",
                         Rect::new(gcx + 3, gy, 14, WIDGET_ROW_H),
-                        9.0,
+                        config::FONT_MICRO,
                         alpha(s.teal, 0.7),
                         Family::Mono,
                         HAlign::Center,
@@ -2272,7 +2272,7 @@ impl SettingsWindow {
                         fonts,
                         d.widget.label(),
                         Rect::new(gcx + 20, gy, col_w.saturating_sub(80), WIDGET_ROW_H),
-                        10.5,
+                        config::FONT_MICRO,
                         s.teal,
                         Family::Sans,
                         HAlign::Left,
@@ -2292,8 +2292,8 @@ impl SettingsWindow {
             fonts,
             "Drag a row to reorder, or use the arrows; × removes, + adds. The bar updates live.",
             Rect::new(x, WIDGET_ROWS_Y + 8 * WIDGET_ROW_STRIDE + 52, cw, 20),
-            10.0,
-            alpha(s.muted, 0.8),
+            config::FONT_MICRO,
+            s.muted,
             Family::Sans,
             HAlign::Left,
         );
@@ -2314,7 +2314,7 @@ impl SettingsWindow {
             fonts,
             "Pilo 0.1.0 · Rust",
             Rect::new(x, 60, right.saturating_sub(x), 24),
-            14.0,
+            config::FONT_HEAD,
             s.fg,
             Family::Sans,
             HAlign::Left,
@@ -2324,8 +2324,8 @@ impl SettingsWindow {
             fonts,
             "Settings are applied live and saved atomically.",
             Rect::new(x, 96, right.saturating_sub(x), 20),
-            11.0,
-            alpha(s.muted, 0.9),
+            config::FONT_CAPTION,
+            s.muted,
             Family::Sans,
             HAlign::Left,
         );
@@ -2334,7 +2334,7 @@ impl SettingsWindow {
             fonts,
             "~/.local/state/pilo/settings.json",
             Rect::new(x, 122, right.saturating_sub(x), 20),
-            10.5,
+            config::FONT_MICRO,
             s.fg,
             Family::Mono,
             HAlign::Left,
@@ -2344,8 +2344,8 @@ impl SettingsWindow {
             fonts,
             "config.rs holds the defaults; this file overrides them.",
             Rect::new(x, 148, right.saturating_sub(x), 20),
-            10.0,
-            alpha(s.muted, 0.8),
+            config::FONT_MICRO,
+            s.muted,
             Family::Sans,
             HAlign::Left,
         );
@@ -2377,7 +2377,7 @@ impl SettingsWindow {
             fonts,
             label,
             Rect::new(x, y, 300, ROW_H),
-            12.0,
+            config::FONT_SMALL,
             scheme().fg,
             Family::Sans,
             HAlign::Left,
@@ -2423,7 +2423,7 @@ impl SettingsWindow {
                 fonts,
                 label,
                 area,
-                10.5,
+                config::FONT_MICRO,
                 if *selected {
                     scheme().bg
                 } else if hovered {
@@ -2461,7 +2461,7 @@ impl SettingsWindow {
         items.push(scene::Item::Rect {
             rect: Rect::new(area.x + if on { 22 } else { 2 }, area.y + 3, 16, 16),
             style: scene::Style::default()
-                .bg(if on { s.bg } else { alpha(s.muted, 0.9) })
+                .bg(if on { s.bg } else { s.muted })
                 .radius(8.0),
             tag: None,
         });
@@ -2489,7 +2489,7 @@ impl SettingsWindow {
             fonts,
             label,
             Rect::new(area.x.saturating_sub(60), y, 52, ROW_H),
-            10.5,
+            config::FONT_MICRO,
             s.fg,
             Family::Mono,
             HAlign::Right,
@@ -2545,7 +2545,7 @@ impl SettingsWindow {
             fonts,
             label,
             area,
-            11.0,
+            config::FONT_CAPTION,
             if hovered && danger {
                 s.error
             } else if hovered {

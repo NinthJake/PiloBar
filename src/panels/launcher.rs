@@ -16,8 +16,8 @@ fn power_button(
 ) -> Node {
     let s = scheme();
     let hov = app.input.hover.as_ref() == Some(&target);
-    let gw = app.fonts.measure(Family::Mono, glyph_text, 11.0, 0.0);
-    let lw = app.fonts.measure(Family::Sans, label, 10.5, 0.0);
+    let gw = app.fonts.measure(Family::Mono, glyph_text, config::FONT_CAPTION, 0.0);
+    let lw = app.fonts.measure(Family::Sans, label, config::FONT_MICRO, 0.0);
     let w = gw + lw + 5 + 16;
     Stack::new()
         .child(RectNode::new().size(w, 30).tag(target))
@@ -31,7 +31,7 @@ fn power_button(
                 .gap(5)
                 .child(
                     TextNode::new(glyph_text)
-                        .size(11.0)
+                        .size(config::FONT_CAPTION)
                         .family(Family::Mono)
                         .color(if hov && danger {
                             s.error
@@ -41,7 +41,7 @@ fn power_button(
                             s.muted
                         }),
                 )
-                .child(TextNode::new(label).size(10.5).family(Family::Sans).color(
+                .child(TextNode::new(label).size(config::FONT_MICRO).family(Family::Sans).color(
                     if hov && danger {
                         s.error
                     } else if hov {
@@ -57,7 +57,7 @@ fn power_button(
 fn confirm_button(label: &str, target: Target, app: &AppState, danger: bool) -> Node {
     let s = scheme();
     let hov = app.input.hover.as_ref() == Some(&target);
-    let w = app.fonts.measure(Family::Sans, label, 11.0, 0.0) + 20;
+    let w = app.fonts.measure(Family::Sans, label, config::FONT_CAPTION, 0.0) + 20;
     Stack::new()
         .child(RectNode::new().size(w, 28).tag(target))
         .child(RectNode::new().size(w, 28).radius(7.0).bg(if hov {
@@ -67,7 +67,7 @@ fn confirm_button(label: &str, target: Target, app: &AppState, danger: bool) -> 
         }))
         .child(
             TextNode::new(label)
-                .size(11.0)
+                .size(config::FONT_CAPTION)
                 .family(Family::Sans)
                 .color(if hov && danger {
                     s.error
@@ -96,17 +96,17 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                 .gap(8)
                 .child(
                     TextNode::new(glyph::SEARCH)
-                        .size(14.0)
+                        .size(config::FONT_SIZE)
                         .family(Family::Mono)
                         .color(if placeholder {
-                            alpha(s.muted, 0.9)
+                            s.muted
                         } else {
                             s.teal
                         }),
                 )
-                .child(TextNode::new(shown).size(14.0).family(Family::Sans).color(
+                .child(TextNode::new(shown).size(config::FONT_SIZE).family(Family::Sans).color(
                     if placeholder {
-                        alpha(s.muted, 0.85)
+                        s.muted
                     } else {
                         s.fg
                     },
@@ -162,7 +162,7 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                         content = content.child(
                             Frame::new(
                                 TextNode::new(letter)
-                                    .size(12.0)
+                                    .size(config::FONT_SMALL)
                                     .family(Family::Mono)
                                     .color(s.fg)
                                     .halign(crate::ui::scene::HAlign::Center),
@@ -183,11 +183,17 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                                 .color(if selected { s.teal } else { s.fg }),
                         )
                         .child(
-                            TextNode::new(a.comment.clone())
-                                .size(9.5)
-                                .family(Family::Sans)
-                                .color(alpha(s.muted, 0.85))
-                                .width(inner.saturating_sub(70)),
+                            TextNode::new(crate::panels::elide(
+                                Family::Sans,
+                                &a.comment,
+                                inner.saturating_sub(70),
+                                &app.fonts,
+                                config::FONT_MICRO,
+                            ))
+                            .size(config::FONT_MICRO)
+                            .family(Family::Sans)
+                            .color(s.muted)
+                            .width(inner.saturating_sub(70)),
                         ),
                 );
                 col = col.child(row(
@@ -213,7 +219,7 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                     .gap(10)
                     .child(
                         TextNode::new(glyph::FILE)
-                            .size(15.0)
+                            .size(config::FONT_HEAD)
                             .family(Family::Mono)
                             .color(if selected { s.teal } else { s.muted }),
                     )
@@ -227,11 +233,17 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                                     .color(if selected { s.teal } else { s.fg }),
                             )
                             .child(
-                                TextNode::new(parent)
-                                    .size(9.0)
-                                    .family(Family::Mono)
-                                    .color(alpha(s.muted, 0.85))
-                                    .width(inner.saturating_sub(50)),
+                                TextNode::new(crate::panels::elide(
+                                    Family::Mono,
+                                    &parent,
+                                    inner.saturating_sub(50),
+                                    &app.fonts,
+                                    config::FONT_MICRO,
+                                ))
+                                .size(config::FONT_MICRO)
+                                .family(Family::Mono)
+                                .color(s.muted)
+                                .width(inner.saturating_sub(50)),
                             ),
                     );
                 col = col.child(row(
@@ -253,9 +265,9 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
     };
     col = col.child(
         TextNode::new(hint)
-            .size(9.5)
+            .size(config::FONT_MICRO)
             .family(Family::Sans)
-            .color(alpha(s.muted, 0.75)),
+            .color(s.muted),
     );
     col = col.child(RectNode::new().size(inner, 1).bg(alpha(s.line, 0.7)));
 
@@ -264,7 +276,7 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
             .gap(8)
             .child(
                 TextNode::new(format!("Confirm {}?", action.label()))
-                    .size(12.0)
+                    .size(config::FONT_SMALL)
                     .family(Family::Sans)
                     .color(s.fg),
             )

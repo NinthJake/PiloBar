@@ -58,6 +58,21 @@ pub fn body(text: impl Into<String>, size: f32, color: config::Rgba) -> Node {
         .into()
 }
 
+/// One line fitted to `max_w`, cut at a character with a trailing ellipsis.
+pub fn elide(family: Family, text: &str, max_w: u32, fonts: &FontSet, size: f32) -> String {
+    if fonts.measure(family, text, size, 0.0) <= max_w {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    while !out.is_empty() && fonts.measure(family, &format!("{out}…"), size, 0.0) > max_w {
+        out.pop();
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    format!("{out}…")
+}
+
 pub fn wrap(text: &str, max_w: u32, max_lines: usize, fonts: &FontSet, size: f32) -> String {
     if max_lines == 0 {
         return String::new();
@@ -144,7 +159,7 @@ pub fn icon_button(glyph_text: &str, target: Target, active: bool, app: &AppStat
         )
         .child(
             crate::ui::scene::TextNode::new(glyph_text)
-                .size(13.0)
+                .size(config::FONT_SIZE)
                 .family(Family::Mono)
                 .color(if active || hov { s.teal } else { s.fg }),
         )

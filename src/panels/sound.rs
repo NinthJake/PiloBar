@@ -65,23 +65,35 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 .gap(8)
                 .child(
                     TextNode::new(if selected { glyph::VOLUME } else { "\u{f10c}" })
-                        .size(12.0)
+                        .size(config::FONT_SMALL)
                         .family(Family::Mono)
                         .color(if selected { s.teal } else { s.muted }),
                 )
                 .child(
-                    TextNode::new(sink.description.clone())
-                        .size(config::FONT_SMALL)
+                    TextNode::new(crate::panels::elide(
+                        Family::Sans,
+                        &sink.description,
+                        inner.saturating_sub(150),
+                        &app.fonts,
+                        config::FONT_SMALL,
+                    ))
+                    .size(config::FONT_SMALL)
                         .family(Family::Sans)
                         .color(if selected { s.teal } else { s.fg }),
                 )
                 .spacer()
                 .child(
-                    TextNode::new(sink.name.clone())
-                        .size(9.5)
-                        .family(Family::Mono)
-                        .color(alpha(s.muted, 0.8))
-                        .width(120)
+                    TextNode::new(crate::panels::elide(
+                        Family::Mono,
+                        &sink.name,
+                        120,
+                        &app.fonts,
+                        config::FONT_MICRO,
+                    ))
+                    .size(config::FONT_MICRO)
+                    .family(Family::Mono)
+                    .color(s.muted)
+                    .width(120)
                         .halign(crate::ui::scene::HAlign::Right),
                 );
             col = col.child(row(
@@ -96,9 +108,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     }
 
     let hint = TextNode::new("Scroll the bar icon to adjust · drag the slider")
-        .size(10.0)
+        .size(config::FONT_MICRO)
         .family(Family::Sans)
-        .color(alpha(s.muted, 0.85));
+        .color(s.muted);
     col = col.child(hint);
     col.into()
 }

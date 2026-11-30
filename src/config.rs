@@ -62,7 +62,7 @@ pub const VAGUE: Scheme = Scheme {
     bg: rgb(0x141415),
     fg: rgb(0xcdcdcd),
     line: rgb(0x252530),
-    muted: rgb(0x606079),
+    muted: rgb(0x8787a0),
     teal: rgb(0xb4d4cf),
     steel: rgb(0x6e94b2),
     error: rgb(0xd8647e),
@@ -76,7 +76,7 @@ pub const GRUVBOX: Scheme = Scheme {
     bg: rgb(0x282828),
     fg: rgb(0xebdbb2),
     line: rgb(0x3c3836),
-    muted: rgb(0x928374),
+    muted: rgb(0xa4988b),
     teal: rgb(0xfabd2f),
     steel: rgb(0x83a598),
     error: rgb(0xfb4934),
@@ -104,7 +104,7 @@ pub const EVERFOREST: Scheme = Scheme {
     bg: rgb(0x2d353b),
     fg: rgb(0xd3c6aa),
     line: rgb(0x343f44),
-    muted: rgb(0x859289),
+    muted: rgb(0xa0aaa3),
     teal: rgb(0xa7c080),
     steel: rgb(0x7fbbb3),
     error: rgb(0xe67e80),
@@ -118,7 +118,7 @@ pub const ROSE_PINE: Scheme = Scheme {
     bg: rgb(0x191724),
     fg: rgb(0xe0def4),
     line: rgb(0x26233a),
-    muted: rgb(0x6e6a86),
+    muted: rgb(0x8c89a1),
     teal: rgb(0xc4a7e7),
     steel: rgb(0x31748f),
     error: rgb(0xeb6f92),
@@ -132,7 +132,7 @@ pub const CATPPUCCIN: Scheme = Scheme {
     bg: rgb(0x1e1e2e),
     fg: rgb(0xcdd6f4),
     line: rgb(0x313244),
-    muted: rgb(0x7f849c),
+    muted: rgb(0x8c91a6),
     teal: rgb(0x89b4fa),
     steel: rgb(0xcba6f7),
     error: rgb(0xf38ba8),
@@ -146,7 +146,7 @@ pub const DRACULA: Scheme = Scheme {
     bg: rgb(0x282a36),
     fg: rgb(0xf8f8f2),
     line: rgb(0x44475a),
-    muted: rgb(0x6272a4),
+    muted: rgb(0x909cbf),
     teal: rgb(0xbd93f9),
     steel: rgb(0x8be9fd),
     error: rgb(0xff5555),
@@ -160,7 +160,7 @@ pub const MATERIAL: Scheme = Scheme {
     bg: rgb(0x263238),
     fg: rgb(0xeeffff),
     line: rgb(0x314549),
-    muted: rgb(0x546e7a),
+    muted: rgb(0x8fa7b2),
     teal: rgb(0x82aaff),
     steel: rgb(0xc792ea),
     error: rgb(0xf07178),
@@ -174,7 +174,7 @@ pub const NORD: Scheme = Scheme {
     bg: rgb(0x2e3440),
     fg: rgb(0xd8dee9),
     line: rgb(0x3b4252),
-    muted: rgb(0x616e88),
+    muted: rgb(0x9fa8ba),
     teal: rgb(0x88c0d0),
     steel: rgb(0x81a1c1),
     error: rgb(0xbf616a),
@@ -386,10 +386,17 @@ pub const BAR_MARGIN: u32 = 8;
 pub const PANEL_RADIUS: f32 = 8.0;
 pub const PANEL_W: u32 = 340;
 
-pub const FONT_SIZE: f32 = 13.0;
-pub const FONT_SMALL: f32 = 12.0;
-pub const FONT_CAPTION: f32 = 11.0;
-pub const ICON_SIZE: f32 = 15.0;
+/// The type scale, in device pixels at 1x. Six steps about 8-12% apart:
+/// badges and units (micro), secondary labels (caption), list subtitles
+/// (small), body copy and the bar clock (size), page headers (head) and
+/// titles (title). Every text size comes from here.
+pub const FONT_MICRO: f32 = 12.0;
+pub const FONT_CAPTION: f32 = 13.0;
+pub const FONT_SMALL: f32 = 14.0;
+pub const FONT_SIZE: f32 = 15.5;
+pub const FONT_HEAD: f32 = 16.5;
+pub const FONT_TITLE: f32 = 18.0;
+pub const ICON_SIZE: f32 = 17.0;
 
 pub const DUR_FAST: f32 = 0.16;
 pub const DUR_MED: f32 = 0.20;

@@ -81,7 +81,7 @@ fn taskbar(app: &AppState) -> Node {
                 cell = cell.child(
                     Frame::new(
                         TextNode::new(letter)
-                            .size(11.0)
+                            .size(config::FONT_CAPTION)
                             .family(Family::Mono)
                             .color(s.fg)
                             .halign(crate::ui::scene::HAlign::Center),
@@ -166,11 +166,11 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
             .child(
                 TextNode::new(id.to_string())
                     .size(if is_active {
-                        14.0
+                        config::FONT_TITLE
                     } else if hov {
-                        13.0
+                        config::FONT_SIZE
                     } else {
-                        12.5
+                        config::FONT_SMALL
                     })
                     .family(Family::Mono)
                     .color(color),

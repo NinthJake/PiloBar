@@ -73,7 +73,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     } else {
                         glyph::WIFI
                     })
-                    .size(17.0)
+                    .size(config::FONT_TITLE)
                     .family(Family::Mono)
                     .color(if connected { s.teal } else { s.error }),
                 ),
@@ -83,23 +83,23 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 .gap(1)
                 .child(
                     TextNode::new(title)
-                        .size(14.0)
+                        .size(config::FONT_HEAD)
                         .family(Family::Sans)
                         .color(if connected { s.fg } else { s.muted }),
                 )
                 .child(
                     TextNode::new(sub)
-                        .size(10.0)
+                        .size(config::FONT_MICRO)
                         .family(Family::Mono)
-                        .color(alpha(s.muted, 0.9)),
+                        .color(s.muted),
                 ),
         )
         .spacer()
         .child(
             TextNode::new(n.backend.name())
-                .size(9.5)
+                .size(config::FONT_MICRO)
                 .family(Family::Mono)
-                .color(alpha(s.muted, 0.75)),
+                .color(s.muted),
         );
 
     let mut actions = Row::new().gap(6).child(text_button(
@@ -133,7 +133,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     .size(config::FONT_SMALL)
                     .family(Family::Mono)
                     .color(if app.model.net_pass.is_empty() {
-                        alpha(s.muted, 0.9)
+                        s.muted
                     } else {
                         s.fg
                     }),
@@ -150,9 +150,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     .child(field)
                     .child(
                         TextNode::new("Enter connects · Esc closes")
-                            .size(9.5)
+                            .size(config::FONT_MICRO)
                             .family(Family::Sans)
-                            .color(alpha(s.muted, 0.85)),
+                            .color(s.muted),
                     ),
             );
         }
@@ -188,13 +188,19 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     } else {
                         glyph::WIFI
                     })
-                    .size(11.0)
+                    .size(config::FONT_CAPTION)
                     .family(Family::Mono)
                     .color(if selected { s.teal } else { s.muted }),
                 )
                 .child(
-                    TextNode::new(net.ssid.clone())
-                        .size(config::FONT_SMALL)
+                    TextNode::new(crate::panels::elide(
+                        Family::Sans,
+                        &net.ssid,
+                        inner.saturating_sub(110),
+                        &app.fonts,
+                        config::FONT_SMALL,
+                    ))
+                    .size(config::FONT_SMALL)
                         .family(Family::Sans)
                         .color(color),
                 )
@@ -207,12 +213,12 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     } else {
                         String::new()
                     })
-                    .size(9.5)
+                    .size(config::FONT_MICRO)
                     .family(Family::Mono)
                     .color(if selected {
                         s.teal
                     } else {
-                        alpha(s.muted, 0.85)
+                        s.muted
                     })
                     .width(64)
                     .halign(HAlign::Right),
@@ -242,7 +248,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             .gap(8)
             .child(
                 TextNode::new(glyph::BLUETOOTH)
-                    .size(13.0)
+                    .size(config::FONT_SIZE)
                     .family(Family::Mono)
                     .color(if bt.powered { s.teal } else { s.muted }),
             )
@@ -268,9 +274,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             if bt.devices.is_empty() {
                 col = col.child(
                     TextNode::new("No paired devices")
-                        .size(10.0)
+                        .size(config::FONT_MICRO)
                         .family(Family::Sans)
-                        .color(alpha(s.muted, 0.9)),
+                        .color(s.muted),
                 );
             }
             for (i, d) in bt.devices.iter().take(5).enumerate() {
@@ -278,25 +284,31 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     .gap(8)
                     .child(
                         TextNode::new(glyph::BLUETOOTH)
-                            .size(11.0)
+                            .size(config::FONT_CAPTION)
                             .family(Family::Mono)
                             .color(if d.connected { s.teal } else { s.muted }),
                     )
                     .child(
-                        TextNode::new(d.name.clone())
-                            .size(config::FONT_SMALL)
+                        TextNode::new(crate::panels::elide(
+                            Family::Sans,
+                            &d.name,
+                            inner.saturating_sub(120),
+                            &app.fonts,
+                            config::FONT_SMALL,
+                        ))
+                        .size(config::FONT_SMALL)
                             .family(Family::Sans)
                             .color(if d.connected { s.teal } else { s.fg }),
                     )
                     .spacer()
                     .child(
                         TextNode::new(if d.connected { "connected" } else { "paired" })
-                            .size(9.5)
+                            .size(config::FONT_MICRO)
                             .family(Family::Mono)
                             .color(if d.connected {
                                 s.teal
                             } else {
-                                alpha(s.muted, 0.85)
+                                s.muted
                             })
                             .width(72)
                             .halign(HAlign::Right),
@@ -319,9 +331,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         } else {
             "Wi-Fi is off"
         })
-        .size(9.5)
+        .size(config::FONT_MICRO)
         .family(Family::Sans)
-        .color(alpha(s.muted, 0.8)),
+        .color(s.muted),
     );
     col.into()
 }

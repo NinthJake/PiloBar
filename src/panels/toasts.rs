@@ -34,7 +34,7 @@ pub fn build(app: &AppState, _out_idx: usize) -> Option<ToastScene> {
                 head = head.child(
                     Frame::new(
                         TextNode::new(glyph::NOTIFICATIONS)
-                            .size(15.0)
+                            .size(config::FONT_HEAD)
                             .family(Family::Mono)
                             .color(s.teal)
                             .halign(crate::ui::scene::HAlign::Center),
@@ -60,10 +60,10 @@ pub fn build(app: &AppState, _out_idx: usize) -> Option<ToastScene> {
                 .gap(1)
                 .child(
                     TextNode::new(app_line)
-                        .size(9.0)
+                        .size(config::FONT_MICRO)
                         .family(Family::Sans)
                         .tracking(0.6)
-                        .color(alpha(s.muted, 0.9)),
+                        .color(s.muted),
                 )
                 .child(
                     TextNode::new(wrap(
@@ -90,12 +90,12 @@ pub fn build(app: &AppState, _out_idx: usize) -> Option<ToastScene> {
                 }))
                 .child(
                     TextNode::new(glyph::CLOSE)
-                        .size(10.0)
+                        .size(config::FONT_MICRO)
                         .family(Family::Mono)
                         .color(if hov_close {
                             s.error
                         } else {
-                            alpha(s.muted, 0.9)
+                            s.muted
                         }),
                 ),
         );
@@ -124,12 +124,12 @@ pub fn build(app: &AppState, _out_idx: usize) -> Option<ToastScene> {
                     Stack::new()
                         .child(
                             RectNode::new()
-                                .size(app.fonts.measure(Family::Sans, label, 11.0, 0.0) + 16, 24)
+                                .size(app.fonts.measure(Family::Sans, label, config::FONT_CAPTION, 0.0) + 16, 24)
                                 .tag(Target::NotifAction(i, ai)),
                         )
                         .child(
                             RectNode::new()
-                                .size(app.fonts.measure(Family::Sans, label, 11.0, 0.0) + 16, 24)
+                                .size(app.fonts.measure(Family::Sans, label, config::FONT_CAPTION, 0.0) + 16, 24)
                                 .radius(6.0)
                                 .bg(if hov {
                                     alpha(s.teal, 0.2)
@@ -139,7 +139,7 @@ pub fn build(app: &AppState, _out_idx: usize) -> Option<ToastScene> {
                         )
                         .child(
                             TextNode::new(label.clone())
-                                .size(11.0)
+                                .size(config::FONT_CAPTION)
                                 .family(Family::Sans)
                                 .color(if hov { s.teal } else { s.fg }),
                         ),

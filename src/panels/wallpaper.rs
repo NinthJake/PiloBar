@@ -65,13 +65,13 @@ fn put_text(
 fn chip(app: &AppState, label: &str, target: Target, active: bool) -> Stack {
     let s = scheme();
     let hov = app.input.hover == Some(target.clone());
-    let w = app.fonts.measure(Family::Sans, label, 10.5, 0.0) + 22;
+    let w = app.fonts.measure(Family::Sans, label, config::FONT_MICRO, 0.0) + 22;
     Stack::new()
         .child(RectNode::new().size(w, 30).tag(target))
         .child(
             Frame::new(
                 TextNode::new(label)
-                    .size(10.5)
+                    .size(config::FONT_MICRO)
                     .family(Family::Sans)
                     .color(if active || hov { s.teal } else { s.fg }),
             )
@@ -144,8 +144,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             app,
             "No wallpapers in this folder",
             Rect::new(inner.x, card.y + card.h / 2, inner.w, 30),
-            14.0,
-            alpha(s.muted, 0.9),
+            config::FONT_HEAD,
+            s.muted,
             Family::Sans,
             HAlign::Center,
         );
@@ -172,7 +172,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         "WALLPAPERS",
         Rect::new(inner.x, card.y + 26, inner.w.saturating_sub(180), 30),
-        18.0,
+        config::FONT_TITLE,
         s.fg,
         Family::Sans,
         HAlign::Left,
@@ -182,8 +182,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         &format!("{} / {count}", sel + 1),
         Rect::new(inner.right().saturating_sub(180), card.y + 26, 180, 30),
-        11.0,
-        alpha(s.muted, 0.95),
+        config::FONT_CAPTION,
+        s.muted,
         Family::Mono,
         HAlign::Right,
     );
@@ -193,13 +193,13 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         &fit(
             &current_name,
             inner.w.saturating_sub(360),
-            11.0,
+            config::FONT_CAPTION,
             Family::Mono,
             app,
         ),
         Rect::new(inner.x, card.y + 54, inner.w.saturating_sub(360), 20),
-        11.0,
-        alpha(s.muted, 0.9),
+        config::FONT_CAPTION,
+        s.muted,
         Family::Mono,
         HAlign::Left,
     );
@@ -208,8 +208,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         "Scroll or ← → to browse · Enter to apply · Esc to close",
         Rect::new(inner.x, card.y + 54, inner.w, 20),
-        10.0,
-        alpha(s.muted, 0.8),
+        config::FONT_MICRO,
+        s.muted,
         Family::Sans,
         HAlign::Right,
     );
@@ -315,12 +315,12 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         &fit(
             &name,
             card.w.saturating_sub(pad * 2),
-            13.0,
+            config::FONT_SIZE,
             Family::Sans,
             app,
         ),
         Rect::new(card.x + pad, name_y, card.w.saturating_sub(pad * 2), 22),
-        13.0,
+        config::FONT_SIZE,
         s.fg,
         Family::Sans,
         HAlign::Center,
@@ -350,9 +350,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         .spacer()
         .child(
             TextNode::new("Wheel or arrows move the carousel")
-                .size(10.0)
+                .size(config::FONT_MICRO)
                 .family(Family::Sans)
-                .color(alpha(s.muted, 0.75)),
+                .color(s.muted),
         );
     let footer_y = card.bottom().saturating_sub(64);
     let row: Node = row.into();

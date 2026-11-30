@@ -61,7 +61,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         .child(icon_button(glyph::LEFT, Target::CalPrev, false, app))
         .child(
             TextNode::new(format!("{} {}", month_name(m), y))
-                .size(14.0)
+                .size(config::FONT_HEAD)
                 .family(Family::Sans)
                 .color(s.fg),
         )
@@ -83,7 +83,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     if week_numbers {
         wd_row = wd_row.child(
             TextNode::new("Wk")
-                .size(10.0)
+                .size(config::FONT_MICRO)
                 .family(Family::Mono)
                 .color(s.muted)
                 .width(cell_w)
@@ -93,7 +93,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     for d in wd_names.drain(..) {
         wd_row = wd_row.child(
             TextNode::new(d)
-                .size(10.0)
+                .size(config::FONT_MICRO)
                 .family(Family::Mono)
                 .color(s.muted)
                 .width(cell_w)
@@ -115,7 +115,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             let week_no = iso_week_of_cell(y, m, 1 - offset as i32 + (w * 7) as i32);
             r = r.child(
                 TextNode::new(week_no.to_string())
-                    .size(10.0)
+                    .size(config::FONT_MICRO)
                     .family(Family::Mono)
                     .color(s.muted)
                     .width(cell_w)
@@ -153,7 +153,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             } else if holiday.is_some() {
                 s.warning
             } else if dimmed {
-                alpha(s.muted, 0.55)
+                alpha(s.muted, 0.75)
             } else {
                 s.fg
             };
@@ -163,11 +163,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 .child(RectNode::new().size(inner_w, 24).radius(5.0).bg(bg))
                 .child(
                     TextNode::new(shown.to_string())
-                        .size(if is_today || holiday.is_some() {
-                            11.5
-                        } else {
-                            11.0
-                        })
+                        .size(config::FONT_CAPTION)
                         .family(Family::Mono)
                         .color(color),
                 );
@@ -210,12 +206,12 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     };
     let footer_is_holiday = !footer_text.is_empty() && !footer_text.starts_with("Scroll");
     let footer = TextNode::new(footer_text)
-        .size(10.0)
+        .size(config::FONT_MICRO)
         .family(Family::Sans)
         .color(if footer_is_holiday {
             s.warning
         } else {
-            alpha(s.muted, 0.8)
+            s.muted
         });
 
     let date_of = |y: i32, _: u32, d: u32| (y, d);
