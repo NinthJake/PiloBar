@@ -232,7 +232,7 @@ fn identify_items(app: &AppState, i: usize) -> Vec<Item> {
             .align(Align::Center)
             .child(
                 TextNode::new((i + 1).to_string())
-                    .size(64.0)
+                    .size(crate::config::FONT_HERO)
                     .family(crate::ui::render::font::Family::Mono)
                     .color(s.teal)
                     .width(240)

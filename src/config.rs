@@ -396,6 +396,8 @@ pub const FONT_SMALL: f32 = 14.0;
 pub const FONT_SIZE: f32 = 15.5;
 pub const FONT_HEAD: f32 = 16.5;
 pub const FONT_TITLE: f32 = 18.0;
+/// The display numeral on the Identify overlay, above the body scale.
+pub const FONT_HERO: f32 = 64.0;
 pub const ICON_SIZE: f32 = 17.0;
 
 pub const DUR_FAST: f32 = 0.16;
