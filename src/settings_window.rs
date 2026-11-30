@@ -2072,6 +2072,7 @@ impl SettingsWindow {
         let s = scheme();
         let cw = right.saturating_sub(x);
         let col_w = (cw.saturating_sub(24)) / 3;
+        let mut drag_line: Option<Rect> = None;
         for (i, section) in Section::ALL.iter().enumerate() {
             let cx = x + i as u32 * (col_w + 12);
             text(
@@ -2184,11 +2185,7 @@ impl SettingsWindow {
                                 d.target
                             };
                             let ly = WIDGET_ROWS_Y + gap as u32 * WIDGET_ROW_STRIDE;
-                            items.push(scene::Item::Rect {
-                                rect: Rect::new(cx, ly.saturating_sub(1), col_w, 2),
-                                style: scene::Style::default().bg(s.teal).radius(1.0),
-                                tag: None,
-                            });
+                            drag_line = Some(Rect::new(cx, ly.saturating_sub(1), col_w, 2));
                         }
                     }
                 }
@@ -2239,8 +2236,8 @@ impl SettingsWindow {
                 }
             }
         }
-        // The held row follows the pointer; it is drawn over the list so the
-        // insertion line stays visible beside it.
+        // The held row follows the pointer. The insertion line is drawn last,
+        // over both the list and the ghost, so the two never hide each other.
         if let Some(d) = self.layout_drag.as_ref() {
             if d.moved {
                 if let Some(col) = Section::ALL.iter().position(|s| *s == d.section) {
@@ -2282,6 +2279,13 @@ impl SettingsWindow {
                     );
                 }
             }
+        }
+        if let Some(line) = drag_line {
+            items.push(scene::Item::Rect {
+                rect: line,
+                style: scene::Style::default().bg(s.teal).radius(1.0),
+                tag: None,
+            });
         }
         text(
             items,
