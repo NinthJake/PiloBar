@@ -325,12 +325,19 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         }
     }
 
+    let hint = if n.powered {
+        "Click a network to connect · secured new networks ask for a passphrase"
+    } else {
+        "Wi-Fi is off"
+    };
     col = col.child(
-        TextNode::new(if n.powered {
-            "Click a network to connect · secured new networks ask for a passphrase"
-        } else {
-            "Wi-Fi is off"
-        })
+        TextNode::new(crate::panels::wrap(
+            hint,
+            inner,
+            3,
+            &app.fonts,
+            config::FONT_MICRO,
+        ))
         .size(config::FONT_MICRO)
         .family(Family::Sans)
         .color(s.muted),

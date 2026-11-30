@@ -1047,11 +1047,23 @@ impl SettingsWindow {
                         .radius(6.0),
                     tag: None,
                 });
+                let cat_name = CATEGORIES[*cat].0;
+                let cat_w = fonts
+                    .measure(Family::Sans, cat_name, config::FONT_MICRO, 0.0)
+                    .min(area.w.saturating_sub(60));
+                let cat_x = area.x + area.w.saturating_sub(8 + cat_w);
+                let label_w = cat_x.saturating_sub(area.x + 18);
                 text(
                     &mut items,
                     fonts,
-                    label,
-                    Rect::new(area.x + 10, area.y, area.w - 60, area.h),
+                    &crate::panels::elide(
+                        Family::Sans,
+                        label,
+                        label_w,
+                        fonts,
+                        config::FONT_MICRO,
+                    ),
+                    Rect::new(area.x + 10, area.y, label_w, area.h),
                     config::FONT_MICRO,
                     if hovered { s.teal } else { s.fg },
                     Family::Sans,
@@ -1060,8 +1072,8 @@ impl SettingsWindow {
                 text(
                     &mut items,
                     fonts,
-                    CATEGORIES[*cat].0,
-                    Rect::new(area.x + area.w - 64, area.y, 56, area.h),
+                    cat_name,
+                    Rect::new(cat_x, area.y, cat_w, area.h),
                     config::FONT_MICRO,
                     s.muted,
                     Family::Sans,
@@ -1521,11 +1533,23 @@ impl SettingsWindow {
         y += ROW_H;
 
         self.label(items, fonts, x, y, "Settings file");
+        // Stop short of the Open/Folder buttons on the right.
+        let path_x = x + 180;
+        let path_w = right
+            .saturating_sub(170)
+            .saturating_sub(8)
+            .saturating_sub(path_x);
         text(
             items,
             fonts,
-            &settings::path().display().to_string(),
-            Rect::new(x + 180, y, right.saturating_sub(x + 180), ROW_H),
+            &crate::panels::elide(
+                Family::Mono,
+                &settings::path().display().to_string(),
+                path_w,
+                fonts,
+                config::FONT_MICRO,
+            ),
+            Rect::new(path_x, y, path_w, ROW_H),
             config::FONT_MICRO,
             s.muted,
             Family::Mono,
