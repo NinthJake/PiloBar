@@ -28,6 +28,10 @@ pub const SID: u32 = 0xFFFF_FF00;
 
 const SIDEBAR: u32 = 224;
 const ROW_H: u32 = 46;
+/// Rows of the Layout page: y of the first one, its height and the pitch.
+const WIDGET_ROWS_Y: u32 = 86;
+const WIDGET_ROW_H: u32 = 24;
+const WIDGET_ROW_STRIDE: u32 = 26;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToggleKey {
@@ -65,6 +69,8 @@ pub enum Action {
     AddWidget(Section, Widget),
     RemoveWidget(Section, Widget),
     MoveWidget(Section, Widget, i32),
+    /// The body of a Layout row: press and drag it to reorder.
+    DragWidget(Section, Widget),
     PowerProfile(usize),
     DisplayToggle(usize),
     DisplayResolution(usize),
@@ -116,6 +122,7 @@ pub struct SettingsWindow {
     pressed: Option<(Action, Rect)>,
     drag: Option<(SliderKey, Rect)>,
     display_drag: Option<DisplayDrag>,
+    layout_drag: Option<LayoutDrag>,
 }
 
 #[derive(Clone, Copy)]
@@ -187,6 +194,20 @@ impl DisplayDrag {
     }
 }
 
+/// A widget row held by the pointer on the Layout page. The drag only starts
+/// moving once the pointer has travelled a few pixels, so a plain click on the
+/// row body does nothing.
+struct LayoutDrag {
+    section: Section,
+    widget: Widget,
+    start: (f32, f32),
+    /// The pointer position, used for the floating row.
+    pos: (f32, f32),
+    /// Absolute index the row would land on if dropped now.
+    target: usize,
+    moved: bool,
+}
+
 impl SettingsWindow {
     pub fn create(comp: &WlCompositor, xdg: &XdgWmBase, qh: &QueueHandle<AppState>) -> Self {
         let surface: WlSurface = comp.create_surface(qh, SID);
@@ -220,6 +241,7 @@ impl SettingsWindow {
             pressed: None,
             drag: None,
             display_drag: None,
+            layout_drag: None,
         }
     }
 
@@ -249,6 +271,7 @@ impl SettingsWindow {
         self.open = false;
         self.pressed = None;
         self.drag = None;
+        self.layout_drag = None;
         self.hover = None;
         self.surf.unmap();
     }
@@ -333,7 +356,10 @@ impl SettingsWindow {
     }
 
     pub fn on_leave(&mut self) {
-        if self.hover.is_some() {
+        // A pointer leave also ends the settings input (see Input::on_leave),
+        // so an unfinished row drag must not survive it.
+        let dropped = self.layout_drag.take().is_some_and(|d| d.moved);
+        if self.hover.is_some() || dropped {
             self.hover = None;
             self.surf.change = Change::Full;
         }
@@ -342,6 +368,22 @@ impl SettingsWindow {
     pub fn on_motion(&mut self, app: &mut AppState, x: f32, y: f32) {
         if self.display_drag.is_some() {
             self.drag_display_motion(app, x, y);
+            return;
+        }
+        if let Some(mut d) = self.layout_drag.take() {
+            d.pos = (x, y);
+            if !d.moved {
+                let dx = x - d.start.0;
+                let dy = y - d.start.1;
+                if dx * dx + dy * dy >= 9.0 {
+                    d.moved = true;
+                }
+            }
+            if d.moved {
+                d.target = layout_target_at(y, settings::layout(d.section).len());
+            }
+            self.layout_drag = Some(d);
+            self.surf.change = Change::Full;
             return;
         }
         if let Some((key, rect)) = self.drag {
@@ -366,6 +408,21 @@ impl SettingsWindow {
             self.start_display_drag(app, i, x, y);
             return;
         }
+        if let Action::DragWidget(section, widget) = action {
+            let target = settings::layout(section)
+                .iter()
+                .position(|w| *w == widget)
+                .unwrap_or(0);
+            self.layout_drag = Some(LayoutDrag {
+                section,
+                widget,
+                start: (x, y),
+                pos: (x, y),
+                target,
+                moved: false,
+            });
+            return;
+        }
         if let Action::Slider(key) = action {
             self.drag = Some((key, rect));
             self.apply_slider(app, key, rect, x);
@@ -377,6 +434,16 @@ impl SettingsWindow {
     pub fn on_release(&mut self, app: &mut AppState, _x: f32, _y: f32, _button: u32) {
         if self.display_drag.is_some() {
             self.finish_display_drag(app);
+            return;
+        }
+        if let Some(d) = self.layout_drag.take() {
+            if d.moved {
+                settings::move_widget_to(d.section, d.widget, d.target);
+                if let Some(qh) = app.qh.clone() {
+                    app.on_settings_changed(false, &qh);
+                }
+            }
+            self.surf.change = Change::Full;
             return;
         }
         if let Some((_, rect)) = self.drag {
@@ -726,6 +793,7 @@ impl SettingsWindow {
             Action::AddWidget(section, w) => settings::add_widget(section, w),
             Action::RemoveWidget(section, w) => settings::remove_widget(section, w),
             Action::MoveWidget(section, w, delta) => settings::move_widget(section, w, delta),
+            Action::DragWidget(_, _) => return,
             Action::LauncherSort(i) => {
                 let keys = ["name", "recent", "frequent"];
                 settings::update(|s| s.launcher_sort = keys[i.min(2)].into());
@@ -2017,24 +2085,53 @@ impl SettingsWindow {
                 HAlign::Left,
             );
             let active = settings::layout(*section);
-            let mut y = 86;
+            let mut y = WIDGET_ROWS_Y;
             for (pos, w) in active.iter().enumerate() {
-                let area = Rect::new(cx, y, col_w, 24);
+                let area = Rect::new(cx, y, col_w, WIDGET_ROW_H);
+                let hovered = self.hover == Some(Action::DragWidget(*section, *w));
+                let held = self
+                    .layout_drag
+                    .as_ref()
+                    .is_some_and(|d| d.moved && d.section == *section && d.widget == *w);
+                let bg = if held {
+                    alpha(s.line, 0.1)
+                } else if hovered {
+                    alpha(s.line, 0.34)
+                } else {
+                    alpha(s.line, 0.2)
+                };
                 items.push(scene::Item::Rect {
                     rect: area,
-                    style: scene::Style::default().bg(alpha(s.line, 0.2)).radius(5.0),
+                    style: scene::Style::default().bg(bg).radius(5.0),
                     tag: None,
                 });
                 text(
                     items,
                     fonts,
+                    "≡",
+                    Rect::new(area.x + 3, area.y, 14, area.h),
+                    9.0,
+                    if hovered {
+                        alpha(s.teal, 0.85)
+                    } else {
+                        alpha(s.muted, 0.55)
+                    },
+                    Family::Mono,
+                    HAlign::Center,
+                );
+                text(
+                    items,
+                    fonts,
                     w.label(),
-                    Rect::new(area.x + 6, area.y, area.w.saturating_sub(66), area.h),
+                    Rect::new(area.x + 20, area.y, area.w.saturating_sub(80), area.h),
                     10.5,
-                    s.fg,
+                    alpha(s.fg, if held { 0.45 } else { 1.0 }),
                     Family::Sans,
                     HAlign::Left,
                 );
+                // The row body starts the drag; the arrows and × are pushed
+                // after it so they still win the reverse hit search.
+                hits.push((area, Action::DragWidget(*section, *w)));
                 let up = Rect::new(area.right().saturating_sub(54), area.y + 4, 16, 16);
                 let down = Rect::new(area.right().saturating_sub(36), area.y + 4, 16, 16);
                 let del = Rect::new(area.right().saturating_sub(18), area.y + 4, 16, 16);
@@ -2074,7 +2171,27 @@ impl SettingsWindow {
                     );
                     hits.push((r, a));
                 }
-                y += 26;
+                y += WIDGET_ROW_STRIDE;
+            }
+            // Where a held row will land: the gap between two rows.
+            if let Some(d) = self.layout_drag.as_ref() {
+                if d.moved && d.section == *section {
+                    if let Some(pos) = active.iter().position(|k| *k == d.widget) {
+                        if d.target != pos {
+                            let gap = if d.target > pos {
+                                d.target + 1
+                            } else {
+                                d.target
+                            };
+                            let ly = WIDGET_ROWS_Y + gap as u32 * WIDGET_ROW_STRIDE;
+                            items.push(scene::Item::Rect {
+                                rect: Rect::new(cx, ly.saturating_sub(1), col_w, 2),
+                                style: scene::Style::default().bg(s.teal).radius(1.0),
+                                tag: None,
+                            });
+                        }
+                    }
+                }
             }
             let inactive: Vec<Widget> = Widget::ALL
                 .iter()
@@ -2122,11 +2239,55 @@ impl SettingsWindow {
                 }
             }
         }
+        // The held row follows the pointer; it is drawn over the list so the
+        // insertion line stays visible beside it.
+        if let Some(d) = self.layout_drag.as_ref() {
+            if d.moved {
+                if let Some(col) = Section::ALL.iter().position(|s| *s == d.section) {
+                    let gcx = x + col as u32 * (col_w + 12);
+                    let n = settings::layout(d.section).len().max(1) as u32;
+                    let first = WIDGET_ROWS_Y as f32;
+                    let last =
+                        first + (n - 1) as f32 * WIDGET_ROW_STRIDE as f32 + WIDGET_ROW_H as f32;
+                    let gy = (d.pos.1 - WIDGET_ROW_H as f32 / 2.0)
+                        .clamp(first, last - WIDGET_ROW_H as f32)
+                        .round() as u32;
+                    items.push(scene::Item::Rect {
+                        rect: Rect::new(gcx, gy, col_w, WIDGET_ROW_H),
+                        style: scene::Style::default()
+                            .bg(alpha(s.bg, 0.94))
+                            .radius(5.0)
+                            .border(1.0, alpha(s.teal, 0.85)),
+                        tag: None,
+                    });
+                    text(
+                        items,
+                        fonts,
+                        "≡",
+                        Rect::new(gcx + 3, gy, 14, WIDGET_ROW_H),
+                        9.0,
+                        alpha(s.teal, 0.7),
+                        Family::Mono,
+                        HAlign::Center,
+                    );
+                    text(
+                        items,
+                        fonts,
+                        d.widget.label(),
+                        Rect::new(gcx + 20, gy, col_w.saturating_sub(80), WIDGET_ROW_H),
+                        10.5,
+                        s.teal,
+                        Family::Sans,
+                        HAlign::Left,
+                    );
+                }
+            }
+        }
         text(
             items,
             fonts,
-            "Use the arrows to reorder, × to remove, + to add. The bar updates live.",
-            Rect::new(x, 86 + 8 * 26 + 52, cw, 20),
+            "Drag a row to reorder, or use the arrows; × removes, + adds. The bar updates live.",
+            Rect::new(x, WIDGET_ROWS_Y + 8 * WIDGET_ROW_STRIDE + 52, cw, 20),
             10.0,
             alpha(s.muted, 0.8),
             Family::Sans,
@@ -2419,6 +2580,17 @@ fn text(
     items.extend(scene::layout(&node, area, fonts));
 }
 
+/// The row a held Layout widget would land on: the one whose centre is nearest
+/// to `y` in a column of `len` rows.
+fn layout_target_at(y: f32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let centre = WIDGET_ROWS_Y as f32 + WIDGET_ROW_H as f32 / 2.0;
+    let idx = ((y - centre) / WIDGET_ROW_STRIDE as f32).round();
+    idx.clamp(0.0, (len - 1) as f32) as usize
+}
+
 fn fmt_hz(h: f32) -> String {
     let s = format!("{h:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -2670,6 +2842,17 @@ mod tests {
         assert!(search_results("disp").iter().any(|(_, c)| *c == 7));
         assert!(search_results("power").iter().any(|(_, c)| *c == 6));
         assert!(search_results("").is_empty());
+    }
+
+    #[test]
+    fn layout_drag_targets_the_nearest_row() {
+        assert_eq!(layout_target_at(0.0, 5), 0);
+        assert_eq!(layout_target_at(98.0, 5), 0);
+        assert_eq!(layout_target_at(124.0, 5), 1);
+        assert_eq!(layout_target_at(202.0, 5), 4);
+        assert_eq!(layout_target_at(10_000.0, 5), 4);
+        assert_eq!(layout_target_at(98.0, 1), 0);
+        assert_eq!(layout_target_at(98.0, 0), 0);
     }
 }
 

@@ -325,6 +325,25 @@ pub fn move_widget(section: Section, w: Widget, delta: i32) {
     });
 }
 
+/// Move a widget to an absolute index in its section (the drop of a drag).
+pub fn move_widget_to(section: Section, w: Widget, index: usize) {
+    update(|s| reorder_widget(s.layout.get_mut(section), w.key(), index));
+}
+
+/// Remove `key` and insert it so that it ends up at `index` (clamped to the
+/// list). A no-op when the key is absent or already there.
+fn reorder_widget(list: &mut Vec<String>, key: &str, index: usize) {
+    let Some(pos) = list.iter().position(|k| k == key) else {
+        return;
+    };
+    let target = index.min(list.len().saturating_sub(1));
+    if target == pos || list.is_empty() {
+        return;
+    }
+    let item = list.remove(pos);
+    list.insert(target, item);
+}
+
 pub fn toggle_widget(section: Section, w: Widget) {
     update(|s| {
         let list = s.layout.get_mut(section);
@@ -598,4 +617,28 @@ fn from_qml(v: serde_json::Value) -> Settings {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_widget;
+
+    fn keys(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn reorder_widget_moves_to_an_absolute_index() {
+        let mut list = keys(&["a", "b", "c", "d"]);
+        reorder_widget(&mut list, "b", 3);
+        assert_eq!(list, keys(&["a", "c", "d", "b"]));
+        reorder_widget(&mut list, "b", 0);
+        assert_eq!(list, keys(&["b", "a", "c", "d"]));
+        reorder_widget(&mut list, "b", 0);
+        assert_eq!(list, keys(&["b", "a", "c", "d"]));
+        reorder_widget(&mut list, "c", 99);
+        assert_eq!(list, keys(&["b", "a", "d", "c"]));
+        reorder_widget(&mut list, "missing", 1);
+        assert_eq!(list, keys(&["b", "a", "d", "c"]));
+    }
 }
