@@ -1,0 +1,404 @@
+//! The bar: chrome geometry, section placement, and the scene items.
+
+pub mod chrome;
+pub mod icons;
+pub mod launcher_data;
+pub mod widgets;
+
+use std::sync::Arc;
+
+use crate::app::surface::Hit;
+use crate::app::AppState;
+use crate::config::{self, alpha, scheme, Chrome, Edge, ShapeKind, BAR_H};
+use crate::model::Target;
+use crate::settings::{self, Section};
+use crate::ui::render::fb::Rect;
+use crate::ui::scene::{self, Corners, Item, Node, Style};
+
+pub struct BarScene {
+    pub items: Vec<Item>,
+    pub hits: Vec<Hit>,
+    pub input: Vec<[i32; 4]>,
+}
+
+impl BarScene {
+    fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            hits: Vec::new(),
+            input: Vec::new(),
+        }
+    }
+}
+
+fn corner(docked: bool, side: bool, rounding: f32, attach: bool) -> f32 {
+    if !attach || (!docked && !side) {
+        rounding
+    } else {
+        0.0
+    }
+}
+
+fn shape_items(
+    items: &mut Vec<Item>,
+    kind: ShapeKind,
+    x: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    corners: Corners,
+    flare: f32,
+    on_top: bool,
+    dock_l: bool,
+    dock_r: bool,
+    color: config::Rgba,
+    tag: Option<Target>,
+) {
+    if w <= 0.0 {
+        return;
+    }
+    let (pts, reach) = chrome::outline(kind, w, h, radius, corners, flare, on_top, dock_l, dock_r);
+    if pts.is_empty() {
+        return;
+    }
+    let dx = x - reach;
+    let points: Vec<(f32, f32)> = pts.into_iter().map(|(px, py)| (px + dx, py)).collect();
+    items.push(Item::Shape {
+        points: Arc::new(points),
+        color,
+        tag,
+    });
+}
+
+fn push_section(
+    items: &mut Vec<Item>,
+    node: &Node,
+    area: Rect,
+    fonts: &crate::ui::render::font::FontSet,
+) {
+    let mut v = scene::layout(node, area, fonts);
+    items.append(&mut v);
+}
+
+fn item_tag_rect(item: &Item) -> Option<(Rect, &Target)> {
+    match item {
+        Item::Rect {
+            rect, tag: Some(t), ..
+        }
+        | Item::Text {
+            rect, tag: Some(t), ..
+        }
+        | Item::Icon {
+            rect, tag: Some(t), ..
+        }
+        | Item::Image {
+            rect, tag: Some(t), ..
+        } => Some((*rect, t)),
+        _ => None,
+    }
+}
+
+/// Shift the display list by a signed offset, dropping anything fully outside.
+fn shift(items: Vec<Item>, hits: Vec<Hit>, dx: i32, dy: i32) -> (Vec<Item>, Vec<Hit>) {
+    if dx == 0 && dy == 0 {
+        return (items, hits);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let shifted = shift_item(it, dx, dy);
+        if let Some(it) = shifted {
+            out.push(it);
+        }
+    }
+    let hits = hits
+        .into_iter()
+        .filter_map(|h| {
+            let x = h.rect.x as i32 + dx;
+            let y = h.rect.y as i32 + dy;
+            if x < 0 || y < 0 {
+                return None;
+            }
+            Some(Hit {
+                rect: Rect::new(x as u32, y as u32, h.rect.w, h.rect.h),
+                target: h.target,
+            })
+        })
+        .collect();
+    (out, hits)
+}
+
+fn shift_rect(r: Rect, dx: i32, dy: i32) -> Option<Rect> {
+    let x = r.x as i32 + dx;
+    let y = r.y as i32 + dy;
+    let x1 = r.right() as i32 + dx;
+    let y1 = r.bottom() as i32 + dy;
+    if x1 <= 0 || y1 <= 0 {
+        return None;
+    }
+    let x = x.max(0);
+    let y = y.max(0);
+    Some(Rect::new(
+        x as u32,
+        y as u32,
+        (x1 - x).max(0) as u32,
+        (y1 - y).max(0) as u32,
+    ))
+}
+
+fn shift_item(mut it: Item, dx: i32, dy: i32) -> Option<Item> {
+    match &mut it {
+        Item::Rect { rect, .. }
+        | Item::Text { rect, .. }
+        | Item::Icon { rect, .. }
+        | Item::Image { rect, .. } => {
+            *rect = shift_rect(*rect, dx, dy)?;
+        }
+        Item::Shape { points, .. } => {
+            let moved: Vec<(f32, f32)> = points
+                .iter()
+                .map(|(x, y)| (x + dx as f32, y + dy as f32))
+                .collect();
+            if moved.iter().all(|(_, y)| *y < 0.0) {
+                return None;
+            }
+            *points = Arc::new(moved);
+        }
+        Item::Line { x0, y0, x1, y1, .. } => {
+            *x0 += dx as f32;
+            *x1 += dx as f32;
+            *y0 += dy as f32;
+            *y1 += dy as f32;
+        }
+    }
+    Some(it)
+}
+
+pub fn build(app: &AppState, idx: usize) -> BarScene {
+    let out = &app.outs[idx];
+    let w = if out.screen_w > 0 {
+        out.screen_w
+    } else if let Some((cw, _)) = out.bar.conf {
+        cw
+    } else {
+        return BarScene::empty();
+    };
+    let h = BAR_H;
+    if w == 0 {
+        return BarScene::empty();
+    }
+    let s = scheme();
+    let chrome = settings::chrome();
+    let shape = settings::shape();
+    let on_top = settings::edge() == Edge::Top;
+    let hidden = settings::auto_hide() && app.hidden;
+    let flare = app.flare.value().clamp(0.0, 1.2);
+    let opacity = settings::opacity().clamp(0.0, 1.0);
+    let rounding = settings::rounding();
+    let attach = settings::attach_edges();
+
+    let left_node = widgets::section(app, idx, &settings::layout(Section::Left));
+    let center_node = widgets::section(app, idx, &settings::layout(Section::Center));
+    let right_node = widgets::section(app, idx, &settings::layout(Section::Right));
+    let ctx = scene::Ctx { fonts: &app.fonts };
+    let left_rw = left_node.measure(&ctx).w;
+    let center_rw = center_node.measure(&ctx).w;
+    let right_rw = right_node.measure(&ctx).w;
+
+    let islands = chrome == Chrome::Islands;
+    let pad = if islands { 12 } else { 16 };
+    let base_left = left_rw + pad;
+    let base_center = center_rw + pad;
+    let base_right = right_rw + pad;
+
+    let shape_radius = rounding.min(h as f32 / 2.0);
+    let shape_depth = match chrome {
+        Chrome::Flush => 0.0,
+        _ => match shape {
+            ShapeKind::Bevel => h as f32,
+            ShapeKind::SCurve => shape_radius,
+            ShapeKind::Rounded => 0.0,
+        },
+    };
+    let overhang = shape_depth * flare;
+    let side_inset = if islands && !attach { overhang } else { 0.0 };
+
+    let max_side = ((w as f32 - base_center as f32) / 2.0 - 6.0 - side_inset).max(0.0) as u32;
+    let left_gw = base_left.min(max_side);
+    let center_gw = base_center;
+    let right_gw = base_right.min(max_side);
+
+    let center_x = (w.saturating_sub(center_gw)) / 2;
+    let (left_x, right_x) = match chrome {
+        Chrome::Flush | Chrome::Islands => (
+            side_inset.round() as u32,
+            w.saturating_sub(right_gw)
+                .saturating_sub(side_inset.round() as u32),
+        ),
+        Chrome::Centered => (
+            center_x.saturating_sub(left_gw + 4),
+            center_x + center_gw + 4,
+        ),
+    };
+
+    let mut items: Vec<Item> = Vec::new();
+    let bg = alpha(s.bg, opacity);
+
+    match chrome {
+        Chrome::Flush => {
+            // A plain full-width block, square, with the 2px rule on the
+            // docked edge (QML's flushRule).
+            items.push(Item::Rect {
+                rect: Rect::new(0, 0, w, h),
+                style: Style::default().bg(bg),
+                tag: None,
+            });
+            let y = if on_top { h - 2 } else { 0 };
+            items.push(Item::Rect {
+                rect: Rect::new(0, y, w, 2),
+                style: Style::default().bg(alpha(s.line, opacity)),
+                tag: None,
+            });
+        }
+        Chrome::Centered => {
+            let x = left_x as f32;
+            let cw = (right_x + right_gw).saturating_sub(left_x) as f32;
+            let corners = Corners {
+                tl: corner(on_top, false, rounding, attach),
+                tr: corner(on_top, false, rounding, attach),
+                br: corner(!on_top, false, rounding, attach),
+                bl: corner(!on_top, false, rounding, attach),
+            };
+            shape_items(
+                &mut items,
+                shape,
+                x,
+                cw,
+                h as f32,
+                shape_radius,
+                corners,
+                flare,
+                on_top,
+                true,
+                true,
+                bg,
+                None,
+            );
+        }
+        Chrome::Islands => {
+            let left_corners = Corners {
+                tl: corner(on_top, true, rounding, attach),
+                tr: corner(on_top, false, rounding, attach),
+                br: corner(!on_top, false, rounding, attach),
+                bl: corner(!on_top, true, rounding, attach),
+            };
+            let center_corners = Corners {
+                tl: corner(on_top, false, rounding, attach),
+                tr: corner(on_top, false, rounding, attach),
+                br: corner(!on_top, false, rounding, attach),
+                bl: corner(!on_top, false, rounding, attach),
+            };
+            let right_corners = Corners {
+                tl: corner(on_top, false, rounding, attach),
+                tr: corner(on_top, true, rounding, attach),
+                br: corner(!on_top, true, rounding, attach),
+                bl: corner(!on_top, false, rounding, attach),
+            };
+            shape_items(
+                &mut items,
+                shape,
+                left_x as f32,
+                left_gw as f32,
+                h as f32,
+                shape_radius,
+                left_corners,
+                flare,
+                on_top,
+                !attach,
+                true,
+                bg,
+                None,
+            );
+            shape_items(
+                &mut items,
+                shape,
+                center_x as f32,
+                center_gw as f32,
+                h as f32,
+                shape_radius,
+                center_corners,
+                flare,
+                on_top,
+                true,
+                true,
+                bg,
+                None,
+            );
+            shape_items(
+                &mut items,
+                shape,
+                right_x as f32,
+                right_gw as f32,
+                h as f32,
+                shape_radius,
+                right_corners,
+                flare,
+                on_top,
+                true,
+                !attach,
+                bg,
+                None,
+            );
+        }
+    }
+
+    // Section content. 4px between widgets; 8px inside each island.
+    push_section(
+        &mut items,
+        &left_node,
+        Rect::new(left_x + 8, 0, left_gw.saturating_sub(16), h),
+        &app.fonts,
+    );
+    push_section(
+        &mut items,
+        &center_node,
+        Rect::new(center_x, 0, center_gw, h),
+        &app.fonts,
+    );
+    push_section(
+        &mut items,
+        &right_node,
+        Rect::new(right_x + 8, 0, right_gw.saturating_sub(16), h),
+        &app.fonts,
+    );
+
+    // Hits: every tagged item, in paint order (later = on top).
+    let mut hits: Vec<Hit> = Vec::new();
+    for it in &items {
+        if let Some((rect, target)) = item_tag_rect(it) {
+            hits.push(Hit {
+                rect,
+                target: target.clone(),
+            });
+        }
+    }
+
+    // Auto-hide slide.
+    let slide = app.slide.value().clamp(0.0, 1.0);
+    let dy = (slide * (h + 2) as f32).round() as i32;
+    let signed = if on_top { -dy } else { dy };
+    let (items, hits) = shift(items, hits, 0, signed);
+
+    let input = if hidden {
+        let y = if on_top { 0 } else { h as i32 - 2 };
+        vec![[0, y, w as i32, 2]]
+    } else if chrome == Chrome::Centered {
+        // Empty sides of a centered capsule pass clicks through to windows.
+        let x = left_x as i32;
+        let right = (right_x + right_gw) as i32;
+        vec![[x, 0, (right - x).max(1), h as i32]]
+    } else {
+        vec![[0, 0, w as i32, h as i32]]
+    };
+
+    BarScene { items, hits, input }
+}

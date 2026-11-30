@@ -1,0 +1,795 @@
+//! Pointer and keyboard input: hit testing, hover, clicks, launcher typing.
+
+use std::time::Instant;
+
+use crate::app::surface::{unsid, Hit, Kind};
+use crate::app::AppState;
+use crate::model::{Panel, Target};
+use crate::services;
+use crate::services::compositor;
+use crate::ui::render::fb::Rect;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Key {
+    Text(String),
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Tab,
+    BackTab,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    BackWord,
+    BackAll,
+}
+
+#[derive(Default)]
+pub struct Input {
+    /// Surface under the pointer: output index + kind.
+    pub active: Option<(usize, Kind)>,
+    /// Pointer position in that surface's coordinates.
+    pub pos: (f32, f32),
+    pub hover: Option<Target>,
+    pub pressed: Option<(Target, Rect, u32, (f32, f32))>,
+    /// The volume slider is dragged: updates follow motion, not clicks.
+    pub dragging_volume: bool,
+    /// The pointer is on the settings toplevel.
+    pub settings: bool,
+}
+
+fn contains(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x as f32 && x < r.right() as f32 && y >= r.y as f32 && y < r.bottom() as f32
+}
+
+impl AppState {
+    fn hits_for(&self, idx: usize, kind: Kind) -> &[Hit] {
+        let Some(out) = self.outs.get(idx) else {
+            return &[];
+        };
+        match kind {
+            Kind::Bar => &out.bar_hits,
+            Kind::Overlay => &out.overlay_hits,
+            Kind::Toasts => &out.toast_hits,
+            Kind::Identify | Kind::Wall => &[],
+        }
+    }
+
+    fn hit_at(&self, idx: usize, kind: Kind, x: f32, y: f32) -> Option<Hit> {
+        self.hits_for(idx, kind)
+            .iter()
+            .rev()
+            .find(|h| contains(h.rect, x, y))
+            .cloned()
+    }
+
+    fn active_hit(&self) -> Option<Hit> {
+        let (idx, kind) = self.input.active?;
+        self.hit_at(idx, kind, self.input.pos.0, self.input.pos.1)
+    }
+
+    fn update_hover(&mut self) {
+        let hit = self.active_hit().map(|h| h.target);
+        if hit != self.input.hover {
+            self.input.hover = hit.clone();
+            if let Some((idx, kind)) = self.input.active {
+                match kind {
+                    Kind::Bar => {
+                        if let Some(o) = self.outs.get_mut(idx) {
+                            o.bar.change = crate::app::Change::Full;
+                        }
+                    }
+                    Kind::Overlay => {
+                        if let Some(o) = self.outs.get_mut(idx) {
+                            o.overlay.change = crate::app::Change::Full;
+                        }
+                    }
+                    Kind::Toasts => self.update_toast_hover(),
+                    Kind::Identify | Kind::Wall => {}
+                }
+            }
+        }
+    }
+
+    fn update_toast_hover(&mut self) {
+        let hovered = match self.input.hover {
+            Some(Target::NotifClose(i))
+            | Some(Target::NotifDefault(i))
+            | Some(Target::NotifAction(i, _)) => Some(i),
+            _ => None,
+        };
+        let mut changed = false;
+        for (i, t) in self.model.toasts.iter_mut().enumerate() {
+            let want = hovered == Some(i);
+            if t.hovered != want {
+                t.hovered = want;
+                // Pausing restarts the full timeout when the pointer leaves.
+                if !want {
+                    t.at = Instant::now();
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty_all();
+        }
+    }
+
+    pub fn on_enter(&mut self, id: u32, x: f64, y: f64) {
+        if id == crate::settings_window::SID {
+            self.input.settings = true;
+            self.input.pos = (x as f32, y as f32);
+            if let Some(mut w) = self.settings_win.take() {
+                w.on_enter(self, x as f32, y as f32);
+                self.settings_win = Some(w);
+            }
+            return;
+        }
+        let (idx, kind) = unsid(id);
+        self.input.active = Some((idx, kind));
+        self.input.pos = (x as f32, y as f32);
+        match kind {
+            Kind::Bar => {
+                self.reveal();
+                self.hide_at = None;
+            }
+            Kind::Overlay => {
+                self.hide_at = None;
+            }
+            Kind::Toasts => {
+                self.update_toast_hover();
+            }
+            Kind::Identify => {
+                self.hide_at = None;
+            }
+            Kind::Wall => {}
+        }
+        self.update_hover();
+    }
+
+    pub fn on_leave(&mut self, id: Option<u32>) {
+        let Some(id) = id else { return };
+        if id == crate::settings_window::SID {
+            self.input.settings = false;
+            if let Some(mut w) = self.settings_win.take() {
+                w.on_leave();
+                self.settings_win = Some(w);
+            }
+            return;
+        }
+        let (idx, kind) = unsid(id);
+        if self.input.active == Some((idx, kind)) {
+            self.input.active = None;
+            self.input.hover = None;
+            self.input.dragging_volume = false;
+        }
+        match kind {
+            Kind::Bar => self.schedule_hide(),
+            Kind::Overlay => {
+                // Moving from the panel to the bar is normal; only schedule
+                // hiding when the pointer is really gone.
+                self.schedule_hide();
+            }
+            Kind::Toasts => {
+                for t in &mut self.model.toasts {
+                    t.hovered = false;
+                    t.at = Instant::now();
+                }
+                self.dirty_all();
+            }
+            Kind::Identify | Kind::Wall => {}
+        }
+    }
+
+    pub fn on_motion(&mut self, x: f64, y: f64) {
+        if self.input.settings {
+            self.input.pos = (x as f32, y as f32);
+            if let Some(mut w) = self.settings_win.take() {
+                w.on_motion(self, x as f32, y as f32);
+                self.settings_win = Some(w);
+            }
+            return;
+        }
+        self.input.pos = (x as f32, y as f32);
+        if self.input.dragging_volume {
+            if let Some((Target::VolSlider, rect, _, _)) = self.input.pressed {
+                let v = ((x as f32 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                self.model.audio.volume = v;
+                services::request_volume(v, &self.services);
+                self.dirty_all();
+            }
+        }
+        self.update_hover();
+    }
+
+    pub fn on_press(&mut self, button: u32) {
+        if let Some((_, Kind::Identify)) = self.input.active {
+            self.identify_until = None;
+            self.dirty_all();
+            return;
+        }
+        if self.input.settings {
+            if let Some(mut w) = self.settings_win.take() {
+                w.on_press(self, self.input.pos.0, self.input.pos.1, button);
+                self.settings_win = Some(w);
+            }
+            return;
+        }
+        if let Some(hit) = self.active_hit() {
+            self.input.pressed = Some((hit.target.clone(), hit.rect, button, self.input.pos));
+            self.input.dragging_volume = matches!(hit.target, Target::VolSlider);
+            if self.input.dragging_volume {
+                let v = ((self.input.pos.0 - hit.rect.x as f32) / hit.rect.w.max(1) as f32)
+                    .clamp(0.0, 1.0);
+                self.model.audio.volume = v;
+                services::request_volume(v, &self.services);
+                self.dirty_all();
+            }
+        } else {
+            self.input.pressed = None;
+        }
+    }
+
+    pub fn on_release(&mut self) {
+        if self.input.settings {
+            if let Some(mut w) = self.settings_win.take() {
+                w.on_release(self, self.input.pos.0, self.input.pos.1, 0);
+                self.settings_win = Some(w);
+            }
+            return;
+        }
+        let released = self.active_hit();
+        let pressed = self.input.pressed.take();
+        self.input.dragging_volume = false;
+        if let (Some((target, rect, button, _)), Some(hit)) = (pressed, released) {
+            if hit.target == target {
+                self.click(target, rect, button);
+            }
+        }
+    }
+
+    pub fn on_scroll(&mut self, value: f64) {
+        if self.input.settings {
+            return;
+        }
+        let up = value < 0.0;
+        if self.model.panel == Some(Panel::Wallpaper) {
+            self.wall_nav(if up { -1 } else { 1 });
+            return;
+        }
+        match self.input.hover.clone() {
+            Some(Target::Sound) => {
+                let step = if up { 0.05 } else { -0.05 };
+                let v = (self.model.audio.volume + step).clamp(0.0, 1.5);
+                self.model.audio.volume = v;
+                services::request_volume(v, &self.services);
+                self.dirty_all();
+            }
+            Some(Target::CalPrev)
+            | Some(Target::CalNext)
+            | Some(Target::CalToday)
+            | Some(Target::CalDay(_)) => {
+                self.shift_month(if up { -1 } else { 1 });
+            }
+            _ if self.model.panel == Some(Panel::Calendar) => {
+                self.shift_month(if up { -1 } else { 1 });
+            }
+            _ if self.model.panel == Some(Panel::Launcher) => {
+                let n = self.model.launcher_results.len();
+                if n > 0 {
+                    self.model.launcher_sel = if up {
+                        (self.model.launcher_sel + n - 1) % n
+                    } else {
+                        (self.model.launcher_sel + 1) % n
+                    };
+                    self.dirty_all();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn shift_month(&mut self, delta: i32) {
+        let mut y = self.model.cal_year;
+        let mut m = self.model.cal_month as i32 + delta;
+        while m < 0 {
+            m += 12;
+            y -= 1;
+        }
+        while m > 11 {
+            m -= 12;
+            y += 1;
+        }
+        self.model.cal_year = y;
+        self.model.cal_month = m as u32;
+        self.dirty_all();
+    }
+
+    fn is_quit_action(a: &crate::model::DesktopAction) -> bool {
+        let s = format!("{} {}", a.id, a.name).to_lowercase();
+        s.contains("quit") || s.contains("exit")
+    }
+
+    fn is_steam(a: &crate::model::DesktopApp) -> bool {
+        a.id.trim_end_matches(".desktop")
+            .eq_ignore_ascii_case("steam")
+            || a.name.eq_ignore_ascii_case("steam")
+    }
+
+    pub fn native_quit_available(&self, ai: usize) -> bool {
+        self.model.apps.get(ai).is_some_and(|a| {
+            a.flatpak.is_some() || a.actions.iter().any(Self::is_quit_action) || Self::is_steam(a)
+        })
+    }
+
+    pub fn quit_app(&mut self, ai: usize) {
+        let Some(app) = self.model.apps.get(ai).cloned() else {
+            return;
+        };
+        if let Some(id) = app.flatpak.as_ref() {
+            // Flatpak-native stop: terminates the whole sandbox, not one window.
+            let _ = std::process::Command::new("flatpak")
+                .args(["kill", id])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        } else if let Some(action) = app.actions.iter().find(|a| Self::is_quit_action(a)) {
+            crate::bar::launcher_data::launch_action(&app, action);
+        } else if Self::is_steam(&app) {
+            let _ = std::process::Command::new("steam")
+                .arg("-shutdown")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        } else {
+            // No native command: close this app's windows normally.
+            let addrs: Vec<String> = self
+                .model
+                .comp
+                .clients
+                .iter()
+                .filter(|c| c.mapped && self.model.app_for_class(&c.class) == Some(ai))
+                .map(|c| c.address.clone())
+                .collect();
+            for a in addrs {
+                compositor::close_window(&a);
+            }
+        }
+        self.close_panel();
+    }
+
+    fn anchor_for(&self, rect: Rect) -> (f32, f32, f32) {
+        (
+            rect.x as f32 + rect.w as f32 / 2.0,
+            rect.w as f32,
+            rect.y as f32,
+        )
+    }
+
+    pub fn click(&mut self, target: Target, rect: Rect, button: u32) {
+        let idx = self.focused_output();
+        const BTN_RIGHT: u32 = 0x111;
+        if button == BTN_RIGHT {
+            match target {
+                Target::Taskbar(g) => {
+                    let groups = self.model.task_groups();
+                    if let Some(group) = groups.get(g) {
+                        self.model.win_groups = vec![group.key.clone()];
+                    }
+                    let anchor = Some(self.anchor_for(rect));
+                    self.toggle_panel(Panel::Windows, idx, anchor);
+                }
+                Target::TaskbarOverflow => {
+                    self.model.win_groups = self
+                        .model
+                        .task_groups()
+                        .into_iter()
+                        .map(|g| g.key)
+                        .collect();
+                    let anchor = Some(self.anchor_for(rect));
+                    self.toggle_panel(Panel::Windows, idx, anchor);
+                }
+                Target::NotifClose(i) | Target::NotifDefault(i) | Target::NotifAction(i, _) => {
+                    if let Some(t) = self.model.toasts.get(i) {
+                        crate::notifications::close(t.id);
+                    }
+                    if i < self.model.toasts.len() {
+                        self.model.toasts.remove(i);
+                    }
+                    self.dirty_all();
+                }
+                Target::ClosePanel => self.close_panel(),
+                _ => {}
+            }
+            return;
+        }
+        match target {
+            Target::Launcher => {
+                let anchor = Some(self.anchor_for(rect));
+                self.toggle_panel(Panel::Launcher, idx, anchor);
+            }
+            Target::Taskbar(g) => {
+                let groups = self.model.task_groups();
+                if let Some(group) = groups.get(g) {
+                    if group.windows.len() == 1 {
+                        if let Some(c) = self.model.comp.clients.get(group.windows[0]) {
+                            compositor::focus_window(&c.address);
+                        }
+                    } else {
+                        self.model.win_groups = vec![group.key.clone()];
+                        let anchor = Some(self.anchor_for(rect));
+                        self.toggle_panel(Panel::Windows, idx, anchor);
+                    }
+                }
+            }
+            Target::TaskbarOverflow => {
+                self.model.win_groups = self
+                    .model
+                    .task_groups()
+                    .into_iter()
+                    .map(|g| g.key)
+                    .collect();
+                let anchor = Some(self.anchor_for(rect));
+                self.toggle_panel(Panel::Windows, idx, anchor);
+            }
+            Target::Workspace(id) => compositor::focus_workspace(id),
+            Target::Clock => {
+                let anchor = Some(self.anchor_for(rect));
+                self.toggle_panel(Panel::Calendar, idx, anchor);
+            }
+            Target::Network => {
+                let anchor = Some(self.anchor_for(rect));
+                self.toggle_panel(Panel::Network, idx, anchor);
+            }
+            Target::Sound => {
+                let anchor = Some(self.anchor_for(rect));
+                self.toggle_panel(Panel::Sound, idx, anchor);
+            }
+            Target::Settings => self.open_settings(),
+            Target::ClosePanel => self.close_panel(),
+            Target::PanelBody => {}
+            Target::CalPrev => self.shift_month(-1),
+            Target::CalNext => self.shift_month(1),
+            Target::CalToday => {
+                let (y, m, _) = crate::model::today_ymd();
+                self.model.cal_year = y;
+                self.model.cal_month = m;
+                self.dirty_all();
+            }
+            Target::CalDay(day) => {
+                // Clicking a day moves the selection; the bar clock already
+                // shows today, so this is purely a visual affordance.
+                let _ = day;
+            }
+            Target::NetRefresh => {
+                self.model.net.busy = true;
+                services::net_scan();
+                self.dirty_all();
+            }
+            Target::NetRadio => {
+                let on = !self.model.net.powered;
+                self.model.net.powered = on;
+                services::net_radio(&self.services, on);
+                self.dirty_all();
+            }
+            Target::NetDisconnect => {
+                services::net_disconnect();
+                self.dirty_all();
+            }
+            Target::NetSsid(i) => {
+                let Some(n) = self.model.net.networks.get(i).cloned() else {
+                    return;
+                };
+                if n.connected {
+                    self.model.net_sel = None;
+                } else if n.secured && !n.known {
+                    self.model.net_sel = Some(i);
+                    self.model.net_pass.clear();
+                } else {
+                    services::net_connect(n.ssid, None);
+                    self.model.net.busy = true;
+                }
+                self.dirty_all();
+            }
+            Target::BtRadio => {
+                let on = !self.model.bt.powered;
+                self.model.bt.powered = on;
+                services::bt_power(&self.services, on);
+                self.dirty_all();
+            }
+            Target::BtDevice(i) => {
+                if let Some(d) = self.model.bt.devices.get(i).cloned() {
+                    if d.connected {
+                        services::bt_disconnect(&self.services, d.address);
+                    } else {
+                        services::bt_connect(&self.services, d.address);
+                    }
+                    self.dirty_all();
+                }
+            }
+            Target::BtDisconnect(i) => {
+                if let Some(d) = self.model.bt.devices.get(i).cloned() {
+                    services::bt_disconnect(&self.services, d.address);
+                    self.dirty_all();
+                }
+            }
+            Target::VolMute => {
+                services::toggle_mute(&self.services);
+                self.model.audio.muted = !self.model.audio.muted;
+                self.dirty_all();
+            }
+            Target::VolSlider => {}
+            Target::VolSink(i) => {
+                if let Some(s) = self.model.audio.sinks.get(i).cloned() {
+                    self.model.audio.sink = s.name.clone();
+                    for x in &mut self.model.audio.sinks {
+                        x.active = x.name == s.name;
+                    }
+                    services::set_default_sink(&self.services, s.name);
+                    self.dirty_all();
+                }
+            }
+            Target::WinFocus(i) => {
+                if let Some(c) = self.model.comp.clients.get(i) {
+                    compositor::focus_window(&c.address);
+                }
+                self.close_panel();
+            }
+            Target::WinClose(i) => {
+                if let Some(c) = self.model.comp.clients.get(i).cloned() {
+                    let same = self
+                        .model
+                        .comp
+                        .clients
+                        .iter()
+                        .filter(|x| x.mapped && !x.hidden && x.class == c.class)
+                        .count();
+                    if same <= 1 {
+                        if let Some(ai) = self.model.app_for_class(&c.class) {
+                            if self.native_quit_available(ai) {
+                                self.quit_app(ai);
+                                return;
+                            }
+                        }
+                    }
+                    compositor::close_window(&c.address);
+                }
+                self.dirty_all();
+            }
+            Target::QuitApp(ai) => {
+                self.quit_app(ai);
+            }
+            Target::Power(action) => {
+                self.model.power_confirm = Some(action);
+                self.dirty_all();
+            }
+            Target::PowerLogout => {
+                compositor::exit_session();
+                self.close_panel();
+            }
+            Target::PowerConfirm => {
+                if let Some(action) = self.model.power_confirm.take() {
+                    let _ = std::process::Command::new("systemctl")
+                        .arg(action.command())
+                        .spawn();
+                }
+                self.close_panel();
+            }
+            Target::PowerCancel => {
+                self.model.power_confirm = None;
+                self.dirty_all();
+            }
+            Target::AppAction(app_i, action_i) => {
+                if let Some(app) = self.model.apps.get(app_i) {
+                    if let Some(action) = app.actions.get(action_i) {
+                        crate::bar::launcher_data::launch_action(app, action);
+                    }
+                }
+                self.close_panel();
+            }
+            Target::Launch(i) => {
+                if let Some(hit) = self.model.launcher_results.get(i).cloned() {
+                    self.launch_hit(hit);
+                }
+            }
+            Target::WallPick(i) => {
+                if i < self.model.wallpapers.len() {
+                    if i == self.model.wall_sel {
+                        self.wall_apply_selected();
+                    } else {
+                        self.wall_select(i);
+                    }
+                }
+            }
+            Target::WallAuto => self.wall_auto_toggle(),
+            Target::WallShuffle => self.wall_shuffle_toggle(),
+            Target::WallInterval => self.wall_interval_next(),
+            Target::NotifClose(i) => {
+                if let Some(t) = self.model.toasts.get(i) {
+                    crate::notifications::close(t.id);
+                }
+                if i < self.model.toasts.len() {
+                    self.model.toasts.remove(i);
+                }
+                self.dirty_all();
+            }
+            Target::NotifDefault(i) => {
+                if let Some(t) = self.model.toasts.get(i) {
+                    if let Some((key, _)) = t
+                        .actions
+                        .iter()
+                        .find(|(k, _)| k == "default")
+                        .or_else(|| t.actions.first())
+                    {
+                        crate::notifications::invoke(t.id, key);
+                    }
+                }
+                if i < self.model.toasts.len() {
+                    let t = self.model.toasts.remove(i);
+                    crate::notifications::close(t.id);
+                }
+                self.dirty_all();
+            }
+            Target::NotifAction(i, a) => {
+                if let Some(t) = self.model.toasts.get(i) {
+                    if let Some((key, _)) = t.actions.get(a) {
+                        crate::notifications::invoke(t.id, key);
+                    }
+                }
+                if i < self.model.toasts.len() {
+                    self.model.toasts.remove(i);
+                }
+                self.dirty_all();
+            }
+        }
+    }
+
+    pub fn on_key(&mut self, key: Key) {
+        if self.keyboard_surface == Some(crate::settings_window::SID) {
+            if let Some(mut w) = self.settings_win.take() {
+                w.on_key(self, key);
+                self.settings_win = Some(w);
+            }
+            return;
+        }
+        if key == Key::Escape {
+            if self.model.panel.is_some() {
+                self.close_panel();
+            }
+            return;
+        }
+        match self.model.panel {
+            Some(Panel::Launcher) => self.launcher_key(key),
+            Some(Panel::Wallpaper) => self.wallpaper_key(key),
+            Some(Panel::Network) if self.model.net_sel.is_some() => self.network_key(key),
+            _ => {}
+        }
+    }
+
+    fn wallpaper_key(&mut self, key: Key) {
+        let n = self.model.wallpapers.len();
+        if n == 0 {
+            return;
+        }
+        match key {
+            Key::Left => self.wall_nav(-1),
+            Key::Right => self.wall_nav(1),
+            Key::Up => self.wall_nav(-4),
+            Key::Down => self.wall_nav(4),
+            Key::PageUp => self.wall_nav(-12),
+            Key::PageDown => self.wall_nav(12),
+            Key::Home => self.wall_select(0),
+            Key::End => self.wall_select(n - 1),
+            Key::Enter => self.wall_apply_selected(),
+            _ => {}
+        }
+    }
+
+    fn edit_text(s: &mut String, key: Key) -> bool {
+        match key {
+            Key::Text(t) => {
+                s.push_str(&t);
+                true
+            }
+            Key::Backspace => {
+                s.pop();
+                true
+            }
+            Key::BackWord => {
+                while s.ends_with(' ') {
+                    s.pop();
+                }
+                while let Some(c) = s.chars().last() {
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    s.pop();
+                }
+                true
+            }
+            Key::BackAll => {
+                s.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn launcher_key(&mut self, key: Key) {
+        match key {
+            Key::Enter => {
+                if let Some(hit) = self
+                    .model
+                    .launcher_results
+                    .get(self.model.launcher_sel)
+                    .cloned()
+                {
+                    self.launch_hit(hit);
+                }
+            }
+            Key::Down | Key::Tab => {
+                let n = self.model.launcher_results.len();
+                if n > 0 {
+                    self.model.launcher_sel = (self.model.launcher_sel + 1) % n;
+                    self.dirty_all();
+                }
+            }
+            Key::Up | Key::BackTab => {
+                let n = self.model.launcher_results.len();
+                if n > 0 {
+                    self.model.launcher_sel = (self.model.launcher_sel + n - 1) % n;
+                    self.dirty_all();
+                }
+            }
+            Key::Home => {
+                self.model.launcher_sel = 0;
+                self.dirty_all();
+            }
+            Key::End => {
+                self.model.launcher_sel = self.model.launcher_results.len().saturating_sub(1);
+                self.dirty_all();
+            }
+            k => {
+                if Self::edit_text(&mut self.model.launcher_query, k) {
+                    self.model.launcher_sel = 0;
+                    self.refresh_launcher_results();
+                    self.request_file_search();
+                    self.refresh_launcher_results();
+                    self.dirty_all();
+                }
+            }
+        }
+    }
+
+    fn network_key(&mut self, key: Key) {
+        match key {
+            Key::Enter => {
+                if let Some(i) = self.model.net_sel {
+                    if let Some(n) = self.model.net.networks.get(i).cloned() {
+                        let pass = if n.secured && !n.known {
+                            Some(self.model.net_pass.clone())
+                        } else {
+                            None
+                        };
+                        services::net_connect(n.ssid, pass);
+                        self.model.net.busy = true;
+                        self.model.net_sel = None;
+                        self.model.net_pass.clear();
+                        self.dirty_all();
+                    }
+                }
+            }
+            k => {
+                if Self::edit_text(&mut self.model.net_pass, k) {
+                    self.dirty_all();
+                }
+            }
+        }
+    }
+}

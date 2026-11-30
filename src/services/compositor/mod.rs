@@ -1,0 +1,358 @@
+//! Compositor state from Hyprland's IPC sockets.
+//!
+//! `.socket2.sock` carries event lines; after a burst we re-query the JSON
+//! state on `.socket.sock` (one query per drained batch, as xiq does). The
+//! worker wakes the UI through a pipe.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Client {
+    pub address: String,
+    pub class: String,
+    pub title: String,
+    pub workspace: i32,
+    pub monitor: String,
+    pub mapped: bool,
+    pub hidden: bool,
+    pub floating: bool,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub pid: i32,
+}
+
+impl Client {
+    pub fn app_name(&self) -> &str {
+        if self.class.is_empty() {
+            &self.title
+        } else {
+            &self.class
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Workspace {
+    pub id: i32,
+    pub name: String,
+    pub monitor: String,
+    pub active: bool,
+    pub urgent: bool,
+    pub windows: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Monitor {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub refresh: f32,
+    pub scale: f32,
+    pub focused: bool,
+    pub active_workspace: i32,
+    pub disabled: bool,
+    /// "2560x1440@59.95Hz" strings from hyprctl.
+    pub modes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompState {
+    pub workspaces: Vec<Workspace>,
+    pub clients: Vec<Client>,
+    pub monitors: Vec<Monitor>,
+    pub active: Option<String>,
+    pub focused_monitor: Option<String>,
+}
+
+impl CompState {
+    pub fn workspace_on(&self, monitor: &str) -> Option<i32> {
+        self.monitors
+            .iter()
+            .find(|m| m.name == monitor)
+            .map(|m| m.active_workspace)
+    }
+}
+
+pub struct Backend {
+    pub state: Arc<Mutex<CompState>>,
+    pub fd: OwnedFd,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Wake pipe: write a byte, the UI's poll() sees the read end readable.
+fn wake_pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0i32; 2];
+    unsafe {
+        libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK);
+        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+    }
+}
+
+pub fn detect() -> Option<Backend> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let runtime = std::env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let dir = PathBuf::from(runtime).join("hypr").join(&sig);
+    let event_path = dir.join(".socket2.sock");
+    if !event_path.exists() {
+        eprintln!(
+            "pilo: Hyprland socket2 not found at {}",
+            event_path.display()
+        );
+        return None;
+    }
+    let stream = match std::os::unix::net::UnixStream::connect(&event_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("pilo: cannot connect to {}: {e}", event_path.display());
+            return None;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(60)));
+
+    let state = Arc::new(Mutex::new(CompState::default()));
+    let (read, write) = wake_pipe();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let st = state.clone();
+    let sp = stop.clone();
+    // Prime the state before the first frame.
+    query(&st);
+    std::thread::Builder::new()
+        .name("hyprland".into())
+        .spawn(move || run(stream, st, write, sp))
+        .ok()?;
+
+    Some(Backend {
+        state,
+        fd: read,
+        stop,
+    })
+}
+
+fn run(
+    stream: std::os::unix::net::UnixStream,
+    state: Arc<Mutex<CompState>>,
+    wake: OwnedFd,
+    stop: Arc<AtomicBool>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let mut dirty = false;
+    let mut last = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                dirty = true;
+                // Events can arrive in bursts; query once after a short quiet
+                // window (the read timeout ends the burst).
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if dirty {
+                    dirty = false;
+                    if last.elapsed() >= Duration::from_millis(40) {
+                        query(&state);
+                        let _ =
+                            unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr() as *const _, 1) };
+                        last = Instant::now();
+                    } else {
+                        dirty = true;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn hypr_json(args: &[&str]) -> Option<Value> {
+    let out = Command::new("hyprctl")
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn query(state: &Arc<Mutex<CompState>>) {
+    let workspaces = hypr_json(&["-j", "workspaces"]);
+    let clients = hypr_json(&["-j", "clients"]);
+    let monitors = hypr_json(&["-j", "monitors", "all"]);
+    let active = hypr_json(&["-j", "activewindow"]);
+    let mut next = CompState::default();
+
+    if let Some(Value::Array(ms)) = monitors {
+        for m in ms {
+            let scale = m["scale"].as_f64().unwrap_or(1.0) as f32;
+            let modes = m["availableModes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            next.monitors.push(Monitor {
+                id: m["id"].as_i64().unwrap_or(-1),
+                name: m["name"].as_str().unwrap_or("").to_string(),
+                description: m["description"].as_str().unwrap_or("").to_string(),
+                x: m["x"].as_i64().unwrap_or(0) as i32,
+                y: m["y"].as_i64().unwrap_or(0) as i32,
+                w: m["width"].as_i64().unwrap_or(0) as i32,
+                h: m["height"].as_i64().unwrap_or(0) as i32,
+                refresh: m["refreshRate"].as_f64().unwrap_or(0.0) as f32,
+                scale,
+                focused: m["focused"].as_bool().unwrap_or(false),
+                active_workspace: m["activeWorkspace"]["id"].as_i64().unwrap_or(0) as i32,
+                disabled: m["disabled"].as_bool().unwrap_or(false),
+                modes,
+            });
+        }
+    }
+    for m in &next.monitors {
+        if m.focused {
+            next.focused_monitor = Some(m.name.clone());
+        }
+    }
+
+    if let Some(Value::Array(ws)) = workspaces {
+        let active_ids: Vec<i32> = next
+            .monitors
+            .iter()
+            .filter(|m| !m.disabled)
+            .map(|m| m.active_workspace)
+            .collect();
+        for w in ws {
+            let id = w["id"].as_i64().unwrap_or(0) as i32;
+            next.workspaces.push(Workspace {
+                id,
+                name: w["name"].as_str().unwrap_or("").to_string(),
+                monitor: w["monitor"].as_str().unwrap_or("").to_string(),
+                active: active_ids.contains(&id),
+                urgent: false,
+                windows: w["windows"].as_u64().unwrap_or(0) as usize,
+            });
+        }
+    }
+
+    if let Some(Value::Array(cs)) = clients {
+        for c in cs {
+            next.clients.push(Client {
+                address: c["address"].as_str().unwrap_or("").to_string(),
+                class: c["class"].as_str().unwrap_or("").to_string(),
+                title: c["title"].as_str().unwrap_or("").to_string(),
+                workspace: c["workspace"]["id"].as_i64().unwrap_or(0) as i32,
+                monitor: c["monitor"].as_str().unwrap_or("").to_string(),
+                mapped: c["mapped"].as_bool().unwrap_or(true),
+                hidden: c["hidden"].as_bool().unwrap_or(false),
+                floating: c["floating"].as_bool().unwrap_or(false),
+                x: c["at"][0].as_i64().unwrap_or(0) as i32,
+                y: c["at"][1].as_i64().unwrap_or(0) as i32,
+                w: c["size"][0].as_i64().unwrap_or(0) as i32,
+                h: c["size"][1].as_i64().unwrap_or(0) as i32,
+                pid: c["pid"].as_i64().unwrap_or(0) as i32,
+            });
+        }
+    }
+
+    // Mark occupied workspaces and count windows.
+    for w in &mut next.workspaces {
+        w.windows = next
+            .clients
+            .iter()
+            .filter(|c| c.workspace == w.id && c.mapped)
+            .count();
+    }
+
+    if let Some(Value::Object(a)) = active {
+        if let Some(addr) = a.get("address").and_then(Value::as_str) {
+            if !addr.is_empty() {
+                next.active = Some(addr.to_string());
+            }
+        }
+    }
+
+    if let Ok(mut s) = state.lock() {
+        *s = next;
+    }
+}
+
+/// Run a Lua dispatcher through hyprctl (Hyprland 0.56+ rejects the classic
+/// dispatcher syntax).
+pub fn dispatch(expr: String) {
+    let _ = Command::new("hyprctl")
+        .arg("dispatch")
+        .arg(expr)
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub fn focus_workspace(id: i32) {
+    dispatch(format!("hl.dsp.focus({{ workspace = {id} }})"));
+}
+
+pub fn focus_window(addr: &str) {
+    dispatch(format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"));
+}
+
+/// Log out of Hyprland (the Lua dispatcher; the classic form is rejected).
+pub fn exit_session() {
+    dispatch("hl.dsp.exit()".into());
+}
+
+pub fn close_window(addr: &str) {
+    dispatch(format!(
+        "hl.dsp.window.close({{ window = \"address:{addr}\" }})"
+    ));
+}
+
+/// `hyprctl keyword` still uses the legacy parser; `eval` is for config.
+pub fn eval(expr: String) {
+    let _ = Command::new("hyprctl")
+        .arg("eval")
+        .arg(expr)
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[allow(dead_code)]
+pub fn write_line(stream: &mut std::os::unix::net::UnixStream, s: &str) -> std::io::Result<()> {
+    stream.write_all(s.as_bytes())?;
+    stream.write_all(b"\n")
+}

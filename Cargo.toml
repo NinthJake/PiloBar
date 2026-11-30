@@ -1,0 +1,39 @@
+[package]
+name = "pilo"
+version = "0.1.0"
+edition = "2021"
+description = "Pilo — a small, fast Wayland bar for Hyprland (Rust port of the Quickshell bar)"
+license = "MIT"
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable", "staging"] }
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+ab_glyph = "0.2"
+ab_glyph_rasterizer = "0.1"
+memmap2 = "0.9"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dbus = "0.9"
+xkbcommon = { version = "0.8", default-features = false, features = ["wayland"] }
+resvg = { version = "0.45", default-features = false }
+png = "0.17"
+zune-jpeg = "0.4"
+zune-png = "0.4"
+zune-core = "0.4"
+
+# A compositor client must hit frame deadlines even in `cargo run`: optimize
+# our code lightly (fast rebuilds) and dependencies fully (built once, cached).
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

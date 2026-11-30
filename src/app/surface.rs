@@ -1,0 +1,439 @@
+//! Layer surfaces: which surface is which (`Kind`, `sid`), and `Surf` —
+//! buffers, frame pacing, input region, presenting a frame.
+//!
+//! Ported from xiq's `app/surface.rs` (MIT), trimmed to Pilo's three surface
+//! kinds and extended with per-surface hit lists.
+
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+
+use wayland_client::protocol::wl_callback::WlCallback;
+use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::QueueHandle;
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
+
+use crate::app::{AppState, Change};
+use crate::model::Target;
+use crate::ui::render::fb::{Buf, Rect};
+use crate::ui::scene::Item;
+use crate::wl::shm::ShmBuffers;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Bar,
+    /// Panels + launcher: one full-screen overlay per output.
+    Overlay,
+    /// The notification stack (top-right, content-sized).
+    Toasts,
+    /// Full-screen display identity card.
+    Identify,
+    /// The background picture, one per output.
+    Wall,
+}
+
+impl Kind {
+    pub fn code(self) -> usize {
+        match self {
+            Kind::Bar => 0,
+            Kind::Overlay => 1,
+            Kind::Toasts => 2,
+            Kind::Identify => 3,
+            Kind::Wall => 4,
+        }
+    }
+    pub fn from_code(c: usize) -> Kind {
+        match c {
+            1 => Kind::Overlay,
+            2 => Kind::Toasts,
+            3 => Kind::Identify,
+            4 => Kind::Wall,
+            _ => Kind::Bar,
+        }
+    }
+}
+
+/// Surface user-data id: output index plus a 4-bit kind code.
+pub fn sid(out: usize, kind: Kind) -> u32 {
+    (out as u32) << 4 | kind.code() as u32
+}
+
+pub fn unsid(id: u32) -> (usize, Kind) {
+    ((id >> 4) as usize, Kind::from_code((id & 15) as usize))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub rect: Rect,
+    pub target: Target,
+}
+
+/// Per-buffer-slot damage bookkeeping for partial redraws.
+#[derive(Default)]
+pub struct Damage {
+    pending: Vec<Option<Rect>>,
+}
+
+impl Damage {
+    pub fn reset(&mut self, slots: usize, full: Rect) {
+        self.pending = vec![Some(full); slots];
+    }
+
+    pub fn frame(&mut self, slot: usize, changed: Rect) -> Rect {
+        let repaint = self
+            .pending
+            .get(slot)
+            .copied()
+            .flatten()
+            .map_or(changed, |p| Rect::union(p, changed));
+        for (i, p) in self.pending.iter_mut().enumerate() {
+            *p = if i == slot {
+                None
+            } else {
+                Some(p.map_or(changed, |q| Rect::union(q, changed)))
+            };
+        }
+        repaint
+    }
+}
+
+/// One layer surface and everything needed to present frames on it.
+#[derive(Default)]
+pub struct Surf {
+    pub surface: Option<WlSurface>,
+    pub layer: Option<ZwlrLayerSurfaceV1>,
+    /// Acked size from the last Configure, in layout coordinates.
+    pub conf: Option<(u32, u32)>,
+    /// The same in pixels (what the buffers are).
+    pub conf_px: Option<(u32, u32)>,
+    pub scale: f32,
+    pub buffers: Option<ShmBuffers>,
+    pub frame_cb: Option<WlCallback>,
+    pub frame_at: Option<Instant>,
+    pub change: Change,
+    pub input: Option<Vec<[i32; 4]>>,
+    pub damage: Damage,
+    /// Display list of the last committed frame (partial-redraw diffing).
+    pub prev_items: Vec<Item>,
+    /// Committed without a buffer to (re)map; waiting for the Configure.
+    pub awaiting_conf: bool,
+    /// Intentionally unmapped: Configure events are acked but ignored, so a
+    /// commit without a buffer cannot start a configure/unmap loop.
+    pub unmapped: bool,
+}
+
+impl std::fmt::Debug for Surf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Surf")
+            .field("conf_px", &self.conf_px)
+            .field("scale", &self.scale)
+            .field("change", &self.change)
+            .finish()
+    }
+}
+
+/// Layout -> compositor (pixel) units at scale `s`.
+pub fn up(v: u32, s: f32) -> u32 {
+    (v as f32 * s).round() as u32
+}
+
+pub fn upi(v: i32, s: f32) -> i32 {
+    (v as f32 * s).round() as i32
+}
+
+fn up_rects(rs: &[[i32; 4]], s: f32) -> Vec<[i32; 4]> {
+    if (s - 1.0).abs() < 1e-4 {
+        return rs.to_vec();
+    }
+    rs.iter()
+        .map(|r| {
+            let (x0, y0) = (
+                (r[0] as f32 * s).floor() as i32,
+                (r[1] as f32 * s).floor() as i32,
+            );
+            let (x1, y1) = (
+                ((r[0] + r[2]) as f32 * s).ceil() as i32,
+                ((r[1] + r[3]) as f32 * s).ceil() as i32,
+            );
+            [x0, y0, x1 - x0, y1 - y0]
+        })
+        .collect()
+}
+
+/// If the compositor withholds a frame callback this long (e.g. the output is
+/// off), draw anyway so state never gets stuck.
+pub const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
+
+impl Surf {
+    pub fn ready(&self) -> bool {
+        self.change != Change::Nothing
+            && (self.frame_cb.is_none()
+                || self.frame_at.is_none_or(|t| t.elapsed() > FRAME_TIMEOUT))
+    }
+
+    /// Unmap (attach no buffer) and free the buffers.
+    pub fn unmap(&mut self) {
+        if let Some(s) = &self.surface {
+            s.attach(None, 0, 0);
+            s.commit();
+        }
+        let (surface, layer, scale) = (self.surface.take(), self.layer.take(), self.scale);
+        *self = Surf {
+            surface,
+            layer,
+            scale,
+            unmapped: true,
+            change: Change::Nothing,
+            ..Default::default()
+        };
+    }
+
+    /// Unmapped and about to show: commit without a buffer once so the
+    /// compositor sends the Configure that allows mapping.
+    pub fn request_map(&mut self) -> bool {
+        if self.conf.is_some() {
+            return false;
+        }
+        self.unmapped = false;
+        if !self.awaiting_conf {
+            if let Some(s) = &self.surface {
+                s.commit();
+                self.awaiting_conf = true;
+            }
+        }
+        self.change = Change::Nothing;
+        true
+    }
+
+    pub fn resized(&mut self, w: u32, h: u32) {
+        let s = self.sc();
+        self.conf_px = Some((w, h));
+        self.conf = Some(((w as f32 / s).round() as u32, (h as f32 / s).round() as u32));
+        self.change = Change::Full;
+        self.prev_items.clear();
+        self.input = None;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Surf {
+            scale: self.scale,
+            ..Surf::default()
+        };
+    }
+
+    pub fn sc(&self) -> f32 {
+        if self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Draw and commit a frame. `changed` is the region that differs from the
+    /// previous frame (`None` = everything). `draw` gets the region it must
+    /// repaint in this buffer. Returns whether a frame was committed.
+    pub fn present(
+        &mut self,
+        shm: &WlShm,
+        comp: &WlCompositor,
+        qh: &QueueHandle<AppState>,
+        id: u32,
+        input: Vec<[i32; 4]>,
+        changed: Option<Rect>,
+        draw: impl FnOnce(&mut Buf, Rect),
+    ) -> bool {
+        let Some((w, h)) = self.conf_px else {
+            self.change = Change::Nothing;
+            return false;
+        };
+        let s = self.sc();
+        let Some(surface) = self.surface.clone() else {
+            return false;
+        };
+        let full = Rect::new(0, 0, w, h);
+        let changed = changed.map(|r| crate::ui::render::fb::scale_rect_out(r, s));
+        let input = up_rects(&input, s);
+        if self.buffers.as_ref().is_none_or(|b| b.w != w || b.h != h) {
+            match ShmBuffers::alloc_n(shm, w, h, qh, id, 2) {
+                Ok(b) => {
+                    self.damage.reset(b.slots(), full);
+                    self.buffers = Some(b);
+                }
+                Err(e) => {
+                    eprintln!("pilo: shm alloc failed: {e}");
+                    self.change = Change::Nothing;
+                    return false;
+                }
+            }
+        }
+        let buffers = self.buffers.as_mut().unwrap();
+        let Some(slot) = buffers.free_slot() else {
+            return false;
+        };
+        let changed = Rect::intersect(changed.unwrap_or(full), full);
+        let repaint = Rect::intersect(self.damage.frame(slot, changed), full);
+        let clip = crate::ui::render::fb::unscale_rect_out(repaint, s);
+        // The surface is transparent outside its shapes: clear the repaint
+        // region before drawing, or pixels from the previous frame (an old
+        // panel that moved or closed) stay visible.
+        {
+            let mut clear = buffers.view(slot).with_scale(s);
+            clear.clipped(clip).fill(0);
+        }
+        draw(&mut buffers.view(slot).with_scale(s), clip);
+        let wl = buffers.buffer(slot).clone();
+
+        if self.input.as_ref() != Some(&input) {
+            let region = comp.create_region(qh, ());
+            for r in input.iter().filter(|r| r[2] > 0 && r[3] > 0) {
+                region.add(r[0], r[1], r[2], r[3]);
+            }
+            surface.set_input_region(Some(&region));
+            region.destroy();
+            self.input = Some(input);
+        }
+        surface.attach(Some(&wl), 0, 0);
+        surface.damage(
+            changed.x as i32,
+            changed.y as i32,
+            changed.w as i32,
+            changed.h as i32,
+        );
+        if self.frame_cb.is_none() {
+            self.frame_cb = Some(surface.frame(qh, id));
+        }
+        self.frame_at = Some(Instant::now());
+        surface.commit();
+        self.change = Change::Nothing;
+        true
+    }
+}
+
+pub struct Out {
+    pub name: String,
+    pub output: WlOutput,
+    pub geom_w: u32,
+    pub geom_h: u32,
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub scale: f32,
+    pub bar: Surf,
+    pub overlay: Surf,
+    pub toasts: Surf,
+    pub identify: Surf,
+    /// The desktop background picture.
+    pub wall: Surf,
+    /// Per-output wallpaper state (what is shown, what is decoding, the fade).
+    pub wall_state: crate::app::wallpaper::WallOut,
+    /// The bar's exclusive zone last sent (0 = overlay / hidden).
+    pub bar_zone: i32,
+    /// Pointer targets from the last frame, in surface coordinates.
+    pub bar_hits: Vec<Hit>,
+    pub overlay_hits: Vec<Hit>,
+    pub toast_hits: Vec<Hit>,
+    /// The panel anchor: center x, widget width, and widget y (bar-local).
+    pub anchor: Option<(f32, f32, f32)>,
+    /// Toast surface extent last requested.
+    pub toast_size: (u32, u32),
+}
+
+impl Out {
+    pub fn new(output: WlOutput) -> Self {
+        Self {
+            name: String::new(),
+            output,
+            geom_w: 0,
+            geom_h: 0,
+            screen_w: 0,
+            screen_h: 0,
+            scale: 1.0,
+            bar: Surf::default(),
+            overlay: Surf::default(),
+            toasts: Surf::default(),
+            identify: Surf::default(),
+            wall: Surf::default(),
+            wall_state: Default::default(),
+            bar_zone: -1,
+            bar_hits: Vec::new(),
+            overlay_hits: Vec::new(),
+            toast_hits: Vec::new(),
+            anchor: None,
+            toast_size: (0, 0),
+        }
+    }
+
+    pub fn sc(&self) -> f32 {
+        if self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+
+    pub fn surf_mut(&mut self, kind: Kind) -> &mut Surf {
+        match kind {
+            Kind::Bar => &mut self.bar,
+            Kind::Overlay => &mut self.overlay,
+            Kind::Toasts => &mut self.toasts,
+            Kind::Identify => &mut self.identify,
+            Kind::Wall => &mut self.wall,
+        }
+    }
+
+    pub fn surf(&self, kind: Kind) -> &Surf {
+        match kind {
+            Kind::Bar => &self.bar,
+            Kind::Overlay => &self.overlay,
+            Kind::Toasts => &self.toasts,
+            Kind::Identify => &self.identify,
+            Kind::Wall => &self.wall,
+        }
+    }
+
+    pub fn dirty_all(&mut self) {
+        self.bar.change = Change::Full;
+        self.overlay.change = Change::Full;
+        self.toasts.change = Change::Full;
+        self.identify.change = Change::Full;
+    }
+}
+
+/// Rounded rectangle as a union of row rects (for hit regions if needed).
+pub fn rounded_rects(x: i32, y: i32, w: i32, h: i32, rt: f32, rb: f32) -> Vec<[i32; 4]> {
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let inset = |r: f32, row: i32| -> i32 {
+        let dy = r - (row as f32 + 0.5);
+        (r - (r * r - dy * dy).max(0.0).sqrt()).ceil() as i32
+    };
+    let (rt, rb) = (
+        rt.min(h as f32 / 2.0).max(0.0),
+        rb.min(h as f32 / 2.0).max(0.0),
+    );
+    let (nt, nb) = (rt.ceil() as i32, rb.ceil() as i32);
+    let mut v = Vec::new();
+    for row in 0..nt {
+        let i = inset(rt, row);
+        v.push([x + i, y + row, w - 2 * i, 1]);
+    }
+    if h - nt - nb > 0 {
+        v.push([x, y + nt, w, h - nt - nb]);
+    }
+    for row in 0..nb {
+        let i = inset(rb, nb - 1 - row);
+        v.push([x + i, y + h - nb + row, w - 2 * i, 1]);
+    }
+    v.retain(|r| r[2] > 0);
+    v
+}
+
+/// Read a buffer release's owner id (used by dispatch).
+pub fn buffer_owner(data: &crate::wl::shm::BufKey) -> (usize, Kind) {
+    unsid(data.surf)
+}
+
+#[allow(dead_code)]
+fn _assert_fd<T: AsRawFd>() {}

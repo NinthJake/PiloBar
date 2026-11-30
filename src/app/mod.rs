@@ -1,0 +1,1031 @@
+//! Orchestration: surface set-up, the frame loop, panel state, IPC.
+
+pub mod control;
+pub mod input;
+pub mod render;
+pub mod surface;
+pub mod wallpaper;
+
+use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_keyboard::WlKeyboard;
+use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::QueueHandle;
+use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
+    Layer, ZwlrLayerShellV1,
+};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
+    Anchor, KeyboardInteractivity,
+};
+
+use crate::config::{self, Edge};
+use crate::model::{Model, Panel};
+use crate::services::compositor::{self, CompState};
+use crate::services::{self, Shared, Worker};
+use crate::ui::anim::{Ease, Tween};
+use crate::ui::render::font::FontSet;
+
+use surface::{sid, Kind, Out, Surf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Change {
+    #[default]
+    Nothing,
+    Full,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastView {
+    pub id: u32,
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+    pub icon: crate::model::IconPx,
+    pub actions: Vec<(String, String)>,
+    pub urgency: u8,
+    pub hovered: bool,
+    pub age: std::time::Duration,
+    pub timeout: std::time::Duration,
+}
+
+pub struct AppState {
+    pub comp: Option<WlCompositor>,
+    pub shm: Option<WlShm>,
+    pub xdg: Option<XdgWmBase>,
+    pub layer_shell: Option<ZwlrLayerShellV1>,
+    pub seat: Option<WlSeat>,
+    pub wl_pointer: Option<WlPointer>,
+    pub wl_keyboard: Option<WlKeyboard>,
+    pub keyboard_surface: Option<u32>,
+    pub qh: Option<QueueHandle<AppState>>,
+    pub settings_win: Option<crate::settings_window::SettingsWindow>,
+
+    pub fonts: FontSet,
+    pub outs: Vec<Out>,
+    pub model: Model,
+    pub input: input::Input,
+    pub keyboard: crate::wl::keyboard::Keyboard,
+
+    pub services: Arc<Shared>,
+    pub worker: Worker,
+    pub comp_backend: Option<compositor::Backend>,
+    pub comp_state: Arc<Mutex<CompState>>,
+
+    pub start: Instant,
+    pub hidden: bool,
+    pub hide_at: Option<Instant>,
+    pub slide: Tween,
+    pub flare: Tween,
+    pub panel_t: Tween,
+    pub panel_closing: bool,
+
+    pub toast_out: usize,
+    pub identify_until: Option<Instant>,
+    pub icons: crate::bar::icons::IconStore,
+    pub launcher: crate::bar::launcher_data::LauncherData,
+    pub notif: Option<crate::notifications::Daemon>,
+    pub file_search: crate::file_search::FileSearch,
+    pub wall: wallpaper::WallSettings,
+    pub wall_loader: Option<crate::services::wallpaper::Loader>,
+    pub wall_next_at: Option<Instant>,
+    pub wall_seeded: bool,
+    pub wall_thumbs: HashMap<PathBuf, crate::model::IconPx>,
+    pub wall_thumbs_pending: HashSet<PathBuf>,
+    /// Continuous carousel position (selected index, eased for scrolling).
+    pub wall_scroll: Tween,
+}
+
+impl AppState {
+    pub fn new(fonts: FontSet, worker: Worker) -> Self {
+        let backend = compositor::detect();
+        let comp_arc = backend
+            .as_ref()
+            .map(|b| b.state.clone())
+            .unwrap_or_else(|| Arc::new(Mutex::new(CompState::default())));
+        let mut model = Model::new();
+        if let Ok(s) = comp_arc.lock() {
+            model.comp = s.clone();
+        }
+        let launcher = crate::bar::launcher_data::LauncherData::load();
+        model.apps = launcher.apps.clone();
+        let shared = worker.shared.clone();
+        Self {
+            comp: None,
+            shm: None,
+            xdg: None,
+            layer_shell: None,
+            seat: None,
+            wl_pointer: None,
+            wl_keyboard: None,
+            keyboard_surface: None,
+            qh: None,
+            settings_win: None,
+            fonts,
+            outs: Vec::new(),
+            model,
+            input: input::Input::default(),
+            keyboard: Default::default(),
+            services: shared,
+            worker,
+            comp_backend: backend,
+            comp_state: comp_arc,
+            start: Instant::now(),
+            hidden: false,
+            hide_at: None,
+            slide: Tween::out_cubic(0.0, config::DUR_SLIDE),
+            flare: Tween::eased(1.0, config::DUR_REVEAL, Ease::OutBack),
+            panel_t: Tween::eased(1.0, config::DUR_MED, Ease::OutBack),
+            panel_closing: false,
+            toast_out: 0,
+            identify_until: None,
+            icons: crate::bar::icons::IconStore::new(),
+            launcher,
+            notif: None,
+            file_search: crate::file_search::FileSearch::new(),
+            wall: wallpaper::WallSettings::load(),
+            wall_loader: crate::services::wallpaper::Loader::spawn(),
+            wall_next_at: None,
+            wall_seeded: false,
+            wall_thumbs: HashMap::new(),
+            wall_thumbs_pending: HashSet::new(),
+            wall_scroll: Tween::new(0.0, 0.26),
+        }
+    }
+
+    pub fn notif_fd(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        self.notif.as_ref().map(|n| n.fd.as_raw_fd())
+    }
+
+    pub fn drain_notifications(&mut self) {
+        let Some((fd, shared)) = self
+            .notif
+            .as_ref()
+            .map(|n| (n.fd.as_raw_fd(), n.shared.clone()))
+        else {
+            return;
+        };
+        let mut b = [0u8; 64];
+        let _ = unsafe { libc::read(fd, b.as_mut_ptr() as *mut _, b.len()) };
+        let closed = crate::notifications::take_closed(&shared);
+        if !closed.is_empty() {
+            self.model.toasts.retain(|t| !closed.contains(&t.id));
+            self.dirty_all();
+        }
+        let raw = crate::notifications::take_incoming(&shared);
+        if raw.is_empty() {
+            return;
+        }
+        for r in raw {
+            let ms = if r.timeout_ms < 0 {
+                if r.urgency == 0 {
+                    3500
+                } else {
+                    6000
+                }
+            } else {
+                r.timeout_ms as u64
+            };
+            let timeout = if ms == 0 || r.urgency >= 2 {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(ms)
+            };
+            let icon = r.icon.trim_start_matches("image://icon/").to_string();
+            let toast = crate::model::Toast {
+                id: r.id,
+                app: r.app,
+                summary: r.summary,
+                body: r.body,
+                icon,
+                actions: r.actions,
+                urgency: r.urgency,
+                at: Instant::now(),
+                timeout,
+                hovered: false,
+            };
+            if let Some(slot) = self.model.toasts.iter_mut().find(|t| t.id == toast.id) {
+                *slot = toast;
+            } else {
+                self.model.toasts.insert(0, toast);
+                self.model.toasts.truncate(4);
+            }
+        }
+        self.dirty_all();
+    }
+
+    pub fn file_fd(&self) -> i32 {
+        self.file_search.fd()
+    }
+
+    pub fn on_file_results(&mut self) {
+        let Some(files) = self.file_search.take() else {
+            return;
+        };
+        if self.model.panel != Some(Panel::Launcher)
+            || self.model.launcher_query.chars().count() < 2
+        {
+            return;
+        }
+        self.model.launcher_files = files;
+        self.refresh_launcher_results();
+        self.dirty_all();
+    }
+
+    pub fn request_file_search(&mut self) {
+        self.model.launcher_files.clear();
+        if crate::settings::file_search() && self.model.launcher_query.chars().count() >= 2 {
+            self.file_search.request(&self.model.launcher_query);
+        }
+    }
+
+    pub fn launch_hit(&mut self, hit: crate::model::LauncherHit) {
+        use crate::model::LauncherHit;
+        match hit {
+            LauncherHit::App(i) => {
+                if let Some(app) = self.model.apps.get(i).cloned() {
+                    crate::bar::launcher_data::launch(&app);
+                    crate::settings::record_launch(&app.id);
+                }
+            }
+            LauncherHit::File(path) => {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+        self.close_panel();
+    }
+
+    pub fn service_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        self.worker.fd.as_raw_fd()
+    }
+
+    pub fn comp_fd(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        self.comp_backend.as_ref().map(|b| b.fd.as_raw_fd())
+    }
+
+    pub fn poll_services(&mut self) {
+        let snap = self.services.snapshot();
+        self.model.net = snap.net;
+        self.model.bt = snap.bt;
+        self.model.audio = snap.audio;
+        self.sync_comp();
+    }
+
+    pub fn sync_comp(&mut self) {
+        let old_focus = self.model.comp.focused_monitor.clone();
+        let changed = if let Ok(s) = self.comp_state.lock() {
+            if self.model.comp != *s {
+                self.model.comp = s.clone();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            if let Some(w) = self.settings_win.as_mut() {
+                w.surf.change = Change::Full;
+            }
+            if self.model.comp.focused_monitor != old_focus {
+                if let Some(name) = self.model.comp.focused_monitor.clone() {
+                    if let Some(i) = self.outs.iter().position(|o| o.name == name) {
+                        self.toast_out = i;
+                    }
+                }
+            }
+            self.dirty_all();
+            self.refresh_launcher_icons();
+        }
+    }
+
+    pub fn on_compositor_event(&mut self) {
+        // Drain the wake byte, then copy the worker's state.
+        let mut b = [0u8; 64];
+        let _ = unsafe {
+            libc::read(
+                self.comp_fd().unwrap_or(-1),
+                b.as_mut_ptr() as *mut _,
+                b.len(),
+            )
+        };
+        self.sync_comp();
+    }
+
+    pub fn on_services_event(&mut self) {
+        let mut b = [0u8; 64];
+        let _ = unsafe { libc::read(self.service_fd(), b.as_mut_ptr() as *mut _, b.len()) };
+        self.poll_services();
+    }
+
+    pub fn dirty_all(&mut self) {
+        for o in &mut self.outs {
+            o.dirty_all();
+        }
+    }
+
+    pub fn dirty_ui(&mut self, idx: usize) {
+        if let Some(o) = self.outs.get_mut(idx) {
+            o.dirty_all();
+        }
+    }
+
+    pub fn on_output_named(&mut self, idx: usize) {
+        let name = self
+            .outs
+            .get(idx)
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        let focused = self.model.comp.focused_monitor.clone();
+        if focused.as_deref() == Some(name.as_str()) || self.toast_out == idx {
+            self.toast_out = idx;
+        }
+        self.dirty_ui(idx);
+    }
+
+    /// Create one layer surface per output. Call after the initial roundtrip,
+    /// when the globals and outputs are known.
+    pub fn setup_surfaces(&mut self, qh: &QueueHandle<Self>) {
+        let (Some(comp), Some(shell)) = (self.comp.clone(), self.layer_shell.clone()) else {
+            return;
+        };
+        let top = crate::settings::edge() == Edge::Top;
+        let zone = if crate::settings::over_windows() {
+            -1
+        } else {
+            config::BAR_H as i32
+        };
+        for (i, out) in self.outs.iter_mut().enumerate() {
+            let id = sid(i, Kind::Bar);
+            out.bar = make_layer(
+                &comp,
+                &shell,
+                &out.output,
+                qh,
+                id,
+                Kind::Bar,
+                Layer::Top,
+                "pilo-bar",
+                0,
+                config::BAR_H,
+                if top { Anchor::Top } else { Anchor::Bottom } | Anchor::Left | Anchor::Right,
+                zone,
+                KeyboardInteractivity::None,
+                (0, 0, 0, 0),
+            );
+
+            out.overlay = make_layer(
+                &comp,
+                &shell,
+                &out.output,
+                qh,
+                sid(i, Kind::Overlay),
+                Kind::Overlay,
+                Layer::Overlay,
+                "pilo-popup",
+                0,
+                0,
+                Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+                -1,
+                KeyboardInteractivity::OnDemand,
+                (0, 0, 0, 0),
+            );
+
+            out.overlay.unmapped = true;
+            let (tw, th) = (380u32, 540u32);
+            out.toast_size = (tw, th);
+            out.toasts = make_layer(
+                &comp,
+                &shell,
+                &out.output,
+                qh,
+                sid(i, Kind::Toasts),
+                Kind::Toasts,
+                Layer::Overlay,
+                "pilo-notifications",
+                tw,
+                th,
+                if top {
+                    Anchor::Top | Anchor::Right
+                } else {
+                    Anchor::Bottom | Anchor::Right
+                },
+                -1,
+                KeyboardInteractivity::None,
+                (
+                    if top { config::BAR_H as i32 + 6 } else { 0 },
+                    8,
+                    if top { 0 } else { config::BAR_H as i32 + 6 },
+                    8,
+                ),
+            );
+            out.toasts.unmapped = true;
+            out.identify = make_layer(
+                &comp,
+                &shell,
+                &out.output,
+                qh,
+                sid(i, Kind::Identify),
+                Kind::Identify,
+                Layer::Overlay,
+                "pilo-identify",
+                0,
+                0,
+                Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+                -1,
+                KeyboardInteractivity::None,
+                (0, 0, 0, 0),
+            );
+            out.identify.unmapped = true;
+
+            // The desktop background. It is under everything and ignores
+            // exclusive zones; its picture is drawn by the wallpaper code.
+            out.wall = make_layer(
+                &comp,
+                &shell,
+                &out.output,
+                qh,
+                sid(i, Kind::Wall),
+                Kind::Wall,
+                Layer::Background,
+                "pilo-wallpaper",
+                0,
+                0,
+                Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+                -1,
+                KeyboardInteractivity::None,
+                (0, 0, 0, 0),
+            );
+        }
+        // The bar maps immediately; the overlay and toasts commit lazily.
+        for out in &self.outs {
+            if let Some(s) = &out.bar.surface {
+                s.commit();
+            }
+        }
+    }
+
+    pub fn bar_zone(&self) -> i32 {
+        if crate::settings::over_windows() || (crate::settings::auto_hide() && self.hidden) {
+            -1
+        } else {
+            config::BAR_H as i32
+        }
+    }
+
+    pub fn any_active(&self) -> bool {
+        self.slide.is_active()
+            || self.flare.is_active()
+            || self.panel_t.is_active()
+            || self.wallpaper_active()
+            || self.wall_scroll.is_active()
+    }
+
+    /// A surface is waiting for a frame callback or has a pending change.
+    pub fn frames_pending(&self) -> bool {
+        if let Some(w) = &self.settings_win {
+            if w.open && (w.surf.change != Change::Nothing || w.surf.frame_cb.is_some()) {
+                return true;
+            }
+        }
+        self.outs.iter().any(|o| {
+            [&o.bar, &o.overlay, &o.toasts, &o.identify, &o.wall]
+                .iter()
+                .any(|s| s.change != Change::Nothing || s.frame_cb.is_some())
+        })
+    }
+
+    /// Milliseconds until the next state deadline (hide timer, toast expiry).
+    pub fn next_deadline_ms(&self) -> Option<i32> {
+        let now = Instant::now();
+        let mut soon: Option<Instant> = None;
+        if let Some(at) = self.hide_at {
+            soon = Some(at);
+        }
+        if let Some(at) = self.identify_until {
+            soon = Some(soon.map_or(at, |s| s.min(at)));
+        }
+        if let Some(at) = self.wall_next_at {
+            soon = Some(soon.map_or(at, |s| s.min(at)));
+        }
+        for o in &self.outs {
+            if let Some(at) = o.wall_state.drop_at {
+                soon = Some(soon.map_or(at, |s| s.min(at)));
+            }
+        }
+        for t in &self.model.toasts {
+            if t.hovered || t.timeout.is_zero() {
+                continue;
+            }
+            let at = t.at + t.timeout;
+            soon = Some(soon.map_or(at, |s| s.min(at)));
+        }
+        soon.map(|at| at.saturating_duration_since(now).as_millis().min(60_000) as i32 + 1)
+    }
+
+    /// Advance animations. `dt` is 0 on the first frame after an idle wake.
+    pub fn step(&mut self, dt: f32) {
+        self.slide.step(dt);
+        self.flare.step(dt);
+        self.panel_t.step(dt);
+        self.step_wallpaper_anim(dt);
+        if self.wall_scroll.step(dt) {
+            if let Some(o) = self.outs.get_mut(self.model.panel_out) {
+                o.overlay.change = Change::Full;
+            }
+        }
+
+        // Tweens are driven here, so the surfaces they move must be marked
+        // dirty on every step — otherwise a frame lands mid-animation and
+        // nothing redraws until an unrelated event arrives.
+        if self.slide.is_active() || self.flare.is_active() {
+            for out in &mut self.outs {
+                out.bar.change = Change::Full;
+            }
+        }
+        if self.panel_t.is_active() {
+            for out in &mut self.outs {
+                out.overlay.change = Change::Full;
+            }
+        }
+
+        if crate::settings::auto_hide() && !self.hidden {
+            if let Some(at) = self.hide_at {
+                if Instant::now() >= at && self.model.panel.is_none() {
+                    self.hidden = true;
+                    self.slide.to(1.0);
+                    self.flare.to(0.0);
+                    self.hide_at = None;
+                    self.dirty_all();
+                    self.apply_zones();
+                }
+            }
+        }
+
+        if self.panel_closing && !self.panel_t.is_active() {
+            self.model.panel = None;
+            self.panel_closing = false;
+            self.dirty_all();
+        }
+
+        if self.identify_until.is_some_and(|t| Instant::now() >= t) {
+            self.identify_until = None;
+            self.dirty_all();
+        }
+
+        // Expire notifications.
+        let now = Instant::now();
+        let before = self.model.toasts.len();
+        let expired: Vec<u32> = self
+            .model
+            .toasts
+            .iter()
+            .filter(|t| t.expired(now))
+            .map(|t| t.id)
+            .collect();
+        self.model.toasts.retain(|t| !expired.contains(&t.id));
+        for id in expired {
+            crate::notifications::expire(id);
+        }
+        if self.model.toasts.len() != before {
+            self.dirty_all();
+        }
+
+        // Fast service refresh only while a panel needs it.
+        let panel = self.model.panel;
+        services::set_fast(
+            &self.services,
+            matches!(panel, Some(Panel::Network)),
+            matches!(panel, Some(Panel::Sound)),
+            matches!(panel, Some(Panel::Network)),
+        );
+    }
+
+    pub fn apply_zones(&mut self) {
+        let zone = self.bar_zone();
+        for out in &mut self.outs {
+            if out.bar_zone == zone {
+                continue;
+            }
+            if let Some(layer) = &out.bar.layer {
+                layer.set_exclusive_zone(zone);
+            }
+            if let Some(s) = &out.bar.surface {
+                s.commit();
+            }
+            out.bar_zone = zone;
+            out.bar.change = Change::Full;
+        }
+    }
+
+    pub fn reveal(&mut self) {
+        if !self.hidden {
+            return;
+        }
+        self.hidden = false;
+        self.slide.set_ease(Ease::OutCubic);
+        self.slide.to(0.0);
+        self.flare.set_ease(Ease::OutBack);
+        self.flare.to(1.0);
+        self.hide_at = None;
+        self.apply_zones();
+        self.dirty_all();
+    }
+
+    pub fn schedule_hide(&mut self) {
+        if !crate::settings::auto_hide() || self.model.panel.is_some() {
+            return;
+        }
+        self.hide_at = Some(
+            Instant::now()
+                + std::time::Duration::from_millis(crate::settings::auto_hide_delay_ms()),
+        );
+    }
+
+    // ---------------------------------------------------------- panels --
+
+    pub fn toggle_panel(&mut self, panel: Panel, out_idx: usize, anchor: Option<(f32, f32, f32)>) {
+        if self.model.panel == Some(panel) && !self.panel_closing {
+            self.close_panel();
+            return;
+        }
+        self.model.panel = Some(panel);
+        self.model.panel_out = out_idx;
+        self.model.panel_anchor = anchor;
+        self.panel_closing = false;
+        if config::motion_on() {
+            // Every open plays the enter animation, even when replacing an
+            // already-open panel.
+            self.panel_t.set_ease(Ease::OutBack);
+            self.panel_t.set(0.0);
+            self.panel_t.to(1.0);
+        } else {
+            self.panel_t.set(1.0);
+        }
+        self.hidden = false;
+        self.slide.to(0.0);
+        self.flare.to(1.0);
+        self.hide_at = None;
+        if let Some(out) = self.outs.get_mut(out_idx) {
+            out.anchor = anchor;
+            out.overlay.change = Change::Full;
+        }
+        // The launcher gets immediate keyboard focus; other panels take it on
+        // demand (clicking a text field).
+        let kb = if matches!(panel, Panel::Launcher | Panel::Wallpaper) {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::OnDemand
+        };
+        for (i, out) in self.outs.iter().enumerate() {
+            if let Some(layer) = &out.overlay.layer {
+                layer.set_keyboard_interactivity(if i == out_idx {
+                    kb
+                } else {
+                    KeyboardInteractivity::None
+                });
+            }
+            if let Some(s) = &out.overlay.surface {
+                s.commit();
+            }
+        }
+        if panel == Panel::Launcher {
+            self.model.launcher_query.clear();
+            self.model.launcher_sel = 0;
+            self.model.power_confirm = None;
+            self.model.launcher_files.clear();
+            self.refresh_launcher_results();
+        }
+        if panel == Panel::Windows && self.model.win_groups.is_empty() {
+            self.model.win_groups = self
+                .model
+                .task_groups()
+                .into_iter()
+                .map(|g| g.key)
+                .collect();
+        }
+        self.dirty_all();
+    }
+
+    pub fn close_panel(&mut self) {
+        if self.model.panel.is_none() {
+            return;
+        }
+        self.model.power_confirm = None;
+        if self.model.panel == Some(Panel::Wallpaper) {
+            self.wall_thumbs.clear();
+            self.wall_thumbs_pending.clear();
+        }
+        if !config::motion_on() {
+            self.model.panel = None;
+            self.panel_closing = false;
+            self.dirty_all();
+            self.schedule_hide();
+            return;
+        }
+        self.panel_closing = true;
+        self.panel_t.set_ease(Ease::OutCubic);
+        self.panel_t.to(0.0);
+        for out in &mut self.outs {
+            out.overlay.change = Change::Full;
+            if let Some(layer) = &out.overlay.layer {
+                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            }
+            if let Some(s) = &out.overlay.surface {
+                s.commit();
+            }
+        }
+        self.schedule_hide();
+        self.dirty_all();
+    }
+
+    pub fn panel_rect(&self, out_idx: usize, w: u32, h: u32) -> (u32, u32) {
+        let Some(out) = self.outs.get(out_idx) else {
+            return (8, 8);
+        };
+        let sw = out.screen_w.max(w + 16);
+        let sh = out.screen_h.max(h + 16);
+        let anchor = self.model.panel_anchor;
+        let x = match anchor {
+            Some((cx, _, _)) => (cx - w as f32 / 2.0).round() as i32,
+            None => (sw as i32 - w as i32) / 2,
+        };
+        let x = x.clamp(8, (sw as i32 - w as i32 - 8).max(8)) as u32;
+        // The panel overlay spans the whole screen, so clear the bar's strip
+        // (QML's popup overlay starts below the bar and adds 6px inside it).
+        let y = if crate::settings::edge() == Edge::Top {
+            config::BAR_H + 6
+        } else {
+            sh.saturating_sub(h + config::BAR_H + 6)
+        };
+        (x, y)
+    }
+
+    pub fn launcher_rect(&self, out_idx: usize) -> (u32, u32, u32, u32) {
+        let Some(out) = self.outs.get(out_idx) else {
+            return (0, 0, 0, 0);
+        };
+        let w = 680u32.min(out.screen_w.saturating_sub(40));
+        let h = 560u32.min(out.screen_h.saturating_sub(40));
+        let x = out.screen_w.saturating_sub(w) / 2;
+        let y = out.screen_h.saturating_sub(h) / 2;
+        (x, y, w, h)
+    }
+
+    pub fn refresh_launcher_results(&mut self) {
+        use crate::model::LauncherHit;
+        let mut apps = crate::bar::launcher_data::search(
+            &self.model.apps,
+            &self.model.launcher_query,
+            crate::settings::launcher_sort(),
+            &crate::settings::usage(),
+        );
+        let with_files = !self.model.launcher_files.is_empty();
+        if with_files {
+            apps.truncate(8);
+        }
+        let mut results: Vec<LauncherHit> = apps.into_iter().map(LauncherHit::App).collect();
+        if !self.model.launcher_query.is_empty() {
+            results.extend(
+                self.model
+                    .launcher_files
+                    .iter()
+                    .cloned()
+                    .map(LauncherHit::File),
+            );
+        }
+        self.model.launcher_results = results;
+        if self.model.launcher_sel >= self.model.launcher_results.len() {
+            self.model.launcher_sel = 0;
+        }
+    }
+
+    pub fn refresh_launcher_icons(&mut self) {
+        let mut names: Vec<String> = Vec::new();
+        for c in &self.model.comp.clients {
+            names.push(c.class.clone());
+        }
+        for a in &self.model.apps {
+            names.push(a.icon.clone());
+            names.push(a.name.clone());
+        }
+        self.icons.prefetch(&names);
+    }
+
+    pub fn on_tick(&mut self, clock: String, date: String) {
+        if self.model.clock != clock || self.model.date != date {
+            self.model.clock = clock;
+            self.model.date = date;
+            self.dirty_all();
+        }
+    }
+
+    pub fn handle_ipc(&mut self, cmd: &str) -> String {
+        control::handle(self, cmd)
+    }
+
+    pub fn identify_active(&self) -> bool {
+        self.identify_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    pub fn identify_displays(&mut self) {
+        self.identify_until = Some(Instant::now() + std::time::Duration::from_secs(5));
+        self.dirty_all();
+    }
+
+    pub fn settings_open(&self) -> bool {
+        self.settings_win.as_ref().is_some_and(|w| w.open)
+    }
+
+    pub fn open_settings(&mut self) {
+        let (Some(qh), Some(comp), Some(xdg)) =
+            (self.qh.clone(), self.comp.clone(), self.xdg.clone())
+        else {
+            return;
+        };
+        if self.settings_win.is_none() {
+            self.settings_win = Some(crate::settings_window::SettingsWindow::create(
+                &comp, &xdg, &qh,
+            ));
+        }
+        if let Some(w) = self.settings_win.as_mut() {
+            w.show();
+        }
+        self.dirty_all();
+    }
+
+    pub fn close_settings(&mut self) {
+        if let Some(w) = self.settings_win.as_mut() {
+            w.close();
+        }
+        self.input.settings = false;
+        self.keyboard_surface = None;
+        self.dirty_all();
+    }
+
+    /// Apply a settings edit: reveal the bar if auto-hide was turned off,
+    /// reserve space again, optionally rebuild the bar for a new edge.
+    pub fn on_settings_changed(&mut self, edge_changed: bool, qh: &QueueHandle<Self>) {
+        if !crate::settings::auto_hide() {
+            self.hidden = false;
+            self.slide.to(0.0);
+            self.flare.to(1.0);
+            self.hide_at = None;
+        }
+        if edge_changed {
+            self.recreate_bars(qh);
+        }
+        self.apply_zones();
+        self.apply_motion();
+        self.dirty_all();
+        if let Some(w) = self.settings_win.as_mut() {
+            w.surf.change = Change::Full;
+        }
+        let clock = crate::model::clock_string(false, crate::settings::clock_24h());
+        let date = crate::model::date_string(crate::settings::clock_short_day());
+        self.on_tick(clock, date);
+        if self.model.panel == Some(Panel::Launcher) {
+            self.request_file_search();
+            self.refresh_launcher_results();
+        }
+    }
+
+    pub fn apply_motion(&mut self) {
+        let s = config::motion_scale();
+        self.slide.set_duration(config::DUR_SLIDE * s);
+        self.flare.set_duration(config::DUR_REVEAL * s);
+        self.panel_t.set_duration(config::DUR_MED * s);
+    }
+
+    /// Recreate the bar layer surfaces, e.g. after the docked edge changes.
+    pub fn recreate_bars(&mut self, qh: &QueueHandle<Self>) {
+        let (Some(comp), Some(shell)) = (self.comp.clone(), self.layer_shell.clone()) else {
+            return;
+        };
+        let top = crate::settings::edge() == Edge::Top;
+        let zone = if crate::settings::over_windows() {
+            -1
+        } else {
+            config::BAR_H as i32
+        };
+        for (i, out) in self.outs.iter_mut().enumerate() {
+            if let Some(l) = &out.bar.layer {
+                l.destroy();
+            }
+            if let Some(s) = &out.bar.surface {
+                s.destroy();
+            }
+            out.bar = Surf::default();
+            out.bar_zone = -1;
+            out.bar = make_layer(
+                &comp,
+                &shell,
+                &out.output,
+                qh,
+                sid(i, Kind::Bar),
+                Kind::Bar,
+                Layer::Top,
+                "pilo-bar",
+                0,
+                config::BAR_H,
+                if top { Anchor::Top } else { Anchor::Bottom } | Anchor::Left | Anchor::Right,
+                zone,
+                KeyboardInteractivity::None,
+                (0, 0, 0, 0),
+            );
+            if let Some(s) = &out.bar.surface {
+                s.commit();
+            }
+        }
+    }
+
+    pub fn focused_output(&self) -> usize {
+        if let Some((idx, _)) = self.input.active {
+            return idx;
+        }
+        let focused = self.model.comp.focused_monitor.clone();
+        if let Some(name) = focused {
+            if let Some(i) = self.outs.iter().position(|o| o.name == name) {
+                return i;
+            }
+        }
+        self.outs
+            .iter()
+            .position(|o| {
+                o.name
+                    == self
+                        .model
+                        .comp
+                        .monitors
+                        .iter()
+                        .find(|m| m.focused)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_default()
+            })
+            .unwrap_or(0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_layer(
+    comp: &WlCompositor,
+    shell: &ZwlrLayerShellV1,
+    output: &WlOutput,
+    qh: &QueueHandle<AppState>,
+    id: u32,
+    _kind: Kind,
+    layer: Layer,
+    namespace: &str,
+    w: u32,
+    h: u32,
+    anchor: Anchor,
+    zone: i32,
+    kb: KeyboardInteractivity,
+    margins: (i32, i32, i32, i32),
+) -> Surf {
+    let surface = comp.create_surface(qh, id);
+    let ls = shell.get_layer_surface(&surface, Some(output), layer, namespace.to_string(), qh, id);
+    ls.set_anchor(anchor);
+    ls.set_size(w, h);
+    ls.set_exclusive_zone(zone);
+    ls.set_keyboard_interactivity(kb);
+    ls.set_margin(margins.0, margins.1, margins.2, margins.3);
+    // No buffer yet: the commit asks for a Configure.
+    surface.commit();
+    Surf {
+        surface: Some(surface),
+        layer: Some(ls),
+        scale: 1.0,
+        awaiting_conf: true,
+        ..Surf::default()
+    }
+}
+
+/// The list of surfaces that should be visible right now.
+pub fn overlay_wanted(app: &AppState, idx: usize) -> bool {
+    app.model.panel.is_some() && app.model.panel_out == idx
+}
+
+pub fn toasts_wanted(app: &AppState, idx: usize) -> bool {
+    !app.model.toasts.is_empty() && app.toast_out == idx
+}
+
+#[allow(dead_code)]
+fn _unused(_: &WlSurface) {}

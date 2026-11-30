@@ -1,0 +1,273 @@
+//! Build and present one frame for every visible surface.
+
+use wayland_client::QueueHandle;
+
+use crate::app::surface::{sid, Kind};
+use crate::app::{overlay_wanted, toasts_wanted, AppState, Change};
+use crate::ui::render::fb::Rect;
+use crate::ui::scene::{damage, CpuRenderer, Item};
+
+struct Job {
+    idx: usize,
+    kind: Kind,
+    items: Vec<Item>,
+    hits: Vec<crate::app::surface::Hit>,
+    input: Vec<[i32; 4]>,
+    changed: Option<Rect>,
+}
+
+impl AppState {
+    pub fn render(&mut self, qh: &QueueHandle<Self>) {
+        // Pull fresh service state once per frame; only redraw what changed.
+        let snap = self.services.snapshot();
+        if snap.net != self.model.net || snap.bt != self.model.bt || snap.audio != self.model.audio
+        {
+            let dragging = self
+                .services
+                .pending_volume
+                .lock()
+                .map(|p| p.is_some())
+                .unwrap_or(false)
+                || self.input.dragging_volume;
+            let local_vol = self.model.audio.volume;
+            self.model.net = snap.net;
+            self.model.bt = snap.bt;
+            self.model.audio = snap.audio;
+            // Don't let a stale snapshot yank the slider back while a
+            // debounced write is still in flight.
+            if dragging {
+                self.model.audio.volume = local_vol;
+            }
+            self.dirty_all();
+        }
+        self.sync_comp();
+        self.apply_zones();
+
+        let Some(shm) = self.shm.clone() else { return };
+        let Some(comp) = self.comp.clone() else {
+            return;
+        };
+        let fonts = &self.fonts;
+
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut map: Vec<(usize, Kind)> = Vec::new();
+        let mut unmap: Vec<(usize, Kind)> = Vec::new();
+
+        for i in 0..self.outs.len() {
+            // ---------------------------------------------------- bar --
+            {
+                let surf = &self.outs[i].bar;
+                if surf.conf_px.is_none() {
+                    map.push((i, Kind::Bar));
+                } else if surf.ready() || surf.prev_items.is_empty() {
+                    let scene = crate::bar::build(self, i);
+                    let changed = if surf.prev_items.is_empty() {
+                        None
+                    } else {
+                        damage(&surf.prev_items, &scene.items, fonts)
+                    };
+                    if changed.is_some()
+                        || surf.change == Change::Full
+                        || surf.prev_items.is_empty()
+                    {
+                        jobs.push(Job {
+                            idx: i,
+                            kind: Kind::Bar,
+                            items: scene.items,
+                            hits: scene.hits,
+                            input: scene.input,
+                            changed,
+                        });
+                    }
+                }
+            }
+
+            // ------------------------------------------------ overlay --
+            {
+                let surf = &self.outs[i].overlay;
+                if overlay_wanted(self, i) {
+                    if surf.conf_px.is_none() {
+                        map.push((i, Kind::Overlay));
+                    } else if surf.ready() || surf.prev_items.is_empty() {
+                        if let Some(scene) = crate::panels::build(self, i) {
+                            // The overlay is mostly transparent: repaint it in
+                            // full so a moved/closed panel cannot leave pixels
+                            // in the other buffer slot.
+                            jobs.push(Job {
+                                idx: i,
+                                kind: Kind::Overlay,
+                                items: scene.items,
+                                hits: scene.hits,
+                                input: vec![[
+                                    0,
+                                    0,
+                                    self.outs[i].screen_w as i32,
+                                    self.outs[i].screen_h as i32,
+                                ]],
+                                changed: None,
+                            });
+                        }
+                    }
+                } else if surf.buffers.is_some() || surf.conf_px.is_some() {
+                    unmap.push((i, Kind::Overlay));
+                }
+            }
+
+            // ----------------------------------------------- identify --
+            {
+                let surf = &self.outs[i].identify;
+                if self.identify_active() {
+                    if surf.conf_px.is_none() {
+                        map.push((i, Kind::Identify));
+                    } else if surf.ready() || surf.prev_items.is_empty() {
+                        let items = identify_items(self, i);
+                        jobs.push(Job {
+                            idx: i,
+                            kind: Kind::Identify,
+                            items,
+                            hits: Vec::new(),
+                            input: vec![[
+                                0,
+                                0,
+                                self.outs[i].screen_w as i32,
+                                self.outs[i].screen_h as i32,
+                            ]],
+                            changed: None,
+                        });
+                    }
+                } else if surf.buffers.is_some() || surf.conf_px.is_some() {
+                    unmap.push((i, Kind::Identify));
+                }
+            }
+
+            // ------------------------------------------------- toasts --
+            {
+                let surf = &self.outs[i].toasts;
+                if toasts_wanted(self, i) {
+                    if surf.conf_px.is_none() {
+                        map.push((i, Kind::Toasts));
+                    } else if surf.ready() || surf.prev_items.is_empty() {
+                        if let Some(scene) = crate::panels::toasts::build(self, i) {
+                            jobs.push(Job {
+                                idx: i,
+                                kind: Kind::Toasts,
+                                items: scene.items,
+                                hits: scene.hits,
+                                input: scene.input,
+                                changed: None,
+                            });
+                        }
+                    }
+                } else if surf.buffers.is_some() || surf.conf_px.is_some() {
+                    unmap.push((i, Kind::Toasts));
+                }
+            }
+        }
+
+        for (i, kind) in map {
+            let out = &mut self.outs[i];
+            let surf = out.surf_mut(kind);
+            if kind == Kind::Bar && surf.surface.is_some() {
+                // The bar's initial commit already asked for a Configure.
+                if surf.conf_px.is_none() {
+                    surf.request_map();
+                }
+            } else {
+                surf.request_map();
+            }
+        }
+        for (i, kind) in unmap {
+            self.outs[i].surf_mut(kind).unmap();
+        }
+
+        if let Some(mut w) = self.settings_win.take() {
+            w.render(self, &shm, &comp, qh);
+            self.settings_win = Some(w);
+        }
+
+        for job in jobs {
+            let committed = {
+                let out = &mut self.outs[job.idx];
+                let surf = out.surf_mut(job.kind);
+                surf.present(
+                    &shm,
+                    &comp,
+                    qh,
+                    sid(job.idx, job.kind),
+                    job.input,
+                    job.changed,
+                    |buf, clip| {
+                        let mut clipped = buf.clipped(clip);
+                        CpuRenderer::new(fonts).render(&job.items, &mut clipped);
+                    },
+                )
+            };
+            if committed {
+                let out = &mut self.outs[job.idx];
+                match job.kind {
+                    Kind::Bar => out.bar_hits = job.hits,
+                    Kind::Overlay => out.overlay_hits = job.hits,
+                    Kind::Toasts => out.toast_hits = job.hits,
+                    Kind::Identify | Kind::Wall => {}
+                }
+                out.surf_mut(job.kind).prev_items = job.items;
+            }
+        }
+
+        self.render_wallpapers(&shm, &comp, qh);
+    }
+}
+
+fn identify_items(app: &AppState, i: usize) -> Vec<Item> {
+    use crate::ui::scene::{Align, Column, Frame, TextNode};
+    let out = &app.outs[i];
+    let (sw, sh) = (out.screen_w, out.screen_h);
+    let (w, h) = (280, 180);
+    let x = sw.saturating_sub(w) / 2;
+    let y = sh.saturating_sub(h) / 2;
+    let s = crate::config::scheme();
+    let card = Frame::new(
+        Column::new()
+            .gap(2)
+            .align(Align::Center)
+            .child(
+                TextNode::new((i + 1).to_string())
+                    .size(64.0)
+                    .family(crate::ui::render::font::Family::Mono)
+                    .color(s.teal)
+                    .width(240)
+                    .halign(crate::ui::scene::HAlign::Center),
+            )
+            .child(
+                TextNode::new(out.name.clone())
+                    .size(16.0)
+                    .family(crate::ui::render::font::Family::Sans)
+                    .color(s.fg)
+                    .width(240)
+                    .halign(crate::ui::scene::HAlign::Center),
+            )
+            .child(
+                TextNode::new(format!("{}×{}", sw, sh))
+                    .size(12.0)
+                    .family(crate::ui::render::font::Family::Mono)
+                    .color(s.muted)
+                    .width(240)
+                    .halign(crate::ui::scene::HAlign::Center),
+            )
+            .child(
+                TextNode::new("Click to dismiss")
+                    .size(9.5)
+                    .family(crate::ui::render::font::Family::Sans)
+                    .color(crate::config::alpha(s.muted, 0.8))
+                    .width(240)
+                    .halign(crate::ui::scene::HAlign::Center),
+            ),
+    )
+    .size(w, h)
+    .pad(16)
+    .radius(20.0)
+    .bg(crate::config::alpha(s.bg, 0.94))
+    .border(2.0, s.teal)
+    .into();
+    crate::ui::scene::layout(&card, Rect::new(x, y, w, h), &app.fonts)
+}

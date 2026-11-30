@@ -1,0 +1,3 @@
+# Keep the multi-GB build tree out of the dotfile-ish source directory.
+[build]
+target-dir = "/home/pilo/.cache/pilo/target"

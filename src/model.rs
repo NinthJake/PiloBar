@@ -1,0 +1,554 @@
+//! Shared, display-ready state. Everything here is pure: services fill it,
+//! the scene reads it, and unit tests can build it without a compositor.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// What a pointer hit refers to. Indices point into the model vectors that
+/// produced the current frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Launcher,
+    Taskbar(usize),
+    TaskbarOverflow,
+    Workspace(i32),
+    Clock,
+    Network,
+    Sound,
+    Settings,
+
+    ClosePanel,
+    PanelBody,
+    CalPrev,
+    CalNext,
+    CalToday,
+    CalDay(i64),
+
+    NetRefresh,
+    NetRadio,
+    NetDisconnect,
+    NetSsid(usize),
+
+    BtRadio,
+    BtDevice(usize),
+    BtDisconnect(usize),
+
+    VolMute,
+    VolSlider,
+    VolSink(usize),
+
+    WinFocus(usize),
+    WinClose(usize),
+    AppAction(usize, usize),
+    QuitApp(usize),
+    Power(PowerAction),
+    PowerLogout,
+    PowerConfirm,
+    PowerCancel,
+
+    Launch(usize),
+    WallPick(usize),
+    WallAuto,
+    WallShuffle,
+    WallInterval,
+
+    NotifClose(usize),
+    NotifDefault(usize),
+    NotifAction(usize, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NetBackend {
+    #[default]
+    Unknown,
+    NetworkManager,
+    Iwd,
+    ConnMan,
+    Wpa,
+    Generic,
+}
+
+impl NetBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            NetBackend::NetworkManager => "NetworkManager",
+            NetBackend::Iwd => "iwd",
+            NetBackend::ConnMan => "ConnMan",
+            NetBackend::Wpa => "wpa_supplicant",
+            NetBackend::Generic => "kernel",
+            NetBackend::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Net {
+    pub ssid: String,
+    pub signal: i32,
+    pub secured: bool,
+    pub known: bool,
+    pub connected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetState {
+    pub backend: NetBackend,
+    pub connected: bool,
+    pub wired: bool,
+    pub powered: bool,
+    pub iface: String,
+    pub ssid: String,
+    pub signal: i32,
+    pub detail: String,
+    pub networks: Vec<Net>,
+    pub busy: bool,
+}
+
+impl Default for NetState {
+    fn default() -> Self {
+        Self {
+            backend: NetBackend::Unknown,
+            connected: false,
+            wired: false,
+            powered: true,
+            iface: String::new(),
+            ssid: String::new(),
+            signal: 0,
+            detail: String::new(),
+            networks: Vec::new(),
+            busy: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtDevice {
+    pub name: String,
+    pub address: String,
+    pub connected: bool,
+    pub paired: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BtState {
+    pub available: bool,
+    pub powered: bool,
+    pub adapter: String,
+    pub devices: Vec<BtDevice>,
+    pub busy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sink {
+    pub name: String,
+    pub description: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioState {
+    pub volume: f32,
+    pub muted: bool,
+    pub sink: String,
+    pub sinks: Vec<Sink>,
+    pub pw: bool,
+}
+
+impl Default for AudioState {
+    fn default() -> Self {
+        Self {
+            volume: 0.0,
+            muted: false,
+            sink: String::new(),
+            sinks: Vec::new(),
+            pw: false,
+        }
+    }
+}
+
+/// A decoded icon (premultiplied ARGB, square-ish `w`×`h`).
+#[derive(Clone, Debug)]
+pub struct IconPx {
+    pub w: u32,
+    pub h: u32,
+    pub px: Arc<Vec<u32>>,
+}
+
+impl PartialEq for IconPx {
+    /// Compare identity, not pixels: icons are immutable once decoded, and a
+    /// full pixel compare in the per-frame damage diff would be wasteful.
+    fn eq(&self, other: &Self) -> bool {
+        self.w == other.w && self.h == other.h && Arc::ptr_eq(&self.px, &other.px)
+    }
+}
+
+/// A Desktop Entry jump-list action (`[Desktop Action …]`): Firefox's
+/// "New Private Window", Steam's "Library", etc.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopAction {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    pub icon: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopApp {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    pub icon: String,
+    pub comment: String,
+    pub terminal: bool,
+    /// Flatpak application id (`X-Flatpak=…`), when this entry is a Flatpak.
+    pub flatpak: Option<String>,
+    pub actions: Vec<DesktopAction>,
+}
+
+/// Running windows grouped by app, with the Desktop Entry that supplies the
+/// display name and jump-list actions.
+#[derive(Clone, Debug)]
+pub struct TaskGroup {
+    pub key: String,
+    pub name: String,
+    pub windows: Vec<usize>,
+    pub app: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherHit {
+    App(usize),
+    File(String),
+}
+
+pub struct Toast {
+    pub id: u32,
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+    pub icon: String,
+    pub actions: Vec<(String, String)>,
+    pub urgency: u8,
+    pub at: Instant,
+    pub timeout: Duration,
+    pub hovered: bool,
+}
+
+impl Toast {
+    pub fn expired(&self, now: Instant) -> bool {
+        !self.hovered
+            && self.timeout > Duration::ZERO
+            && now.duration_since(self.at) >= self.timeout
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerAction {
+    Shutdown,
+    Reboot,
+    Suspend,
+}
+
+impl PowerAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            PowerAction::Shutdown => "shutdown",
+            PowerAction::Reboot => "reboot",
+            PowerAction::Suspend => "suspend",
+        }
+    }
+    pub fn command(self) -> &'static str {
+        match self {
+            PowerAction::Shutdown => "poweroff",
+            PowerAction::Reboot => "reboot",
+            PowerAction::Suspend => "suspend",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Calendar,
+    Network,
+    Sound,
+    Windows,
+    Launcher,
+    Wallpaper,
+}
+
+impl Panel {
+    pub fn key(self) -> &'static str {
+        match self {
+            Panel::Calendar => "calendar",
+            Panel::Network => "network",
+            Panel::Sound => "sound",
+            Panel::Windows => "windows",
+            Panel::Launcher => "launcher",
+            Panel::Wallpaper => "wallpaper",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Panel> {
+        Some(match s {
+            "calendar" => Panel::Calendar,
+            "network" => Panel::Network,
+            "sound" => Panel::Sound,
+            "windows" | "windowsmenu" => Panel::Windows,
+            "launcher" => Panel::Launcher,
+            "wallpaper" | "wallpapers" => Panel::Wallpaper,
+            _ => return None,
+        })
+    }
+}
+
+pub struct Model {
+    pub clock: String,
+    pub date: String,
+    pub clock_seconds: bool,
+    pub comp: crate::services::compositor::CompState,
+    pub net: NetState,
+    pub bt: BtState,
+    pub audio: AudioState,
+    pub toasts: Vec<Toast>,
+    pub apps: Vec<DesktopApp>,
+    pub launcher_query: String,
+    pub launcher_sel: usize,
+    pub launcher_results: Vec<LauncherHit>,
+    pub launcher_files: Vec<String>,
+    /// Wallpaper picker: the folder listing and the selected index.
+    pub wallpapers: Vec<PathBuf>,
+    pub wall_sel: usize,
+    /// Group keys shown in the window/actions menu (one for an app menu, all
+    /// for the overflow menu).
+    pub win_groups: Vec<String>,
+    pub panel: Option<Panel>,
+    pub panel_open: bool,
+    pub panel_out: usize,
+    pub panel_anchor: Option<(f32, f32, f32)>, // center x, width, y (bar-local)
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub net_sel: Option<usize>,
+    pub net_pass: String,
+    /// Launcher footer confirmation (shutdown/reboot/suspend).
+    pub power_confirm: Option<PowerAction>,
+}
+
+impl Model {
+    pub fn new() -> Self {
+        let (y, m, _) = today_ymd();
+        Self {
+            clock: String::new(),
+            date: String::new(),
+            clock_seconds: false,
+            comp: Default::default(),
+            net: NetState::default(),
+            bt: BtState::default(),
+            audio: AudioState::default(),
+            toasts: Vec::new(),
+            apps: Vec::new(),
+            launcher_query: String::new(),
+            launcher_sel: 0,
+            launcher_results: Vec::new(),
+            launcher_files: Vec::new(),
+            wallpapers: Vec::new(),
+            wall_sel: 0,
+            win_groups: Vec::new(),
+            panel: None,
+            panel_open: false,
+            panel_out: 0,
+            panel_anchor: None,
+            cal_year: y,
+            cal_month: m,
+            net_sel: None,
+            net_pass: String::new(),
+            power_confirm: None,
+        }
+    }
+
+    /// Running windows grouped by app, sorted by display name. This is the
+    /// taskbar model and the window menu's source.
+    pub fn task_groups(&self) -> Vec<TaskGroup> {
+        let mut out: Vec<TaskGroup> = Vec::new();
+        for (i, c) in self.comp.clients.iter().enumerate() {
+            if !c.mapped || c.hidden {
+                continue;
+            }
+            // The settings toplevel belongs to the shell itself, not the
+            // running-apps taskbar.
+            if c.class == "pilo-settings" {
+                continue;
+            }
+            let key = if c.class.is_empty() {
+                "unknown".to_string()
+            } else {
+                c.class.clone()
+            };
+            match out.iter_mut().find(|g| g.key == key) {
+                Some(g) => g.windows.push(i),
+                None => out.push(TaskGroup {
+                    key: key.clone(),
+                    name: key,
+                    windows: vec![i],
+                    app: None,
+                }),
+            }
+        }
+        for g in &mut out {
+            if let Some(ai) = self.app_for_class(&g.key) {
+                g.app = Some(ai);
+                if let Some(a) = self.apps.get(ai) {
+                    if !a.name.is_empty() {
+                        g.name = a.name.clone();
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out
+    }
+
+    /// Find the Desktop Entry that belongs to a window class, using the same
+    /// heuristics as the QML bar: id, name, reverse-DNS suffix, then contains.
+    pub fn app_for_class(&self, class: &str) -> Option<usize> {
+        let needle = class.trim().trim_end_matches(".desktop").to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let id_of = |a: &DesktopApp| a.id.trim_end_matches(".desktop").to_lowercase();
+        if let Some(i) = self.apps.iter().position(|a| id_of(a) == needle) {
+            return Some(i);
+        }
+        if let Some(i) = self
+            .apps
+            .iter()
+            .position(|a| a.name.to_lowercase() == needle)
+        {
+            return Some(i);
+        }
+        if let Some(i) = self.apps.iter().position(|a| {
+            id_of(a).ends_with(&format!(".{needle}")) || needle.ends_with(&format!(".{}", id_of(a)))
+        }) {
+            return Some(i);
+        }
+        // Last resort: a distinctive substring in either direction.
+        self.apps.iter().position(|a| {
+            let name = a.name.to_lowercase();
+            let id = id_of(a);
+            (name.len() >= 3 && needle.contains(&name)) || (id.len() >= 3 && needle.contains(&id))
+        })
+    }
+
+    pub fn active_client(&self) -> Option<&crate::services::compositor::Client> {
+        let addr = self.comp.active.as_deref()?;
+        self.comp.clients.iter().find(|c| c.address == addr)
+    }
+}
+
+/// Local (year, month 0-based, day) from libc, no date crate.
+pub fn today_ymd() -> (i32, u32, u32) {
+    unsafe {
+        let t: libc::time_t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        (
+            tm.tm_year + 1900,
+            tm.tm_mon.max(0) as u32,
+            tm.tm_mday.max(1) as u32,
+        )
+    }
+}
+
+/// "HH:MM" or "HH:MM:SS" from the same clock the bar shows.
+pub fn clock_string(seconds: bool, h24: bool) -> String {
+    unsafe {
+        let t: libc::time_t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let (h, suffix) = if h24 {
+            (tm.tm_hour.max(0), "")
+        } else {
+            let h = tm.tm_hour.max(0) % 12;
+            (
+                if h == 0 { 12 } else { h },
+                if tm.tm_hour >= 12 { " PM" } else { " AM" },
+            )
+        };
+        if seconds {
+            format!(
+                "{:02}:{:02}:{:02}{suffix}",
+                h,
+                tm.tm_min.max(0),
+                tm.tm_sec.max(0)
+            )
+        } else {
+            format!("{:02}:{:02}{suffix}", h, tm.tm_min.max(0))
+        }
+    }
+}
+
+/// "THU · NOV 27" (or a shorter weekday when configured).
+pub fn date_string(short_day: bool) -> String {
+    const WD: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    const MO: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    unsafe {
+        let t: libc::time_t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let wd = WD[tm.tm_wday.clamp(0, 6) as usize];
+        let mo = MO[tm.tm_mon.clamp(0, 11) as usize];
+        if short_day {
+            format!("{wd} {mo} {}", tm.tm_mday)
+        } else {
+            format!("{wd} · {mo} {}", tm.tm_mday)
+        }
+    }
+}
+
+/// Day of week, 0 = Sunday, for a Gregorian date.
+pub fn weekday(y: i32, m: u32, d: u32) -> u32 {
+    // Sakamoto's algorithm.
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y };
+    let m = m as i32;
+    ((y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d as i32) % 7) as u32
+}
+
+pub fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        0 | 2 | 4 | 6 | 7 | 9 | 11 => 31,
+        3 | 5 | 8 | 10 => 30,
+        1 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        1 => 28,
+        _ => 30,
+    }
+}
+
+/// "Sun" or "Sunday".
+pub fn weekday_string(short: bool) -> String {
+    const LONG: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let (y, m, d) = today_ymd();
+    let wd = weekday(y, m + 1, d) as usize;
+    if short {
+        SHORT[wd].to_string()
+    } else {
+        LONG[wd].to_string()
+    }
+}
+
+/// "2026-11-29".
+pub fn date_iso() -> String {
+    let (y, m, d) = today_ymd();
+    format!("{y:04}-{:02}-{d:02}", m + 1)
+}

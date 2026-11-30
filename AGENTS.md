@@ -1,0 +1,155 @@
+# pilo (Rust) — agent notes
+
+A Rust port of the Quickshell/QML Pilo bar, built on xiq's architecture
+(see `README.md`). Source is the project: `src/config.rs` is the whole
+configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
+`src/services/` the system access, `src/app/` the frame loop.
+
+## Run / iterate
+
+- Build: `cargo build --release`. Target dir is `~/.cache/pilo/target`
+  (`.cargo/config.toml`); the binary is
+  `~/.cache/pilo/target/release/pilo`.
+- Run: `pilo` (it takes the control socket at
+  `$XDG_RUNTIME_DIR/pilo-$WAYLAND_DISPLAY.sock`). A second instance exits.
+- Hyprland autostarts `~/.local/bin/pilo` itself now; `hl.exec_cmd("pilo")`
+  fails because the exec PATH does not include `~/.local/bin`, so the config
+  spells the path out. The QML shell and pilo cannot both own
+  `org.freedesktop.Notifications`; stop `qs -c pilo` before starting pilo for
+  Rust toasts.
+- IPC: `pilo toggle <launcher|calendar|network|sound|windows|settings>`,
+  `pilo close`, `pilo volume up|down|set|mute|toggle-mute`,
+  `pilo bar open|close|toggle`, `pilo workspace <id>`,
+  `pilo wallpaper picker|next|prev|set|auto|interval|dir|status`, `pilo status`.
+- Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
+  decodes images on a worker, `src/app/wallpaper.rs` owns one background
+  layer per output, the crossfade, per-monitor pictures and the shared
+  rotation timer. State is `$XDG_STATE_HOME/pilo/wallpaper.json`; default
+  folder is the first of `config::WALLPAPER_DIRS` with images, searched
+  recursively. hyprpaper and `random-wallpaper.sh` must not run: two
+  background layers would fight over the desktop. The picker is the
+  `Panel::Wallpaper` carousel (`src/panels/wallpaper.rs`, SUPER+W or
+  `pilo wallpaper picker`): 3:5 portrait thumbnails from the worker, a large
+  stage of tall slanted panels with the selected picture centre, smaller
+  faded neighbours and a white parallelogram frame. Mouse wheel and arrows
+  move `wall_scroll`, a tween that drives the carousel; pictures pan inside
+  their skewed masks for parallax. Only the nearest
+  thumbnails are kept in memory (`~/.cache/pilo/thumbs` holds the rest).
+- Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
+  native window. `config.rs` is only the defaults; a missing file is imported
+  once from the QML `quickshell/by-shell/*/settings.json`.
+- The settings window is an xdg-shell toplevel (`app_id=pilo-settings`); the
+  bar's gear and `pilo toggle settings` open it. It has Bar, Theming,
+  Clock/Calendar, Motion, Layout, System, Displays, Advanced and About pages,
+  plus search and arrow-based layout ordering. It is excluded from the
+  taskbar. Hyprland tiles it unless a float rule matches the class.
+- Displays actions go through `hyprctl eval` with `hl.monitor({...})` — on
+  this Hyprland `hyprctl keyword monitor` answers "unknown request". The page
+  has a visual canvas: monitors can be dragged over each other, edges and
+  centres snap, and holding a monitor over the layout for a second makes the
+  others ease apart (moving it away eases them back). On drop the monitor is
+  put in the gap, or nudged clear if it was never held long enough, so the
+  committed layout never overlaps. Multi-monitor moves are applied into free
+  space (a display is parked off to the side when two would swap). Drops
+  regenerate `~/.config/hypr/monitors.lua` after a short delay. Identify
+  shows numbered cards on every output for 5 s (its own `Kind::Identify`
+  layer surfaces). Monitor hotplug still needs a restart.
+
+## Hard gotchas
+
+- **The wallpaper surface is `Kind::Wall` at buffer scale 1.** Its layer
+  Configure is the physical output size, so the dispatch branch forces
+  `surf.scale = 1` instead of the output scale and falls back to
+  `geom_w/geom_h` when a full-screen anchor configures 0. It uses the
+  `pilo-wallpaper` namespace; a wallpaper at rest keeps one compositor-held
+  buffer and `release_idle` punches the other shm slot.
+- **`pilo wallpaper` targets the compositor-focused output**, not the one
+  under the pointer: IPC can run while the pointer is on another screen.
+- **Carousel pictures are `Item::Image` with `clip`, `pan` and `opacity`.**
+  `blit_cover` uses the **minimum** source/destination ratio (cover, never
+  `max`, which samples past the edge and smears the last column) divided by a
+  1.12 zoom; that leaves spare pixels for the pan. A positive `skew` shifts
+  each row's window right towards the top, making the parallelogram mask;
+  the white frame is a `Shape` polygon behind the picture. Panels are kept
+  entirely inside the card because `Shape` has no clip of its own. `wall_scroll` is an index in carousel space and
+  wraps by choosing the nearest copy of the index, so first/last are
+  neighbours instead of a long spin.
+- **Hyprland's exec PATH has no `~/.local/bin`.** Autostart/keybinds use
+  `~/.local/bin/pilo` (a bare `pilo` prints "command not found").
+- **Layer namespaces must stay `pilo-bar`, `pilo-popup`,
+  `pilo-notifications`.** Hyprland's `fadeLayers` otherwise fades overlays in
+  over ~4 s; the QML config already marks these `no_anim`.
+- **A layer surface committed without a buffer gets a new Configure.** If you
+  unmap and react to every Configure, you get a configure/unmap loop at
+  thousands of Hz. `Surf::unmapped` makes the dispatcher ack and ignore
+  Configure while a surface is intentionally hidden; `request_map` clears it.
+- **Animate on the frame clock.** `step()` advances the tweens; every surface
+  they move must be marked dirty in the same step (`bar` for slide/flare,
+  `overlay` for `panel_t`). Without that the first frame lands mid-animation
+  and the panel freezes until an unrelated pointer event arrives.
+- **Overlays are mostly transparent.** `present()` clears the damaged region
+  before drawing. Partial damage is safe for the overlay because the damage
+  union follows the card during scale/fade and includes the old position; the
+  bar also uses it.
+- **dbus-rs `Iter::get` does not advance.** Call `it.next()` after each field
+  when reading `Notify` arguments. `CloseNotification` from `gdbus` may send
+  `i` instead of `u`; accept both.
+- **Power actions are confirmed.** The launcher footer sets
+  `model.power_confirm`; only the Yes button runs `systemctl poweroff|reboot|
+  suspend`. Sign out is immediate (`hl.dsp.exit()`). `pilo power …` is the
+  IPC equivalent for keybinds.
+- **Holidays are Swedish and pure.** `src/holidays.rs` computes Easter and the
+  movable feasts; `config.calendar_holidays` gates dots/colours and
+  `config.holiday_footer` gates the footer name. Calendar targets encode the
+  date as `yyyy*10000 + (m+1)*100 + d`, so the footer can resolve a hovered
+  cell.
+- **Quit uses the app's native stop.** Closing the last window of an app (or its
+  Quit row) uses `flatpak kill <X-Flatpak id>` for Flatpak apps, a Desktop
+  Entry action named Quit/Exit, or `steam -shutdown`; other apps fall back to
+  closing their windows. `pilo quit <app>` is available for keybinds and for
+  apps hidden to the tray. Vesktop is `dev.vencord.Vesktop` (Flatpak).
+- **Taskbar menus are per app.** Right-clicking an icon (or left-clicking an
+  app with several windows) opens only that app's windows plus its Desktop
+  Entry `Actions=` jump list (Firefox private window, Steam Library). The
+  overflow chip opens all apps and shows no actions.
+- **Settings changes must be applied, not just saved.** `AppState::
+  on_settings_changed` reveals the bar / reapplies the exclusive zone, calls
+  `apply_motion`, dirties every layer, and (only for an edge change) rebuilds
+  the bar layer surfaces with `recreate_bars`. Theme and layout are read every
+  frame, so they need no rebuild.
+- **The settings toplevel is not a layer surface.** Its buffers/frame
+  callbacks use `settings_window::SID`; buffer-release and Configure handling
+  branch on it. Pointer/keyboard events route to it while the pointer is on it
+  or `keyboard_surface` is its SID. `wl_keyboard::Enter` is what makes Escape
+  work — it was missing at first.
+- **The bar's input region is a mask.** Centered chrome only accepts clicks on
+  the capsule; auto-hidden bars accept the 2 px reveal strip. Panel cards are
+  tagged `PanelBody` so clicks on empty card space don't fall through to the
+  backdrop.
+- **Wayland surfaces own their buffers.** `Surf::unmap` frees them (RSS drops
+  from ~25 MB to ~11 MB when a panel closes).
+- **Hyprland dispatchers are Lua.** Use
+  `hyprctl dispatch 'hl.dsp.focus({ workspace = N })'`; window focus/close use
+  `hl.dsp.focus({ window = "address:0x…" })` / `hl.dsp.window.close({...})`.
+- **Hyprland warns about transient monitor overlaps.** Applying two positions
+  that cross each other can emit a delayed "monitor layout is set up
+  incorrectly" notification even when the final layout is valid. Move each
+  display into free space, and park one past the layout when two would swap.
+- **No output hotplug yet.** Outputs are enumerated at startup; a monitor
+  added later needs a restart (the bar surfaces are created in
+  `setup_surfaces`).
+
+## Test
+
+- `cargo test` covers the pure layers: scene layout/damage, rasterizer, fonts,
+  chrome outlines, fuzzy search, ISO weeks.
+- Live: `grim -o <MONITOR>` for screenshots; `ydotool mousemove -a` is
+  inaccurate with pointer acceleration, use relative moves (`-x/-y` without
+  `-a`). `wtype 'text'` types into the launcher (it holds keyboard focus).
+- Do not kill `qs` with `pkill -x qs` if other Quickshell instances may run;
+  use its PID.
+
+## Attribution
+
+The Wayland plumbing, CPU rasterizer, scene graph, damage and animation
+primitives are adapted from xiq (MIT). Keep `LICENSE` with the project.
