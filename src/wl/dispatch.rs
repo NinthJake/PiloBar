@@ -234,7 +234,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for AppState {
                 }
                 state.dirty_ui(idx);
             }
-            zwlr_layer_surface_v1::Event::Closed => out.surf_mut(kind).reset(),
+            zwlr_layer_surface_v1::Event::Closed => {
+                // The compositor closed the surface (e.g. its output went
+                // away): destroy our objects too, not just the handles.
+                out.surf_mut(kind).destroy();
+            }
             _ => {}
         }
     }

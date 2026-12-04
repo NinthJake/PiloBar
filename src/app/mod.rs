@@ -506,7 +506,9 @@ impl AppState {
 
     /// One of the outputs reported its first `Done` (name, mode and scale are
     /// in). An output that appeared after startup gets its layer set here, so
-    /// the first buffer already has the real size and scale.
+    /// the first buffer already has the real scale; the surfaces take their
+    /// size from the first Configure (which the compositor sends even when the
+    /// output reports no current mode).
     pub fn on_output_ready(&mut self, idx: usize, qh: &QueueHandle<Self>) {
         if !self.surfaces_up {
             return; // `setup_surfaces` is about to cover it
@@ -514,7 +516,7 @@ impl AppState {
         let Some(out) = self.outs.get_mut(idx) else {
             return;
         };
-        if !out.connected || out.geom_w == 0 || out.geom_h == 0 || out.bar.surface.is_some() {
+        if !out.connected || out.bar.surface.is_some() {
             return;
         }
         if out.name.is_empty() {

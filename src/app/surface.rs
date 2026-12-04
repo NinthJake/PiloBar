@@ -223,6 +223,19 @@ impl Surf {
         };
     }
 
+    /// Destroy the layer surface and its `wl_surface` on the compositor, then
+    /// forget them. `reset` alone only drops our handles, which leaves the
+    /// objects alive on the server.
+    pub fn destroy(&mut self) {
+        if let Some(layer) = self.layer.take() {
+            layer.destroy();
+        }
+        if let Some(surface) = self.surface.take() {
+            surface.destroy();
+        }
+        self.reset();
+    }
+
     pub fn sc(&self) -> f32 {
         if self.scale > 0.0 {
             self.scale
@@ -422,14 +435,7 @@ impl Out {
             Kind::Identify,
             Kind::Wall,
         ] {
-            let surf = self.surf_mut(kind);
-            if let Some(layer) = surf.layer.take() {
-                layer.destroy();
-            }
-            if let Some(surface) = surf.surface.take() {
-                surface.destroy();
-            }
-            *surf = Surf::default();
+            self.surf_mut(kind).destroy();
         }
         // v3+ has a destructor that frees the object on the compositor too;
         // older versions only have the local handle to drop.
