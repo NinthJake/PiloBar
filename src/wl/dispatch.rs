@@ -60,10 +60,29 @@ impl AppState {
                 self.xdg = Some(registry.bind(name, bindable_ver::<XdgWmBase>(version), qh, ()))
             }
             "wl_output" => {
-                let idx = self.outs.len();
-                let output: WlOutput =
-                    registry.bind(name, bindable_ver::<WlOutput>(version), qh, idx as u32);
-                self.outs.push(Out::new(output));
+                // A global can be announced again while the previous binding
+                // of that name is still live; bind each one once.
+                if self
+                    .outs
+                    .iter()
+                    .any(|o| o.connected && o.global_name == name)
+                {
+                    return;
+                }
+                let ver = bindable_ver::<WlOutput>(version);
+                let idx = self
+                    .outs
+                    .iter()
+                    .position(|o| !o.connected)
+                    .unwrap_or(self.outs.len());
+                let output: WlOutput = registry.bind(name, ver, qh, idx as u32);
+                if idx == self.outs.len() {
+                    self.outs.push(Out::new(output, name, ver));
+                } else {
+                    // A slot the output used before (or a freed one): the
+                    // index stays, so no other output's ids move.
+                    self.outs[idx].connect(output, name, ver);
+                }
             }
             _ => {}
         }
@@ -79,13 +98,17 @@ impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, GlobalListConte
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wayland_client::protocol::wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            state.on_global(proxy, name, &interface, version, qh);
+        match event {
+            wayland_client::protocol::wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.on_global(proxy, name, &interface, version, qh),
+            // An output unplugged: drop its binding and layers, keep the slot.
+            wayland_client::protocol::wl_registry::Event::GlobalRemove { name } => {
+                state.on_global_remove(name)
+            }
+            _ => {}
         }
     }
 }
@@ -102,6 +125,9 @@ impl Dispatch<WlOutput, u32> for AppState {
         let Some(out) = state.outs.get_mut(*data as usize) else {
             return;
         };
+        if !out.connected {
+            return;
+        }
         match event {
             wl_output::Event::Mode {
                 flags,
@@ -128,7 +154,12 @@ impl Dispatch<WlOutput, u32> for AppState {
                 out.dirty_all();
                 state.on_output_named(*data as usize);
             }
-            wl_output::Event::Done => out.dirty_all(),
+            wl_output::Event::Done => {
+                out.dirty_all();
+                // Name, mode and scale are in: this is the first moment a
+                // layer surface can be made with the real size and scale.
+                state.on_output_ready(*data as usize, _qh);
+            }
             _ => {}
         }
     }
@@ -203,7 +234,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for AppState {
                 }
                 state.dirty_ui(idx);
             }
-            zwlr_layer_surface_v1::Event::Closed => out.surf_mut(kind).reset(),
+            zwlr_layer_surface_v1::Event::Closed => {
+                // The compositor closed the surface (e.g. its output went
+                // away): destroy our objects too, not just the handles.
+                out.surf_mut(kind).destroy();
+            }
             _ => {}
         }
     }

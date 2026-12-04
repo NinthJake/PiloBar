@@ -223,6 +223,19 @@ impl Surf {
         };
     }
 
+    /// Destroy the layer surface and its `wl_surface` on the compositor, then
+    /// forget them. `reset` alone only drops our handles, which leaves the
+    /// objects alive on the server.
+    pub fn destroy(&mut self) {
+        if let Some(layer) = self.layer.take() {
+            layer.destroy();
+        }
+        if let Some(surface) = self.surface.take() {
+            surface.destroy();
+        }
+        self.reset();
+    }
+
     pub fn sc(&self) -> f32 {
         if self.scale > 0.0 {
             self.scale
@@ -313,7 +326,15 @@ impl Surf {
 
 pub struct Out {
     pub name: String,
-    pub output: WlOutput,
+    /// Registry name of this output's `wl_output` global (0 when disconnected).
+    pub global_name: u32,
+    /// The bound `wl_output`, while the compositor advertises it.
+    pub output: Option<WlOutput>,
+    /// Version the `wl_output` was bound at (0 when disconnected).
+    pub ver: u32,
+    /// False between `wl_registry.global_remove` and the output's return. The
+    /// slot stays in `AppState::outs` so surface ids never move.
+    pub connected: bool,
     pub geom_w: u32,
     pub geom_h: u32,
     pub screen_w: u32,
@@ -340,10 +361,13 @@ pub struct Out {
 }
 
 impl Out {
-    pub fn new(output: WlOutput) -> Self {
+    pub fn new(output: WlOutput, global_name: u32, ver: u32) -> Self {
         Self {
             name: String::new(),
-            output,
+            global_name,
+            output: Some(output),
+            ver,
+            connected: true,
             geom_w: 0,
             geom_h: 0,
             screen_w: 0,
@@ -397,6 +421,51 @@ impl Out {
         self.overlay.change = Change::Full;
         self.toasts.change = Change::Full;
         self.identify.change = Change::Full;
+    }
+
+    /// The compositor removed this output's global: tear its layers down and
+    /// leave the slot as an empty placeholder. Keeping the slot (instead of
+    /// removing it from `outs`) keeps every other output's surface ids and
+    /// wallpaper where they are; `connect` fills it again on return.
+    pub fn disconnect(&mut self) {
+        for kind in [
+            Kind::Bar,
+            Kind::Overlay,
+            Kind::Toasts,
+            Kind::Identify,
+            Kind::Wall,
+        ] {
+            self.surf_mut(kind).destroy();
+        }
+        // v3+ has a destructor that frees the object on the compositor too;
+        // older versions only have the local handle to drop.
+        if let Some(output) = self.output.take() {
+            if self.ver >= 3 {
+                output.release();
+            }
+        }
+        self.ver = 0;
+        self.global_name = 0;
+        self.connected = false;
+        self.name.clear();
+        self.geom_w = 0;
+        self.geom_h = 0;
+        self.screen_w = 0;
+        self.screen_h = 0;
+        self.scale = 1.0;
+        self.bar_zone = -1;
+        self.bar_hits.clear();
+        self.overlay_hits.clear();
+        self.toast_hits.clear();
+        self.anchor = None;
+        self.toast_size = (0, 0);
+        // Drops the decoded pictures; a return seeds the output afresh.
+        self.wall_state = Default::default();
+    }
+
+    /// The output is back: fill the slot with a fresh binding.
+    pub fn connect(&mut self, output: WlOutput, global_name: u32, ver: u32) {
+        *self = Out::new(output, global_name, ver);
     }
 }
 

@@ -72,6 +72,9 @@ pub struct AppState {
 
     pub fonts: FontSet,
     pub outs: Vec<Out>,
+    /// `setup_surfaces` has run: outputs that appear later build their own
+    /// layers as soon as their `Done` arrives.
+    pub surfaces_up: bool,
     pub model: Model,
     pub input: input::Input,
     pub keyboard: crate::wl::keyboard::Keyboard,
@@ -132,6 +135,7 @@ impl AppState {
             settings_win: None,
             fonts,
             outs: Vec::new(),
+            surfaces_up: false,
             model,
             input: input::Input::default(),
             keyboard: Default::default(),
@@ -306,7 +310,7 @@ impl AppState {
             }
             if self.model.comp.focused_monitor != old_focus {
                 if let Some(name) = self.model.comp.focused_monitor.clone() {
-                    if let Some(i) = self.outs.iter().position(|o| o.name == name) {
+                    if let Some(i) = self.outs.iter().position(|o| o.connected && o.name == name) {
                         self.toast_out = i;
                     }
                 }
@@ -361,8 +365,27 @@ impl AppState {
     }
 
     /// Create one layer surface per output. Call after the initial roundtrip,
-    /// when the globals and outputs are known.
+    /// when the globals and outputs are known. Outputs that appear later get
+    /// theirs from [`AppState::on_output_ready`].
     pub fn setup_surfaces(&mut self, qh: &QueueHandle<Self>) {
+        for i in 0..self.outs.len() {
+            if self.outs[i].connected {
+                self.create_layers(i, qh);
+            }
+        }
+        // The bar maps immediately; the overlay and toasts commit lazily.
+        for out in &self.outs {
+            if let Some(s) = &out.bar.surface {
+                s.commit();
+            }
+        }
+        self.surfaces_up = true;
+    }
+
+    /// The full layer set for one (connected) output. `make_layer` asks for a
+    /// Configure, so nothing is drawn until the compositor reports the real
+    /// size and the surface's scale.
+    pub fn create_layers(&mut self, i: usize, qh: &QueueHandle<Self>) {
         let (Some(comp), Some(shell)) = (self.comp.clone(), self.layer_shell.clone()) else {
             return;
         };
@@ -372,114 +395,186 @@ impl AppState {
         } else {
             config::BAR_H as i32
         };
-        for (i, out) in self.outs.iter_mut().enumerate() {
-            let id = sid(i, Kind::Bar);
-            out.bar = make_layer(
-                &comp,
-                &shell,
-                &out.output,
-                qh,
-                id,
-                Kind::Bar,
-                Layer::Top,
-                "pilo-bar",
-                0,
-                config::BAR_H,
-                if top { Anchor::Top } else { Anchor::Bottom } | Anchor::Left | Anchor::Right,
-                zone,
-                KeyboardInteractivity::None,
-                (0, 0, 0, 0),
-            );
+        let Some(out) = self.outs.get_mut(i) else {
+            return;
+        };
+        let Some(output) = out.output.as_ref() else {
+            return;
+        };
 
-            out.overlay = make_layer(
-                &comp,
-                &shell,
-                &out.output,
-                qh,
-                sid(i, Kind::Overlay),
-                Kind::Overlay,
-                Layer::Overlay,
-                "pilo-popup",
-                0,
-                0,
-                Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
-                -1,
-                KeyboardInteractivity::OnDemand,
-                (0, 0, 0, 0),
-            );
+        out.bar = make_layer(
+            &comp,
+            &shell,
+            output,
+            qh,
+            sid(i, Kind::Bar),
+            Kind::Bar,
+            Layer::Top,
+            "pilo-bar",
+            0,
+            config::BAR_H,
+            if top { Anchor::Top } else { Anchor::Bottom } | Anchor::Left | Anchor::Right,
+            zone,
+            KeyboardInteractivity::None,
+            (0, 0, 0, 0),
+        );
+        out.bar_zone = zone;
 
-            out.overlay.unmapped = true;
-            let (tw, th) = (380u32, 540u32);
-            out.toast_size = (tw, th);
-            out.toasts = make_layer(
-                &comp,
-                &shell,
-                &out.output,
-                qh,
-                sid(i, Kind::Toasts),
-                Kind::Toasts,
-                Layer::Overlay,
-                "pilo-notifications",
-                tw,
-                th,
-                if top {
-                    Anchor::Top | Anchor::Right
-                } else {
-                    Anchor::Bottom | Anchor::Right
-                },
-                -1,
-                KeyboardInteractivity::None,
-                (
-                    if top { config::BAR_H as i32 + 6 } else { 0 },
-                    8,
-                    if top { 0 } else { config::BAR_H as i32 + 6 },
-                    8,
-                ),
-            );
-            out.toasts.unmapped = true;
-            out.identify = make_layer(
-                &comp,
-                &shell,
-                &out.output,
-                qh,
-                sid(i, Kind::Identify),
-                Kind::Identify,
-                Layer::Overlay,
-                "pilo-identify",
-                0,
-                0,
-                Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
-                -1,
-                KeyboardInteractivity::None,
-                (0, 0, 0, 0),
-            );
-            out.identify.unmapped = true;
+        out.overlay = make_layer(
+            &comp,
+            &shell,
+            output,
+            qh,
+            sid(i, Kind::Overlay),
+            Kind::Overlay,
+            Layer::Overlay,
+            "pilo-popup",
+            0,
+            0,
+            Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            -1,
+            KeyboardInteractivity::OnDemand,
+            (0, 0, 0, 0),
+        );
 
-            // The desktop background. It is under everything and ignores
-            // exclusive zones; its picture is drawn by the wallpaper code.
-            out.wall = make_layer(
-                &comp,
-                &shell,
-                &out.output,
-                qh,
-                sid(i, Kind::Wall),
-                Kind::Wall,
-                Layer::Background,
-                "pilo-wallpaper",
-                0,
-                0,
-                Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
-                -1,
-                KeyboardInteractivity::None,
-                (0, 0, 0, 0),
-            );
+        out.overlay.unmapped = true;
+        let (tw, th) = (380u32, 540u32);
+        out.toast_size = (tw, th);
+        out.toasts = make_layer(
+            &comp,
+            &shell,
+            output,
+            qh,
+            sid(i, Kind::Toasts),
+            Kind::Toasts,
+            Layer::Overlay,
+            "pilo-notifications",
+            tw,
+            th,
+            if top {
+                Anchor::Top | Anchor::Right
+            } else {
+                Anchor::Bottom | Anchor::Right
+            },
+            -1,
+            KeyboardInteractivity::None,
+            (
+                if top { config::BAR_H as i32 + 6 } else { 0 },
+                8,
+                if top { 0 } else { config::BAR_H as i32 + 6 },
+                8,
+            ),
+        );
+        out.toasts.unmapped = true;
+        out.identify = make_layer(
+            &comp,
+            &shell,
+            output,
+            qh,
+            sid(i, Kind::Identify),
+            Kind::Identify,
+            Layer::Overlay,
+            "pilo-identify",
+            0,
+            0,
+            Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            -1,
+            KeyboardInteractivity::None,
+            (0, 0, 0, 0),
+        );
+        out.identify.unmapped = true;
+
+        // The desktop background. It is under everything and ignores
+        // exclusive zones; its picture is drawn by the wallpaper code.
+        out.wall = make_layer(
+            &comp,
+            &shell,
+            output,
+            qh,
+            sid(i, Kind::Wall),
+            Kind::Wall,
+            Layer::Background,
+            "pilo-wallpaper",
+            0,
+            0,
+            Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            -1,
+            KeyboardInteractivity::None,
+            (0, 0, 0, 0),
+        );
+    }
+
+    /// One of the outputs reported its first `Done` (name, mode and scale are
+    /// in). An output that appeared after startup gets its layer set here, so
+    /// the first buffer already has the real scale; the surfaces take their
+    /// size from the first Configure (which the compositor sends even when the
+    /// output reports no current mode).
+    pub fn on_output_ready(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+        if !self.surfaces_up {
+            return; // `setup_surfaces` is about to cover it
         }
-        // The bar maps immediately; the overlay and toasts commit lazily.
-        for out in &self.outs {
-            if let Some(s) = &out.bar.surface {
-                s.commit();
+        let Some(out) = self.outs.get_mut(idx) else {
+            return;
+        };
+        if !out.connected || out.bar.surface.is_some() {
+            return;
+        }
+        if out.name.is_empty() {
+            // wl_output < 4 has no name; keep the output addressable.
+            out.name = format!("output-{}", idx + 1);
+        }
+        self.create_layers(idx, qh);
+        // The wallpaper is picked when the wall surface's first Configure
+        // gives it a size (`render_wallpapers`).
+    }
+
+    /// `wl_registry.global_remove`: if it is one of our outputs, tear its
+    /// layers down and leave every other output untouched.
+    pub fn on_global_remove(&mut self, name: u32) {
+        let Some(idx) = self
+            .outs
+            .iter()
+            .position(|o| o.connected && o.global_name == name)
+        else {
+            return;
+        };
+        self.drop_output(idx);
+    }
+
+    fn drop_output(&mut self, idx: usize) {
+        if self.input.active.is_some_and(|(i, _)| i == idx) {
+            self.input.active = None;
+            self.input.hover = None;
+            self.input.pressed = None;
+            self.input.dragging_volume = false;
+        }
+        if self
+            .keyboard_surface
+            .is_some_and(|sid| sid >> 4 == idx as u32)
+        {
+            self.keyboard_surface = None;
+            self.keyboard.leave();
+        }
+        // A panel on the vanished screen goes away with it.
+        if let Some(panel) = self.model.panel.filter(|_| self.model.panel_out == idx) {
+            self.model.panel = None;
+            self.panel_closing = false;
+            self.model.power_confirm = None;
+            if panel == Panel::Wallpaper {
+                self.wall_thumbs.clear();
+                self.wall_thumbs_pending.clear();
             }
         }
+        if let Some(out) = self.outs.get_mut(idx) {
+            out.disconnect();
+        }
+        if self.toast_out == idx {
+            // The vanished output was the toast one: fall back to any other.
+            if let Some(other) = self.outs.iter().position(|o| o.connected) {
+                self.toast_out = other;
+            }
+        }
+        self.dirty_all();
     }
 
     pub fn bar_zone(&self) -> i32 {
@@ -926,6 +1021,9 @@ impl AppState {
             config::BAR_H as i32
         };
         for (i, out) in self.outs.iter_mut().enumerate() {
+            if !out.connected {
+                continue;
+            }
             if let Some(l) = &out.bar.layer {
                 l.destroy();
             }
@@ -934,10 +1032,13 @@ impl AppState {
             }
             out.bar = Surf::default();
             out.bar_zone = -1;
+            let Some(output) = out.output.as_ref() else {
+                continue;
+            };
             out.bar = make_layer(
                 &comp,
                 &shell,
-                &out.output,
+                output,
                 qh,
                 sid(i, Kind::Bar),
                 Kind::Bar,
@@ -950,6 +1051,7 @@ impl AppState {
                 KeyboardInteractivity::None,
                 (0, 0, 0, 0),
             );
+            out.bar_zone = zone;
             if let Some(s) = &out.bar.surface {
                 s.commit();
             }
@@ -962,23 +1064,25 @@ impl AppState {
         }
         let focused = self.model.comp.focused_monitor.clone();
         if let Some(name) = focused {
-            if let Some(i) = self.outs.iter().position(|o| o.name == name) {
+            if let Some(i) = self.outs.iter().position(|o| o.connected && o.name == name) {
                 return i;
             }
         }
         self.outs
             .iter()
             .position(|o| {
-                o.name
-                    == self
-                        .model
-                        .comp
-                        .monitors
-                        .iter()
-                        .find(|m| m.focused)
-                        .map(|m| m.name.clone())
-                        .unwrap_or_default()
+                o.connected
+                    && o.name
+                        == self
+                            .model
+                            .comp
+                            .monitors
+                            .iter()
+                            .find(|m| m.focused)
+                            .map(|m| m.name.clone())
+                            .unwrap_or_default()
             })
+            .or_else(|| self.outs.iter().position(|o| o.connected))
             .unwrap_or(0)
     }
 }

@@ -54,6 +54,11 @@ impl AppState {
         let mut unmap: Vec<(usize, Kind)> = Vec::new();
 
         for i in 0..self.outs.len() {
+            // A slot whose output unplugged keeps its index but has no
+            // surfaces until the output returns.
+            if !self.outs[i].connected {
+                continue;
+            }
             // ---------------------------------------------------- bar --
             {
                 let surf = &self.outs[i].bar;
