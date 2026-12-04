@@ -134,8 +134,8 @@ compile-time.
   inside clicks never fall through.
 - The bar's partial redraw clears the damaged region first; the overlay is
   repainted in full so a moved/closed panel cannot leave pixels behind.
-- Wayland/hotplug: outputs are enumerated at startup; monitor hotplug needs a
-  restart for now.
+- Wayland/hotplug: one `Out` per `wl_output`, kept in place when the global
+  goes away (an empty slot) and rebuilt when the output returns.
 
 ## Performance
 

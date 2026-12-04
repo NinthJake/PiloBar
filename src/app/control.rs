@@ -264,6 +264,20 @@ fn status(app: &AppState) -> String {
             "monitors": app.wall.monitors,
         },
         "toasts": app.model.toasts.len(),
+        "outputs": app
+            .outs
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "name": o.name,
+                    "connected": o.connected,
+                    "size": [o.geom_w, o.geom_h],
+                    "scale": o.scale,
+                    "bar": o.bar.surface.is_some(),
+                    "wallpaper": o.wall.surface.is_some(),
+                })
+            })
+            .collect::<Vec<_>>(),
         "windows": app.model.comp.clients.iter().filter(|c| c.mapped && !c.hidden).count(),
     });
     value.to_string()

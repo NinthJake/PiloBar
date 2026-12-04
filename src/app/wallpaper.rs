@@ -377,6 +377,42 @@ impl AppState {
         }
     }
 
+    /// Pick a picture for an output that appeared after the startup seeding.
+    /// Per-monitor mode remembers it for the monitor's name, so an unplug and
+    /// replug gets the same picture back.
+    fn pick_wallpaper_for(&mut self, i: usize) -> Option<PathBuf> {
+        let paths = wallpaper::list(&self.wall.dir);
+        if paths.is_empty() {
+            return None;
+        }
+        if !self.wall.per_monitor {
+            let k = pick_other(paths.len(), None, i as u64 + 1);
+            self.wall.current = Some(paths[k].clone());
+            self.wall.save();
+            return Some(paths[k].clone());
+        }
+        let name = self.outs.get(i).map(|o| o.name.clone()).unwrap_or_default();
+        let mut used: Vec<usize> = Vec::new();
+        for p in self.wall.monitors.values() {
+            if let Some(k) = paths.iter().position(|x| x == p) {
+                used.push(k);
+            }
+        }
+        let cur = paths
+            .iter()
+            .position(|x| self.wall.monitors.get(&name) == Some(x));
+        let mut k = pick_other(paths.len(), cur, i as u64 + 1);
+        while taken_has(&used, k) && used.len() < paths.len() {
+            k = (k + 1) % paths.len();
+        }
+        let path = paths[k].clone();
+        if !name.is_empty() {
+            self.wall.monitors.insert(name, path.clone());
+            self.wall.save();
+        }
+        Some(path)
+    }
+
     /// Ask the worker for what output `i` needs (once its size is known).
     fn request_wall(&mut self, i: usize) {
         let Some((w, h)) = self.outs.get(i).and_then(|o| o.wall.conf_px) else {
@@ -508,7 +544,10 @@ impl AppState {
                     .want
                     .clone()
                     .or_else(|| self.outs[i].wall_state.shown.clone())
-                    .or_else(|| self.wall.current_for(&name));
+                    .or_else(|| self.wall.current_for(&name))
+                    // A monitor that appeared after the startup seeding has
+                    // no picture of its own yet: pick one now.
+                    .or_else(|| self.pick_wallpaper_for(i));
                 if let Some(p) = want {
                     self.outs[i].wall_state.shown = None; // no fade into a new size
                     self.outs[i].wall_state.want = Some(p);

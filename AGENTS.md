@@ -53,7 +53,8 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   space (a display is parked off to the side when two would swap). Drops
   regenerate `~/.config/hypr/monitors.lua` after a short delay. Identify
   shows numbered cards on every output for 5 s (its own `Kind::Identify`
-  layer surfaces). Monitor hotplug still needs a restart.
+  layer surfaces). Outputs follow the compositor: a monitor that appears
+  after startup gets its layers, and an unplug is just a removed slot.
 
 ## Hard gotchas
 
@@ -135,9 +136,15 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   that cross each other can emit a delayed "monitor layout is set up
   incorrectly" notification even when the final layout is valid. Move each
   display into free space, and park one past the layout when two would swap.
-- **No output hotplug yet.** Outputs are enumerated at startup; a monitor
-  added later needs a restart (the bar surfaces are created in
-  `setup_surfaces`).
+- **Outputs are slots, not a compact list.** `outs[i]` owns `sid(i, kind)`,
+  so a `wl_registry.global_remove` for a `wl_output` leaves an empty
+  tombstone (`Out::disconnect`: layers destroyed, `connected = false`) and a
+  returning output reuses the first free slot (`on_global`). Never remove an
+  `Out` from the middle of `outs`: every surface id, `toast_out`,
+  `model.panel_out` and wallpaper index would point at the wrong monitor.
+  Layers for an output that appears after startup are made on its first `Done`
+  (`on_output_ready`), never at bind time, because the first buffer needs the
+  real mode and scale.
 
 ## Test
 
