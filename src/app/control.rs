@@ -246,10 +246,38 @@ fn status(app: &AppState) -> String {
             "wired": net.wired,
             "ssid": net.ssid,
             "signal": net.signal,
+            "powered": net.powered,
+            "conn": {
+                "target": net.conn.target,
+                "phase": format!("{:?}", net.conn.phase),
+                "error": net.conn.error,
+            },
+            "networks": net.networks.iter().map(|n| serde_json::json!({
+                "ssid": n.ssid,
+                "signal": n.signal,
+                "secured": n.secured,
+                "known": n.known,
+                "connected": n.connected,
+            })).collect::<Vec<_>>(),
         },
         "bluetooth": {
             "powered": app.model.bt.powered,
             "connected": app.model.bt.devices.iter().filter(|d| d.connected).count(),
+            "scanning": app.model.bt.scanning,
+            "prompt": app.model.bt.prompt,
+            "conn": {
+                "target": app.model.bt.conn.target,
+                "phase": format!("{:?}", app.model.bt.conn.phase),
+                "kind": format!("{:?}", app.model.bt.task_kind),
+                "error": app.model.bt.conn.error,
+            },
+            "devices": app.model.bt.devices.iter().map(|d| serde_json::json!({
+                "name": d.name,
+                "address": d.address,
+                "paired": d.paired,
+                "connected": d.connected,
+                "battery": d.battery,
+            })).collect::<Vec<_>>(),
         },
         "audio": {
             "volume": audio.volume,

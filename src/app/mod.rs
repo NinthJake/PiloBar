@@ -820,6 +820,12 @@ impl AppState {
         if let Some(at) = self.identify_until {
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
+        if let Some(since) = self.model.dashboard.wifi_since {
+            if self.model.panel == Some(Panel::Dashboard) {
+                let at = since + std::time::Duration::from_secs(12);
+                soon = Some(soon.map_or(at, |s| s.min(at)));
+            }
+        }
         if let Some(at) = self.wall_next_at {
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
@@ -894,6 +900,21 @@ impl AppState {
             self.panel_closing = false;
             self.apply_dashboard_zone();
             self.dirty_all();
+        }
+
+        // A connect that never resolves must not leave the row spinning: the
+        // worker's iwctl/nmlci call has no timeout of its own.
+        if self.model.panel == Some(Panel::Dashboard) {
+            if let Some(since) = self.model.dashboard.wifi_since {
+                let running = self.model.net.conn.phase == crate::model::TaskPhase::Running;
+                if !running || self.model.net.connected {
+                    self.model.dashboard.wifi_since = None;
+                } else if since.elapsed() >= std::time::Duration::from_secs(12) {
+                    services::net_connect_timeout(&self.services);
+                    self.model.dashboard.wifi_since = None;
+                    self.dirty_all();
+                }
+            }
         }
 
         if self.identify_until.is_some_and(|t| Instant::now() >= t) {
@@ -1005,6 +1026,9 @@ impl AppState {
             self.close_panel();
             return;
         }
+        if self.model.panel == Some(Panel::Dashboard) && panel != Panel::Dashboard {
+            services::bt_scan_stop(&self.services);
+        }
         self.model.panel = Some(panel);
         self.model.panel_out = out_idx;
         self.model.panel_anchor = anchor;
@@ -1094,12 +1118,18 @@ impl AppState {
             // Start the history at the newest entry and read the brightness
             // of the monitor this sidebar was invoked from.
             self.model.dashboard.history_scroll = 0;
+            self.model.dashboard.wifi_edit = None;
+            self.model.dashboard.wifi_pass.clear();
+            self.model.dashboard.wifi_since = None;
             let connector = self
                 .outs
                 .get(out_idx)
                 .map(|o| o.name.clone())
                 .unwrap_or_default();
             services::brightness_refresh(&self.services, &connector);
+            if self.model.dashboard.bt_open {
+                services::bt_scan_start(&self.services);
+            }
         }
         self.apply_dashboard_zone();
         self.dirty_all();
@@ -1111,6 +1141,12 @@ impl AppState {
         }
         self.model.power_confirm = None;
         self.dash_focus = None;
+        if self.model.panel == Some(Panel::Dashboard) {
+            services::bt_scan_stop(&self.services);
+            self.model.dashboard.wifi_edit = None;
+            self.model.dashboard.wifi_pass.clear();
+            self.model.dashboard.wifi_since = None;
+        }
         if self.model.panel == Some(Panel::Wallpaper) {
             self.wall_thumbs.clear();
             self.wall_thumbs_pending.clear();

@@ -47,6 +47,16 @@ pub enum Target {
     DashBright,
     DashHistory,
 
+    DashWifiRow(usize),
+    DashWifiRadio,
+    DashNetRefresh,
+    DashNetDisconnect,
+    DashBtRadio,
+    DashBtScan,
+    DashBtRow(usize),
+    DashBtPromptYes,
+    DashBtPromptNo,
+
     WinFocus(usize),
     WinClose(usize),
     AppAction(usize, usize),
@@ -100,6 +110,52 @@ pub struct Net {
     pub connected: bool,
 }
 
+/// Idle -> running -> failed; a success returns to idle and the live
+/// connected state takes over. Shared by the Wi-Fi and Bluetooth rows so the
+/// UI has one set of rules for "connecting", "failed" and "stale result".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskPhase {
+    #[default]
+    Idle,
+    Running,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskState {
+    /// SSID or Bluetooth address the task is for.
+    pub target: String,
+    pub phase: TaskPhase,
+    pub error: String,
+}
+
+impl TaskState {
+    pub fn start(target: &str) -> Self {
+        Self {
+            target: target.to_string(),
+            phase: TaskPhase::Running,
+            error: String::new(),
+        }
+    }
+
+    pub fn fail(target: &str, error: impl Into<String>) -> Self {
+        Self {
+            target: target.to_string(),
+            phase: TaskPhase::Failed,
+            error: error.into(),
+        }
+    }
+
+    /// A finished task: the connected device list is the source of truth now.
+    pub fn succeed() -> Self {
+        Self::default()
+    }
+
+    pub fn running_for(&self, target: &str) -> bool {
+        self.phase == TaskPhase::Running && self.target == target
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetState {
     pub backend: NetBackend,
@@ -112,6 +168,8 @@ pub struct NetState {
     pub detail: String,
     pub networks: Vec<Net>,
     pub busy: bool,
+    /// The last connect task (Wi-Fi only; wired has none).
+    pub conn: TaskState,
 }
 
 impl Default for NetState {
@@ -127,6 +185,7 @@ impl Default for NetState {
             detail: String::new(),
             networks: Vec::new(),
             busy: false,
+            conn: TaskState::default(),
         }
     }
 }
@@ -137,6 +196,17 @@ pub struct BtDevice {
     pub address: String,
     pub connected: bool,
     pub paired: bool,
+    /// Battery percentage from `bluetoothctl info`, when BlueZ reports it.
+    pub battery: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BtTaskKind {
+    #[default]
+    None,
+    Pair,
+    Connect,
+    Disconnect,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -146,6 +216,12 @@ pub struct BtState {
     pub adapter: String,
     pub devices: Vec<BtDevice>,
     pub busy: bool,
+    /// A bounded scan is running (started when the section opened).
+    pub scanning: bool,
+    pub conn: TaskState,
+    pub task_kind: BtTaskKind,
+    /// BlueZ's confirmation text while pairing (passkey / yes-no prompt).
+    pub prompt: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +285,13 @@ pub struct DashboardState {
     /// How many rows the last dashboard layout fitted; the wheel uses it to
     /// stop the list at the last full page instead of scrolling into blank.
     pub history_rows: std::cell::Cell<usize>,
+    /// SSID whose password field is open (not an index: the scan reorders
+    /// the list) and what has been typed.
+    pub wifi_edit: Option<String>,
+    pub wifi_pass: String,
+    /// Start of the connect attempt, for the "not stuck on connecting" timer.
+    pub wifi_since: Option<Instant>,
+    pub bt_since: Option<Instant>,
 }
 
 /// A decoded icon (premultiplied ARGB, square-ish `w`×`h`).
@@ -666,6 +749,32 @@ pub fn date_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connect_task_moves_idle_running_failed_then_idle() {
+        let idle = TaskState::default();
+        assert_eq!(idle.phase, TaskPhase::Idle);
+        assert!(!idle.running_for("home"));
+
+        let running = TaskState::start("home");
+        assert_eq!(running.phase, TaskPhase::Running);
+        assert!(running.running_for("home"));
+        assert!(!running.running_for("other"));
+
+        let failed = TaskState::fail("home", "wrong password");
+        assert_eq!(failed.phase, TaskPhase::Failed);
+        assert_eq!(failed.target, "home");
+        assert_eq!(failed.error, "wrong password");
+        assert!(!failed.running_for("home"));
+
+        // A new attempt clears the old error.
+        let retry = TaskState::start("home");
+        assert_eq!(retry.phase, TaskPhase::Running);
+        assert!(retry.error.is_empty());
+
+        // Success is represented by the live connected state.
+        assert_eq!(TaskState::succeed(), TaskState::default());
+    }
 
     #[test]
     fn the_dashboard_panel_round_trips_its_ipc_names() {

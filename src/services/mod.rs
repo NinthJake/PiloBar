@@ -9,10 +9,11 @@ pub mod brightness;
 pub mod compositor;
 pub mod wallpaper;
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,9 +43,13 @@ pub struct Shared {
     pub pending_volume: Mutex<Option<(f32, Instant)>>,
     pub pending_mic: Mutex<Option<(f32, Instant)>>,
     pub pending_brightness: Mutex<Option<BrightnessCmd>>,
-    /// The services wake pipe's write end, duplicated for the DDC thread so
-    /// its slow reads can wake the UI without touching the worker loop.
-    pub brightness_wake: OwnedFd,
+    /// The services wake pipe's write end, duplicated for service threads
+    /// (DDC reads, Bluetooth scan/pair) that wake the UI on their own.
+    pub wake: OwnedFd,
+    /// stdin of the interactive `bluetoothctl` while a pair is in progress,
+    /// so the dashboard can answer BlueZ's confirm prompt.
+    pub bt_stdin: Mutex<Option<std::process::ChildStdin>>,
+    pub bt_scan: AtomicBool,
     pub fast_net: AtomicBool,
     pub fast_audio: AtomicBool,
     pub fast_bt: AtomicBool,
@@ -94,7 +99,9 @@ pub fn start() -> Worker {
         pending_volume: Mutex::new(None),
         pending_mic: Mutex::new(None),
         pending_brightness: Mutex::new(None),
-        brightness_wake: duplicate(&write),
+        wake: duplicate(&write),
+        bt_stdin: Mutex::new(None),
+        bt_scan: AtomicBool::new(false),
         fast_net: AtomicBool::new(false),
         fast_audio: AtomicBool::new(false),
         fast_bt: AtomicBool::new(false),
@@ -106,7 +113,7 @@ pub fn start() -> Worker {
         snap.audio = read_audio(true);
         let net = read_net(&snap.net, true);
         snap.net = net;
-        snap.bt = read_bt();
+        snap.bt = read_bt(false);
         if let Ok(mut s) = shared.state.lock() {
             *s = snap;
         }
@@ -235,8 +242,15 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
         };
         if last_bt.elapsed() >= Duration::from_secs(bt_every) {
             last_bt = Instant::now();
-            let next = read_bt();
+            let fast = shared.fast_bt.load(Ordering::Relaxed);
+            let mut next = read_bt(fast);
             if let Ok(mut s) = shared.state.lock() {
+                // The task/scan fields are owned by the pair and scan threads,
+                // not by this poll.
+                next.conn = s.bt.conn.clone();
+                next.task_kind = s.bt.task_kind;
+                next.prompt = s.bt.prompt.clone();
+                next.scanning = s.bt.scanning;
                 if s.bt != next {
                     s.bt = next;
                     changed = true;
@@ -293,7 +307,7 @@ fn brightness_loop(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
             BrightnessCmd::Set { percent, .. } => write_brightness(&shared, percent),
         };
         if changed {
-            notify(&shared.brightness_wake);
+            notify(&shared.wake);
         }
     }
 }
@@ -719,6 +733,17 @@ fn read_net(prev: &NetState, full: bool) -> NetState {
         // The bar only needs the current link; keep lists from the last open.
         st.networks = prev.networks.clone();
     }
+    // The connect task is owned by the UI/command thread, not this poll:
+    // carry it over, and retire it once the link actually came up.
+    st.busy = prev.busy;
+    st.conn = prev.conn.clone();
+    if st.connected
+        && prev.conn.phase == crate::model::TaskPhase::Running
+        && st.ssid == prev.conn.target
+    {
+        st.conn = crate::model::TaskState::succeed();
+        st.busy = false;
+    }
     st
 }
 
@@ -942,9 +967,28 @@ fn iwd_device() -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn net_connect(ssid: String, passphrase: Option<String>) {
+/// Run a command and return (success, combined output). The connect paths
+/// report the backend's reason on failure instead of spinning.
+fn output_of(cmd: &str, args: &[&str]) -> (bool, String) {
+    let out = Command::new(cmd).args(args).stdin(Stdio::null()).output();
+    match out {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            (o.status.success(), strip_ansi(&text))
+        }
+        Err(_) => (false, String::new()),
+    }
+}
+
+pub fn net_connect(shared: &Arc<Shared>, ssid: String, passphrase: Option<String>) {
+    if let Ok(mut s) = shared.state.lock() {
+        s.net.conn = crate::model::TaskState::start(&ssid);
+        s.net.busy = true;
+    }
+    let sh = shared.clone();
     spawn(move || {
-        if let Some(dev) = iwd_device() {
+        let (ok, detail) = if let Some(dev) = iwd_device() {
             // --passphrase and --dont-ask are iwctl *global* options, before
             // the command. Without --dont-ask a secured network makes iwctl
             // wait on a terminal prompt.
@@ -954,22 +998,42 @@ pub fn net_connect(ssid: String, passphrase: Option<String>) {
                 args.push(p.clone());
             }
             args.extend(["station".into(), dev, "connect".into(), ssid.clone()]);
-            let _ = Command::new("iwctl")
-                .args(&args)
-                .stderr(Stdio::null())
-                .status();
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            output_of("iwctl", &refs)
         } else {
-            let mut cmd = Command::new("nmcli");
-            cmd.args(["dev", "wifi", "connect", &ssid]);
-            if let Some(p) = passphrase {
-                cmd.args(["password", &p]);
+            let mut args = vec!["dev", "wifi", "connect", ssid.as_str()];
+            if let Some(p) = passphrase.as_ref() {
+                args.extend(["password", p.as_str()]);
             }
-            let _ = cmd.stderr(Stdio::null()).status();
+            output_of("nmcli", &args)
+        };
+        let mut notify_ui = false;
+        if let Ok(mut s) = sh.state.lock() {
+            if s.net.conn.target == ssid
+                && s.net.conn.phase == crate::model::TaskPhase::Running
+                && !ok
+            {
+                let reason = detail
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("Could not connect; check the password.");
+                s.net.conn = crate::model::TaskState::fail(&ssid, reason);
+                s.net.busy = false;
+                notify_ui = true;
+            }
+        }
+        if notify_ui {
+            notify(&sh.wake);
         }
     });
 }
 
-pub fn net_disconnect() {
+pub fn net_disconnect(shared: &Arc<Shared>) {
+    if let Ok(mut s) = shared.state.lock() {
+        s.net.conn = crate::model::TaskState::succeed();
+        s.net.busy = false;
+    }
     spawn(|| {
         if let Some(dev) = iwd_device() {
             let _ = Command::new("iwctl")
@@ -993,9 +1057,24 @@ pub fn net_disconnect() {
     });
 }
 
+/// The UI's connect timer expired while the task was still running.
+pub fn net_connect_timeout(shared: &Shared) {
+    if let Ok(mut s) = shared.state.lock() {
+        if s.net.conn.phase == crate::model::TaskPhase::Running {
+            let target = s.net.conn.target.clone();
+            s.net.conn = crate::model::TaskState::fail(&target, "Timed out connecting");
+            s.net.busy = false;
+        }
+    }
+}
+
 pub fn net_radio(shared: &Shared, on: bool) {
     if let Ok(mut s) = shared.state.lock() {
         s.net.powered = on;
+        if !on {
+            s.net.conn = crate::model::TaskState::succeed();
+            s.net.busy = false;
+        }
     }
     spawn(move || {
         if run("nmcli", &["general"]).is_some() && iwd_device().is_none() {
@@ -1194,7 +1273,63 @@ fn read_generic(st: &mut NetState) {
 
 // ----------------------------------------------------------- bluetooth --
 
-fn read_bt() -> BtState {
+/// `bluetoothctl devices` lines are "Device AA:BB:CC:DD:EE:FF Name"; the
+/// name may contain spaces and be missing.
+fn bt_device_line(line: &str) -> Option<(String, String)> {
+    let t: Vec<&str> = line.trim().splitn(3, ' ').collect();
+    if t.len() < 2 || t[0] != "Device" {
+        return None;
+    }
+    Some((t[1].to_string(), t.get(2).unwrap_or(&"").to_string()))
+}
+
+/// Read the battery percentage from `bluetoothctl info`: BlueZ prints
+/// "Battery Percentage: 0x64 (100)".
+fn parse_bt_battery(text: &str) -> Option<u8> {
+    let line = text
+        .lines()
+        .find(|l| l.to_lowercase().contains("battery percentage"))?;
+    let rest = line.split(':').nth(1)?.trim();
+    if let (Some(a), Some(b)) = (rest.find('('), rest.find(')')) {
+        if b > a + 1 {
+            return rest[a + 1..b].trim().parse::<u8>().ok();
+        }
+    }
+    let hex = rest.trim().trim_start_matches("0x");
+    u8::from_str_radix(hex, 16).ok()
+}
+
+/// BlueZ addresses use upper-case colon-separated hex; accept the common
+/// lower-case/hyphenless forms and canonicalise them for comparisons.
+pub fn normalize_mac(s: &str) -> String {
+    let hex: String = s
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if hex.len() == 12 {
+        hex.as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(":")
+    } else {
+        s.trim().to_ascii_uppercase()
+    }
+}
+
+/// Connected first, then paired, then nearby; names case-insensitively.
+fn sort_bt_devices(devices: &mut [BtDevice]) {
+    devices.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then(b.paired.cmp(&a.paired))
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then(a.address.cmp(&b.address))
+    });
+}
+
+fn read_bt(full: bool) -> BtState {
     let mut st = BtState::default();
     let Some(show) = run("bluetoothctl", &["show"]) else {
         return st;
@@ -1209,76 +1344,317 @@ fn read_bt() -> BtState {
     let mut devices = Vec::new();
     if let Some(paired) = run("bluetoothctl", &["devices", "Paired"]) {
         for line in paired.lines() {
-            let t: Vec<&str> = line.splitn(3, ' ').collect();
-            if t.len() == 3 && t[0] == "Device" {
+            if let Some((address, name)) = bt_device_line(line) {
                 devices.push(BtDevice {
-                    address: t[1].to_string(),
-                    name: t[2].to_string(),
+                    address,
+                    name,
                     connected: false,
                     paired: true,
+                    battery: None,
                 });
             }
         }
     }
     if let Some(conn) = run("bluetoothctl", &["devices", "Connected"]) {
         for line in conn.lines() {
-            let t: Vec<&str> = line.splitn(3, ' ').collect();
-            if t.len() == 3 && t[0] == "Device" {
-                if let Some(d) = devices.iter_mut().find(|d| d.address == t[1]) {
+            if let Some((address, name)) = bt_device_line(line) {
+                if let Some(d) = devices.iter_mut().find(|d| d.address == address) {
                     d.connected = true;
                 } else {
                     devices.push(BtDevice {
-                        address: t[1].to_string(),
-                        name: t[2].to_string(),
+                        address,
+                        name,
                         connected: true,
                         paired: true,
+                        battery: None,
                     });
                 }
             }
         }
     }
-    devices.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
+    if full {
+        // "nearby" = known to BlueZ but not paired. Only read the full list
+        // (and battery info) while the dashboard needs it.
+        if let Some(all) = run("bluetoothctl", &["devices"]) {
+            for line in all.lines() {
+                if let Some((address, name)) = bt_device_line(line) {
+                    if !devices.iter().any(|d| d.address == address) {
+                        devices.push(BtDevice {
+                            address,
+                            name,
+                            connected: false,
+                            paired: false,
+                            battery: None,
+                        });
+                    }
+                }
+            }
+        }
+        for d in devices.iter_mut().filter(|d| d.paired) {
+            if let Some(info) = run("bluetoothctl", &["info", &d.address]) {
+                d.battery = parse_bt_battery(&info);
+            }
+        }
+    }
+    sort_bt_devices(&mut devices);
     st.devices = devices;
     st
 }
 
-pub fn bt_connect(shared: &Shared, addr: String) {
+pub fn bt_connect(shared: &Arc<Shared>, addr: String) {
+    let addr = normalize_mac(&addr);
     if let Ok(mut s) = shared.state.lock() {
+        s.bt.conn = crate::model::TaskState::start(&addr);
+        s.bt.task_kind = crate::model::BtTaskKind::Connect;
         if let Some(d) = s.bt.devices.iter_mut().find(|d| d.address == addr) {
             d.connected = true;
         }
     }
+    let sh = shared.clone();
     spawn(move || {
-        let _ = Command::new("bluetoothctl")
-            .args(["connect", &addr])
-            .stderr(Stdio::null())
-            .status();
+        let (ok, _) = output_of("bluetoothctl", &["connect", &addr]);
+        if let Ok(mut s) = sh.state.lock() {
+            let is_ours = s.bt.conn.running_for(&addr);
+            if let Some(d) = s.bt.devices.iter_mut().find(|d| d.address == addr) {
+                d.connected = ok;
+            }
+            if is_ours {
+                s.bt.conn = if ok {
+                    crate::model::TaskState::succeed()
+                } else {
+                    crate::model::TaskState::fail(&addr, "Could not connect")
+                };
+            }
+        }
+        notify(&sh.wake);
     });
 }
 
-pub fn bt_disconnect(shared: &Shared, addr: String) {
+pub fn bt_disconnect(shared: &Arc<Shared>, addr: String) {
+    let addr = normalize_mac(&addr);
     if let Ok(mut s) = shared.state.lock() {
+        s.bt.conn = crate::model::TaskState::start(&addr);
+        s.bt.task_kind = crate::model::BtTaskKind::Disconnect;
         if let Some(d) = s.bt.devices.iter_mut().find(|d| d.address == addr) {
             d.connected = false;
         }
     }
+    let sh = shared.clone();
     spawn(move || {
-        let _ = Command::new("bluetoothctl")
-            .args(["disconnect", &addr])
-            .stderr(Stdio::null())
-            .status();
+        let (ok, _) = output_of("bluetoothctl", &["disconnect", &addr]);
+        if let Ok(mut s) = sh.state.lock() {
+            let is_ours = s.bt.conn.running_for(&addr);
+            if let Some(d) = s.bt.devices.iter_mut().find(|d| d.address == addr) {
+                d.connected = !ok;
+            }
+            if is_ours {
+                s.bt.conn = if ok {
+                    crate::model::TaskState::succeed()
+                } else {
+                    crate::model::TaskState::fail(&addr, "Could not disconnect")
+                };
+            }
+        }
+        notify(&sh.wake);
     });
 }
 
-pub fn bt_power(shared: &Shared, on: bool) {
+/// Pair, trust and connect a nearby device. An interactive `bluetoothctl`
+/// registers a KeyboardDisplay agent, so a confirmation prompt can be shown
+/// in the dashboard and answered from there.
+pub fn bt_pair(shared: &Arc<Shared>, addr: String) {
+    let addr = normalize_mac(&addr);
+    if let Ok(mut s) = shared.state.lock() {
+        if s.bt.conn.phase == crate::model::TaskPhase::Running {
+            return;
+        }
+        s.bt.conn = crate::model::TaskState::start(&addr);
+        s.bt.task_kind = crate::model::BtTaskKind::Pair;
+        s.bt.prompt = None;
+    }
+    let sh = shared.clone();
+    spawn(move || {
+        let result = pair_session(&sh, &addr);
+        if let Ok(mut s) = sh.state.lock() {
+            if s.bt.conn.running_for(&addr) {
+                s.bt.conn = match result {
+                    Ok(()) => crate::model::TaskState::succeed(),
+                    Err(e) => crate::model::TaskState::fail(&addr, e),
+                };
+                s.bt.prompt = None;
+            }
+        }
+        *sh.bt_stdin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        notify(&sh.wake);
+    });
+}
+
+/// The interactive part of pairing. Returns once BlueZ reports success or
+/// failure, or after 25 s.
+fn pair_session(shared: &Arc<Shared>, addr: &str) -> Result<(), String> {
+    let mut child = Command::new("bluetoothctl")
+        .args(["--agent", "KeyboardDisplay"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start bluetoothctl".to_string())?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err("Could not talk to bluetoothctl".into());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return Err("Could not read bluetoothctl".into());
+    };
+    let _ = writeln!(stdin, "pair {addr}");
+    let _ = stdin.flush();
+    // Keep stdin in Shared while BlueZ may ask for a confirmation; the
+    // dashboard writes "yes"/"no" there.
+    *shared.bt_stdin.lock().unwrap_or_else(|e| e.into_inner()) = Some(stdin);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let mut outcome: Option<Result<(), String>> = None;
+    while outcome.is_none() {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                let low = line.to_lowercase();
+                if low.contains("confirm passkey")
+                    || low.contains("(yes/no)")
+                    || low.contains("request confirmation")
+                {
+                    if let Ok(mut s) = shared.state.lock() {
+                        s.bt.prompt = Some(line.trim().to_string());
+                    }
+                    notify(&shared.wake);
+                } else if low.contains("pairing successful") || low.contains("already paired") {
+                    outcome = Some(Ok(()));
+                } else if low.contains("failed to pair")
+                    || low.contains("authenticationfailed")
+                    || low.contains("authentication failed")
+                    || low.contains("not available")
+                {
+                    outcome = Some(Err("Pairing failed".into()));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if started.elapsed() > Duration::from_secs(25) {
+                    outcome = Some(Err("Pairing timed out".into()));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                outcome = Some(Err("Pairing ended unexpectedly".into()));
+            }
+        }
+    }
+    let mut stdin = shared
+        .bt_stdin
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(s) = stdin.as_mut() {
+        let _ = writeln!(s, "quit");
+        let _ = s.flush();
+    }
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let outcome = outcome.unwrap_or_else(|| Err("Pairing failed".into()));
+    if outcome.is_ok() {
+        let _ = output_of("bluetoothctl", &["trust", addr]);
+        let (ok, detail) = output_of("bluetoothctl", &["connect", addr]);
+        if !ok {
+            let reason = detail
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("Paired, but could not connect");
+            return Err(reason.to_string());
+        }
+    }
+    outcome
+}
+
+/// Answer BlueZ's confirmation prompt.
+pub fn bt_prompt_answer(shared: &Shared, accept: bool) {
+    if let Ok(mut s) = shared.bt_stdin.lock() {
+        if let Some(stdin) = s.as_mut() {
+            let _ = writeln!(stdin, "{}", if accept { "yes" } else { "no" });
+            let _ = stdin.flush();
+        }
+    }
+    if let Ok(mut s) = shared.state.lock() {
+        s.bt.prompt = None;
+    }
+}
+
+/// A bounded discovery scan: 20 s at most, not left running in the
+/// background. Started when the Bluetooth section opens.
+pub fn bt_scan_start(shared: &Arc<Shared>) {
+    if shared.bt_scan.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(mut s) = shared.state.lock() {
+        s.bt.scanning = true;
+    }
+    let sh = shared.clone();
+    spawn(move || {
+        let _ = Command::new("bluetoothctl")
+            .args(["--timeout", "20", "scan", "on"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        sh.bt_scan.store(false, Ordering::SeqCst);
+        if let Ok(mut s) = sh.state.lock() {
+            s.bt.scanning = false;
+        }
+        notify(&sh.wake);
+    });
+}
+
+pub fn bt_scan_stop(shared: &Arc<Shared>) {
+    if !shared.bt_scan.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(mut s) = shared.state.lock() {
+        s.bt.scanning = false;
+    }
+    let sh = shared.clone();
+    spawn(move || {
+        let _ = Command::new("bluetoothctl")
+            .args(["scan", "off"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        notify(&sh.wake);
+    });
+}
+
+pub fn bt_power(shared: &Arc<Shared>, on: bool) {
     if let Ok(mut s) = shared.state.lock() {
         s.bt.powered = on;
+        if !on {
+            s.bt.conn = crate::model::TaskState::succeed();
+            s.bt.scanning = false;
+            for d in &mut s.bt.devices {
+                d.connected = false;
+            }
+        }
     }
+    let sh = shared.clone();
     spawn(move || {
         let _ = Command::new("bluetoothctl")
             .args(["power", if on { "on" } else { "off" }])
             .stderr(Stdio::null())
             .status();
+        notify(&sh.wake);
     });
 }
 
@@ -1287,4 +1663,63 @@ pub fn set_fast(shared: &Shared, net: bool, audio: bool, bt: bool) {
     shared.fast_net.store(net, Ordering::Relaxed);
     shared.fast_audio.store(audio, Ordering::Relaxed);
     shared.fast_bt.store(bt, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bluetooth_addresses_normalise_to_bluez_form() {
+        assert_eq!(normalize_mac("aa:bb:cc:dd:ee:ff"), "AA:BB:CC:DD:EE:FF");
+        assert_eq!(normalize_mac("AA-BB-CC-DD-EE-FF"), "AA:BB:CC:DD:EE:FF");
+        assert_eq!(normalize_mac("aabbccddeeff"), "AA:BB:CC:DD:EE:FF");
+        assert_eq!(normalize_mac("not-a-mac"), "NOT-A-MAC");
+    }
+
+    #[test]
+    fn bluez_battery_percentage_parses_both_forms() {
+        let info =
+            "Device AA:BB:CC:DD:EE:FF\n\tName: Headphones\n\tBattery Percentage: 0x64 (100)\n";
+        assert_eq!(parse_bt_battery(info), Some(100));
+        let info = "Battery Percentage: 0x37 (55)\n";
+        assert_eq!(parse_bt_battery(info), Some(55));
+        let info = "Battery Percentage: 0x2a\n";
+        assert_eq!(parse_bt_battery(info), Some(42));
+        assert_eq!(parse_bt_battery("Name: No battery\n"), None);
+        assert_eq!(parse_bt_battery("Battery Percentage: garbage\n"), None);
+    }
+
+    #[test]
+    fn bluetooth_devices_sort_connected_paired_then_name() {
+        let d = |name: &str, connected: bool, paired: bool| BtDevice {
+            name: name.into(),
+            address: format!("AA:BB:CC:DD:EE:{:02X}", name.len()),
+            connected,
+            paired,
+            battery: None,
+        };
+        let mut v = vec![
+            d("zulu", false, false),
+            d("Alpha", false, true),
+            d("mike", true, true),
+            d("bravo", false, true),
+        ];
+        sort_bt_devices(&mut v);
+        let names: Vec<&str> = v.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["mike", "Alpha", "bravo", "zulu"]);
+    }
+
+    #[test]
+    fn a_bluetooth_device_line_keeps_names_with_spaces() {
+        assert_eq!(
+            bt_device_line("Device AA:BB:CC:DD:EE:FF Arctis Nova Pro"),
+            Some(("AA:BB:CC:DD:EE:FF".into(), "Arctis Nova Pro".into()))
+        );
+        assert_eq!(
+            bt_device_line("Device AA:BB:CC:DD:EE:FF"),
+            Some(("AA:BB:CC:DD:EE:FF".into(), String::new()))
+        );
+        assert_eq!(bt_device_line("not a device"), None);
+    }
 }

@@ -66,10 +66,12 @@ bind = SUPER, Escape, exec, pilo close
   monitor and is focused there).
   Panels open under the widget that opened them, or centered from IPC.
 - A right-edge control dashboard (`pilo toggle dashboard`, and the bar's
-  network/sound icons): expandable Wi-Fi/Bluetooth headers, volume and
-  microphone sliders with mute, a ddcutil brightness slider for the monitor
-  it was opened on (read off the frame loop), and a notification history
-  persisted across restarts. It slides in on its own layer surface and steps
+  network/sound icons): expandable Wi-Fi (network list, inline passphrase
+  field, connect/disconnect, radio and scan) and Bluetooth (paired and nearby
+  devices, connect/pair with a BlueZ confirmation prompt, bounded scan,
+  radio) sections, volume and microphone sliders with mute, a ddcutil
+  brightness slider for the monitor it was opened on (read off the frame
+  loop), and a notification history persisted across restarts. It slides in on its own layer surface and steps
   its exclusive zone with the animation, so Hyprland pushes tiled windows
   aside instead of snapping them once at the end.
 - A native notification daemon owning `org.freedesktop.Notifications`, with
