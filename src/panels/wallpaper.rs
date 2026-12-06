@@ -41,6 +41,46 @@ fn expand(r: Rect, d: u32) -> Rect {
     )
 }
 
+/// Horizontal displacement of a card `d` slots from the selected one. The
+/// nearest pair keeps the full `step`; the per-slot step shrinks to 0.55 by the
+/// third slot and stays there, so distant cards gather behind the neighbours
+/// instead of spreading out linearly.
+pub fn offset(d: f32, step: f32) -> f32 {
+    let f = distance_factor(d.abs());
+    if d < 0.0 {
+        -step * f
+    } else {
+        step * f
+    }
+}
+
+/// Integral of the per-slot spacing: 1 per slot up to the first, then easing
+/// down to 0.55 per slot by the third.
+fn distance_factor(a: f32) -> f32 {
+    if a <= 1.0 {
+        a
+    } else if a <= 3.0 {
+        let t = a - 1.0;
+        1.0 + t - 0.1125 * t * t
+    } else {
+        2.55 + 0.55 * (a - 3.0)
+    }
+}
+
+/// Fade a card out towards the window's sides. The band is a fraction of the
+/// window width on each side; at the edge the card is gone, a band inside it
+/// is fully opaque. Smoothstep, so the cards emerge from the side instead of
+/// sitting at a constant partial opacity in the middle of the window.
+pub fn side_fade(bbox: Rect, card: Rect) -> f32 {
+    let band = (card.w as f32 * 0.22).max(60.0);
+    let edge = bbox
+        .x
+        .saturating_sub(card.x)
+        .min(card.right().saturating_sub(bbox.right())) as f32;
+    let t = (edge / band).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn put_text(
     items: &mut Vec<Item>,
     app: &AppState,
@@ -246,7 +286,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         let w = (base_w * scale).round().max(40.0) as u32;
         let skew = (base_skew * scale).round().max(1.0) as i32;
         let bbox_w = w + skew as u32;
-        let centre = cx + d * step;
+        let centre = cx + offset(d, step);
         let x = (centre - bbox_w as f32 / 2.0).round() as i32;
         let y = (cy - h as f32 / 2.0).round() as i32;
         if x < 0 || y < 0 {
@@ -255,7 +295,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         let bbox = Rect::new(x as u32, y as u32, bbox_w, h);
         // Shapes have no clip of their own: a panel half outside the card
         // would paint its white frame onto the desktop. Keep complete panels
-        // only; the carousel still has ±2 visible.
+        // only; the side fade below takes the outermost ones to zero.
         if bbox.x < card.x
             || bbox.y < card.y
             || bbox.right() > card.right()
@@ -263,7 +303,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         {
             continue;
         }
-        let opacity = (1.0 - 0.28 * a).clamp(0.0, 1.0);
+        let opacity = (1.0 - 0.28 * a).clamp(0.0, 1.0) * side_fade(bbox, card);
         if opacity <= 0.01 {
             continue;
         }
@@ -386,4 +426,104 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         }
     }
     Some(PanelScene { items, hits })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spacing_gathers_far_cards_without_moving_the_nearest_pair() {
+        let step = 300.0;
+        assert_eq!(offset(0.0, step), 0.0);
+        assert!((offset(1.0, step) - step).abs() < 1e-3);
+        assert!((offset(-1.0, step) + step).abs() < 1e-3);
+
+        let offs: Vec<f32> = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+            .iter()
+            .map(|d| offset(*d, step))
+            .collect();
+        for pair in offs.windows(2) {
+            assert!(pair[1] > pair[0], "offset grows with distance");
+        }
+        let deltas: Vec<f32> = offs.windows(2).map(|p| p[1] - p[0]).collect();
+        for pair in deltas.windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-4,
+                "the per-slot step shrinks with distance"
+            );
+        }
+        assert!(
+            offset(3.0, step) - offset(2.0, step) <= step * 0.7 + 1e-3,
+            "the third slot is at most 0.7 of the nearest step"
+        );
+    }
+
+    #[test]
+    fn a_card_is_gone_at_the_window_edge_and_opaque_a_band_inside() {
+        let card = Rect::new(256, 144, 2048, 1152);
+        let band = (card.w as f32 * 0.22) as u32;
+        assert_eq!(
+            side_fade(Rect::new(card.x, 300, 400, 700), card),
+            0.0,
+            "flush with the left edge"
+        );
+        assert!(
+            (side_fade(Rect::new(card.x + band, 300, 400, 700), card) - 1.0).abs() < 1e-3,
+            "a full band inside"
+        );
+        let mut last = 0.0;
+        for inset in [0u32, 40, 90, 180, 270, 360, 440, band] {
+            let f = side_fade(Rect::new(card.x + inset, 300, 400, 700), card);
+            assert!(f >= last - 1e-6, "fade is monotonic in the inset");
+            last = f;
+        }
+        assert!((last - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn opacity_falls_off_from_the_centre_to_the_window_edge() {
+        let card = Rect::new(256, 144, 2048, 1152);
+        let cx = card.x as f32 + card.w as f32 / 2.0;
+        let cy = card.y as f32 + card.h as f32 / 2.0;
+        let base_h = card.h as f32 * 0.68;
+        let base_w = base_h * 0.6;
+        let base_skew = base_h * 0.10;
+        let step = base_w * 0.78;
+        let fade_at = |d: f32| {
+            let a = d.abs();
+            let scale = (1.0 - 0.23 * a).clamp(0.30, 1.0);
+            let h = (base_h * scale).round().max(80.0) as u32;
+            let w = (base_w * scale).round().max(40.0) as u32;
+            let skew = (base_skew * scale).round().max(1.0) as i32;
+            let bbox_w = w + skew as u32;
+            let x = (cx + offset(d, step) - bbox_w as f32 / 2.0).round() as i32;
+            let y = (cy - h as f32 / 2.0).round() as i32;
+            let bbox = Rect::new(x as u32, y as u32, bbox_w, h);
+            assert!(
+                bbox.x >= card.x && bbox.right() <= card.right(),
+                "the card at d = {d} is fully inside the window"
+            );
+            (1.0 - 0.28 * a).clamp(0.0, 1.0) * side_fade(bbox, card)
+        };
+        assert!(fade_at(0.0) > 0.99, "the selected card is opaque");
+        assert!(
+            (0.6..0.8).contains(&fade_at(1.0)),
+            "the nearest pair keeps the old fade: {}",
+            fade_at(1.0)
+        );
+        let f2 = fade_at(2.0);
+        assert!(f2 > 0.0 && f2 < 0.3, "further cards are nearly gone: {f2}");
+        let vals: Vec<f32> = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+            .iter()
+            .map(|d| fade_at(*d))
+            .collect();
+        for pair in vals.windows(2) {
+            assert!(pair[1] <= pair[0] + 1e-6, "opacity falls towards the edge");
+        }
+        assert!(
+            *vals.last().unwrap() < 0.1,
+            "the outermost card is nearly gone at the edge"
+        );
+    }
 }
