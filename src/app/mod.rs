@@ -389,6 +389,81 @@ impl AppState {
         }
     }
 
+    /// The workspace switcher: snapshot every non-empty workspace for the
+    /// monitor the compositor has focused (same rule as the wallpaper picker)
+    /// and open the panel there. Re-opening refreshes the snapshot.
+    pub fn open_workspaces(&mut self) {
+        // Pick up anything the compositor worker saw since the last frame.
+        self.sync_comp();
+        let out = self
+            .model
+            .comp
+            .focused_monitor
+            .as_ref()
+            .and_then(|n| self.outs.iter().position(|o| &o.name == n))
+            .unwrap_or(0);
+        let name = self
+            .outs
+            .get(out)
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        self.model.ws_cards = crate::panels::workspaces::cards(&self.model.comp, &name);
+        self.model.ws_sel = self
+            .model
+            .ws_cards
+            .iter()
+            .position(|c| c.current)
+            .unwrap_or(0);
+        self.model.ws_monitor = name;
+        self.model.ws_old = self
+            .model
+            .comp
+            .active_workspace_selector(&self.model.ws_monitor);
+        if self.model.panel != Some(Panel::Workspaces) || self.panel_closing {
+            self.toggle_panel(Panel::Workspaces, out, None);
+        } else {
+            self.dirty_all();
+        }
+    }
+
+    /// Move the switcher's selection and redraw.
+    pub fn ws_nav(&mut self, delta: isize) {
+        let n = self.model.ws_cards.len();
+        if n == 0 {
+            return;
+        }
+        self.model.ws_sel = crate::panels::workspaces::step(self.model.ws_sel, delta, n);
+        self.dirty_all();
+    }
+
+    /// Take the selected card: its workspace comes to the monitor the panel was
+    /// opened on and is focused there, and that monitor's workspace takes its
+    /// place (when it is already there, just focus it).
+    pub fn apply_workspace_selection(&mut self) {
+        let Some(card) = self.model.ws_cards.get(self.model.ws_sel) else {
+            return;
+        };
+        let (selector, here, source) = (card.selector.clone(), card.current, card.monitor.clone());
+        let monitor = self.model.ws_monitor.clone();
+        let action = crate::panels::workspaces::decide(
+            &source,
+            &monitor,
+            here,
+            self.model.ws_old.as_deref(),
+            &selector,
+        );
+        self.close_panel();
+        match action {
+            crate::panels::workspaces::Apply::Focus => compositor::focus_workspace_sel(&selector),
+            crate::panels::workspaces::Apply::Move => {
+                compositor::move_workspace_to_monitor(&selector, &monitor)
+            }
+            crate::panels::workspaces::Apply::Swap(old) => {
+                compositor::swap_workspace_into(&selector, &monitor, &old, &source)
+            }
+        }
+    }
+
     pub fn on_output_named(&mut self, idx: usize) {
         if self.resolve_duplicate_output(idx) {
             // A second global named the same monitor: this slot is gone and

@@ -13,6 +13,8 @@ pub enum Target {
     Taskbar(usize),
     TaskbarOverflow,
     Workspace(i32),
+    /// Pick a card in the workspace switcher (index into `ws_cards`).
+    WsSelect(usize),
     Clock,
     Network,
     Sound,
@@ -275,6 +277,7 @@ pub enum Panel {
     Windows,
     Launcher,
     Wallpaper,
+    Workspaces,
 }
 
 impl Panel {
@@ -286,6 +289,7 @@ impl Panel {
             Panel::Windows => "windows",
             Panel::Launcher => "launcher",
             Panel::Wallpaper => "wallpaper",
+            Panel::Workspaces => "workspaces",
         }
     }
 
@@ -297,8 +301,49 @@ impl Panel {
             "windows" | "windowsmenu" => Panel::Windows,
             "launcher" => Panel::Launcher,
             "wallpaper" | "wallpapers" => Panel::Wallpaper,
+            "workspaces" | "workspace" => Panel::Workspaces,
             _ => return None,
         })
+    }
+}
+
+/// One window line inside a workspace card of the switcher.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WsWindow {
+    /// Window class (used for the app icon), falling back to the title.
+    pub class: String,
+    pub title: String,
+}
+
+/// A non-empty workspace shown by the workspace switcher. Built when the
+/// panel opens, so it stays still while it is up.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WsCard {
+    pub id: i32,
+    /// The workspace name: "1" for a numbered workspace, its name for a named
+    /// one (named workspaces have no id in Hyprland's JSON).
+    pub name: String,
+    /// The selector the Lua move/focus dispatchers take.
+    pub selector: String,
+    /// The monitor the workspace was on when the panel opened.
+    pub monitor: String,
+    /// Windows in the workspace (mapped ones), at most a few are drawn.
+    pub windows: Vec<WsWindow>,
+    /// The count Hyprland reports, so hidden windows are still counted.
+    pub count: usize,
+    /// This workspace is the one on the monitor the panel was opened on.
+    pub current: bool,
+}
+
+impl WsCard {
+    /// What the card shows as its heading: the number, or the name when the
+    /// workspace has no number.
+    pub fn label(&self) -> String {
+        if self.id > 0 {
+            self.id.to_string()
+        } else {
+            self.name.clone()
+        }
     }
 }
 
@@ -322,6 +367,15 @@ pub struct Model {
     /// Group keys shown in the window/actions menu (one for an app menu, all
     /// for the overflow menu).
     pub win_groups: Vec<String>,
+    /// Workspace switcher: the cards snapshotted at open, the selected one and
+    /// the monitor it was opened on (where the choice is moved to).
+    pub ws_cards: Vec<WsCard>,
+    pub ws_sel: usize,
+    pub ws_monitor: String,
+    /// The workspace on `ws_monitor` when the switcher opened; it is what the
+    /// selected workspace swaps places with. `None` when the monitor had no
+    /// active workspace to swap back.
+    pub ws_old: Option<String>,
     pub panel: Option<Panel>,
     pub panel_open: bool,
     pub panel_out: usize,
@@ -354,6 +408,10 @@ impl Model {
             wallpapers: Vec::new(),
             wall_sel: 0,
             win_groups: Vec::new(),
+            ws_cards: Vec::new(),
+            ws_sel: 0,
+            ws_monitor: String::new(),
+            ws_old: None,
             panel: None,
             panel_open: false,
             panel_out: 0,

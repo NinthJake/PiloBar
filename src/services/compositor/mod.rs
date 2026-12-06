@@ -49,6 +49,8 @@ pub struct Workspace {
     pub active: bool,
     pub urgent: bool,
     pub windows: usize,
+    /// A special (scratchpad) workspace, which the switcher leaves out.
+    pub special: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,6 +66,9 @@ pub struct Monitor {
     pub scale: f32,
     pub focused: bool,
     pub active_workspace: i32,
+    /// Name of the active workspace: numeric workspaces are named "1", named
+    /// ones keep their name (their JSON carries no id).
+    pub active_workspace_name: String,
     pub disabled: bool,
     /// "2560x1440@59.95Hz" strings from hyprctl.
     pub modes: Vec<String>,
@@ -84,6 +89,29 @@ impl CompState {
             .iter()
             .find(|m| m.name == monitor)
             .map(|m| m.active_workspace)
+    }
+
+    /// The selector a dispatcher needs for the workspace shown on `monitor`:
+    /// a number for numbered workspaces, `name:<name>` for named ones (which
+    /// have no id in Hyprland's JSON).
+    pub fn active_workspace_selector(&self, monitor: &str) -> Option<String> {
+        let m = self.monitors.iter().find(|m| m.name == monitor)?;
+        if m.active_workspace_name.is_empty() {
+            return None;
+        }
+        Some(workspace_selector(
+            m.active_workspace,
+            &m.active_workspace_name,
+        ))
+    }
+}
+
+/// The workspace selector Hyprland's Lua dispatchers take.
+pub fn workspace_selector(id: i32, name: &str) -> String {
+    if id > 0 {
+        id.to_string()
+    } else {
+        format!("name:{name}")
     }
 }
 
@@ -240,6 +268,10 @@ fn query(state: &Arc<Mutex<CompState>>) {
                 scale,
                 focused: m["focused"].as_bool().unwrap_or(false),
                 active_workspace: m["activeWorkspace"]["id"].as_i64().unwrap_or(0) as i32,
+                active_workspace_name: m["activeWorkspace"]["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
                 disabled: m["disabled"].as_bool().unwrap_or(false),
                 modes,
             });
@@ -252,19 +284,24 @@ fn query(state: &Arc<Mutex<CompState>>) {
     }
 
     if let Some(Value::Array(ws)) = workspaces {
-        let active_ids: Vec<i32> = next
+        // A workspace is active when the monitor showing it names it; named
+        // workspaces share id 0 and have no id at all in Hyprland's JSON.
+        let active_names: Vec<String> = next
             .monitors
             .iter()
             .filter(|m| !m.disabled)
-            .map(|m| m.active_workspace)
+            .map(|m| m.active_workspace_name.clone())
+            .filter(|n| !n.is_empty())
             .collect();
         for w in ws {
             let id = w["id"].as_i64().unwrap_or(0) as i32;
+            let name = w["name"].as_str().unwrap_or("").to_string();
             next.workspaces.push(Workspace {
+                special: w["type"].as_str() == Some("special") || name.starts_with("special"),
                 id,
-                name: w["name"].as_str().unwrap_or("").to_string(),
+                active: active_names.contains(&name),
+                name,
                 monitor: w["monitor"].as_str().unwrap_or("").to_string(),
-                active: active_ids.contains(&id),
                 urgent: false,
                 windows: w["windows"].as_u64().unwrap_or(0) as usize,
             });
@@ -324,7 +361,40 @@ pub fn dispatch(expr: String) {
 }
 
 pub fn focus_workspace(id: i32) {
-    dispatch(format!("hl.dsp.focus({{ workspace = {id} }})"));
+    focus_workspace_sel(&id.to_string());
+}
+
+/// Focus a workspace by selector (a number or `name:<name>`).
+pub fn focus_workspace_sel(selector: &str) {
+    dispatch(format!("hl.dsp.focus({{ workspace = {selector:?} }})"));
+}
+
+/// Move a workspace to `monitor` and focus it there. The Lua
+/// `hl.dsp.workspace.move` dispatcher only moves; the focus dispatcher then
+/// raises the workspace (now on the target monitor).
+pub fn move_workspace_to_monitor(selector: &str, monitor: &str) {
+    dispatch(format!(
+        "hl.dsp.workspace.move({{ workspace = {selector:?}, monitor = {monitor:?} }})"
+    ));
+    focus_workspace_sel(selector);
+}
+
+/// Bring workspace `selector` to `monitor`, send the workspace it replaces
+/// (`old`) back to `old_monitor`, and focus the selected one there.
+/// Hyprland's `workspace.move` does not swap on its own: without the second
+/// move the invoking monitor keeps both workspaces and the other monitor is
+/// left on a new empty one. Focusing the old workspace first makes it the
+/// visible one on its monitor; the last focus keeps the selection on the
+/// invoking screen.
+pub fn swap_workspace_into(selector: &str, monitor: &str, old: &str, old_monitor: &str) {
+    dispatch(format!(
+        "hl.dsp.workspace.move({{ workspace = {selector:?}, monitor = {monitor:?} }})"
+    ));
+    dispatch(format!(
+        "hl.dsp.workspace.move({{ workspace = {old:?}, monitor = {old_monitor:?} }})"
+    ));
+    focus_workspace_sel(old);
+    focus_workspace_sel(selector);
 }
 
 pub fn focus_window(addr: &str) {

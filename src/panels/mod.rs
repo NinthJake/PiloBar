@@ -8,6 +8,7 @@ pub mod sound;
 pub mod toasts;
 pub mod wallpaper;
 pub mod windows;
+pub mod workspaces;
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
@@ -38,6 +39,7 @@ pub fn inner_width(panel: Panel) -> u32 {
         Panel::Windows => 320,
         Panel::Launcher => 460,
         Panel::Wallpaper => 846,
+        Panel::Workspaces => workspaces::CARD_W * 2 + 10 + 32,
     }
 }
 
@@ -190,6 +192,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         Panel::Windows => windows::build(app, inner),
         Panel::Launcher => launcher::build(app, inner, centered),
         Panel::Wallpaper => unreachable!("the carousel is built above"),
+        Panel::Workspaces => workspaces::build(app, inner),
     };
     let card: Node = Frame::new(content)
         .size(w, fixed_h.unwrap_or(0))
@@ -211,6 +214,11 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let (x, y) = if centered {
         let (x, y, _, _) = app.launcher_rect(out_idx);
         (x, y)
+    } else if panel == Panel::Workspaces {
+        // An Alt-Tab-like switcher: centred on the invoking screen.
+        let sw = out.screen_w.max(w + 16);
+        let sh = out.screen_h.max(h + 16);
+        ((sw - w) / 2, sh.saturating_sub(h) / 2)
     } else {
         app.panel_rect(out_idx, w, h)
     };

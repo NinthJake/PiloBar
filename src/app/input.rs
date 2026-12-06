@@ -263,6 +263,10 @@ impl AppState {
             self.wall_nav(if up { -1 } else { 1 });
             return;
         }
+        if self.model.panel == Some(Panel::Workspaces) {
+            self.ws_nav(if up { -1 } else { 1 });
+            return;
+        }
         match self.input.hover.clone() {
             Some(Target::Sound) => {
                 let step = if up { 0.05 } else { -0.05 };
@@ -439,6 +443,12 @@ impl AppState {
                 self.toggle_panel(Panel::Windows, idx, anchor);
             }
             Target::Workspace(id) => compositor::focus_workspace(id),
+            Target::WsSelect(i) => {
+                if i < self.model.ws_cards.len() {
+                    self.model.ws_sel = i;
+                    self.apply_workspace_selection();
+                }
+            }
             Target::Clock => {
                 let anchor = Some(self.anchor_for(rect));
                 self.toggle_panel(Panel::Calendar, idx, anchor);
@@ -667,7 +677,27 @@ impl AppState {
         match self.model.panel {
             Some(Panel::Launcher) => self.launcher_key(key),
             Some(Panel::Wallpaper) => self.wallpaper_key(key),
+            Some(Panel::Workspaces) => self.workspaces_key(key),
             Some(Panel::Network) if self.model.net_sel.is_some() => self.network_key(key),
+            _ => {}
+        }
+    }
+
+    fn workspaces_key(&mut self, key: Key) {
+        match key {
+            Key::Left | Key::Up | Key::BackTab => self.ws_nav(-1),
+            Key::Right | Key::Down | Key::Tab => self.ws_nav(1),
+            Key::PageUp => self.ws_nav(-2),
+            Key::PageDown => self.ws_nav(2),
+            Key::Home => {
+                self.model.ws_sel = 0;
+                self.dirty_all();
+            }
+            Key::End => {
+                self.model.ws_sel = self.model.ws_cards.len().saturating_sub(1);
+                self.dirty_all();
+            }
+            Key::Enter => self.apply_workspace_selection(),
             _ => {}
         }
     }
