@@ -479,8 +479,8 @@ impl AppState {
     pub fn click(&mut self, target: Target, rect: Rect, button: u32) {
         let idx = self.focused_output();
         const BTN_RIGHT: u32 = 0x111;
-        // A click on the bar while the dashboard is open dismisses it (the
-        // window/desktop click path is caught by the focus change instead).
+        // A click on the bar while the dashboard is open dismisses it; the
+        // overlay backdrop catches the window/desktop clicks.
         let on_bar = self
             .input
             .active
