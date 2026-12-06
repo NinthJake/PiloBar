@@ -278,12 +278,7 @@ fn brightness_loop(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
         let Some(cmd) = cmd else { continue };
         let changed = match cmd {
             BrightnessCmd::Refresh(connector) => {
-                let prior = shared
-                    .state
-                    .lock()
-                    .map(|s| s.brightness.clone())
-                    .unwrap_or_default();
-                let next = read_brightness(&connector, &prior);
+                let next = read_brightness(&connector);
                 if let Ok(mut s) = shared.state.lock() {
                     if s.brightness != next {
                         s.brightness = next;
@@ -562,50 +557,35 @@ pub fn toggle_mic_mute(shared: &Shared) {
 
 // ---------------------------------------------------------- brightness --
 
-/// Read one display's brightness for the dashboard. Runs `ddcutil detect` (or
-/// the cached display number) and then `getvcp`; the DDC thread absorbs the
-/// ~650 ms.
-fn read_brightness(connector: &str, prior: &BrightnessState) -> BrightnessState {
+/// Read one display's brightness for the dashboard. Runs `ddcutil detect` and
+/// then `getvcp`; the DDC thread absorbs the ~1.3 s.
+///
+/// Always re-detects: `ddcutil` numbers displays in i2c-bus order over what
+/// is currently plugged in, so unplugging a lower-bus monitor renumbers the
+/// rest. A cached number would then read (and write) the wrong screen while
+/// `getvcp` still succeeds. The number in the state is only reused for slider
+/// writes during the same open, never to skip this detect.
+fn read_brightness(connector: &str) -> BrightnessState {
     let mut st = BrightnessState {
         connector: connector.to_string(),
         ready: true,
         ..BrightnessState::default()
     };
-    // The display number is stable while the connector is: re-detecting on
-    // every open costs a second `ddcutil` process for nothing.
-    let cached = (prior.connector == connector && prior.display != 0).then_some(prior.display);
-    let mut display = cached;
-    if display.is_none() {
-        let Some(detect) = run("ddcutil", &["detect"]) else {
-            st.hint = "ddcutil is not available".into();
-            return st;
-        };
-        display = brightness::parse_detect(&detect, connector);
-    }
-    let Some(display) = display else {
+    let Some(detect) = run("ddcutil", &["detect"]) else {
+        st.hint = "ddcutil is not available".into();
+        return st;
+    };
+    let Some(display) = brightness::parse_detect(&detect, connector) else {
         st.hint = format!("no DDC/CI display for {connector}");
         return st;
     };
     st.display = display;
-    let read = |d: u32| {
-        run(
-            "ddcutil",
-            &["-d", &d.to_string(), "getvcp", "10", "--brief"],
-        )
-        .and_then(|out| brightness::parse_vcp(&out))
-    };
-    let mut vcp = read(display);
-    if vcp.is_none() && cached.is_some() {
-        // A stale display number: detect once more before giving up.
-        if let Some(detect) = run("ddcutil", &["detect"]) {
-            if let Some(d) = brightness::parse_detect(&detect, connector) {
-                st.display = d;
-                vcp = read(d);
-            }
-        }
-    }
-    let Some((raw, max)) = vcp else {
-        st.hint = "brightness is not supported on this display".into();
+    let Some((raw, max)) = run(
+        "ddcutil",
+        &["-d", &display.to_string(), "getvcp", "10", "--brief"],
+    )
+    .and_then(|out| brightness::parse_vcp(&out)) else {
+        st.hint = "this display did not answer DDC/CI".into();
         return st;
     };
     st.available = true;

@@ -122,8 +122,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
 - **DDC brightness is its own thread.** `services/brightness_loop` handles
   `pending_brightness` (detect + `getvcp 10`, then `setvcp`) and wakes the UI
   through a dup of the services pipe. A read is ~650 ms each; never run it on
-  the audio/network worker or the frame loop. The connector→ddcutil display
-  number is cached until a read fails. The notification history file is
+  the audio/network worker or the frame loop. Every open re-runs `detect`
+  because ddcutil numbers displays in i2c-bus order and renumbers them when a
+  lower-bus monitor is unplugged; the number from that detect is reused only
+  for slider writes during the same open. The notification history file is
   `$XDG_STATE_HOME/pilo/notifications.json` (cap 100); loaded entries have
   their daemon ids cleared because ids restart with each process.
 - **Overlays are mostly transparent.** `present()` clears the damaged region
