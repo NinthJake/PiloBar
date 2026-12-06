@@ -70,11 +70,16 @@ impl AppState {
                     return;
                 }
                 let ver = bindable_ver::<WlOutput>(version);
-                let idx = self
+                let slots: Vec<crate::app::outs::Slot> = self
                     .outs
                     .iter()
-                    .position(|o| !o.connected)
-                    .unwrap_or(self.outs.len());
+                    .map(|o| crate::app::outs::Slot {
+                        connected: o.connected,
+                        name: o.name.clone(),
+                        layers: o.bar.surface.is_some(),
+                    })
+                    .collect();
+                let idx = crate::app::outs::slot_for_global(&slots);
                 let output: WlOutput = registry.bind(name, ver, qh, idx as u32);
                 if idx == self.outs.len() {
                     self.outs.push(Out::new(output, name, ver));
