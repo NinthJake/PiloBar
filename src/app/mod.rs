@@ -850,6 +850,9 @@ impl AppState {
             }
         }
         if panel == Panel::Launcher {
+            // Apps can be installed while the bar runs, so read the desktop
+            // entries again each time the launcher opens.
+            self.reload_apps();
             self.model.launcher_query.clear();
             self.model.launcher_sel = 0;
             self.model.power_confirm = None;
@@ -930,6 +933,15 @@ impl AppState {
         let x = out.screen_w.saturating_sub(w) / 2;
         let y = out.screen_h.saturating_sub(h) / 2;
         (x, y, w, h)
+    }
+
+    /// Re-reads the desktop entries so an app installed while the bar runs
+    /// (a Flatpak install, an editor writing a .desktop file) shows up the
+    /// next time the launcher opens instead of only after a restart.
+    pub fn reload_apps(&mut self) {
+        self.launcher = crate::bar::launcher_data::LauncherData::load();
+        self.model.apps = self.launcher.apps.clone();
+        self.refresh_launcher_icons();
     }
 
     pub fn refresh_launcher_results(&mut self) {
