@@ -94,6 +94,9 @@ pub struct AppState {
     pub panel_closing: bool,
 
     pub toast_out: usize,
+    /// The compositor's focused window when the dashboard opened: a different
+    /// focus means the user clicked outside the sidebar, which dismisses it.
+    pub dash_focus: Option<String>,
     pub identify_until: Option<Instant>,
     pub icons: crate::bar::icons::IconStore,
     pub launcher: crate::bar::launcher_data::LauncherData,
@@ -152,6 +155,7 @@ impl AppState {
             panel_t: Tween::eased(1.0, config::DUR_MED, Ease::OutBack),
             panel_closing: false,
             toast_out: 0,
+            dash_focus: None,
             identify_until: None,
             icons: crate::bar::icons::IconStore::new(),
             launcher,
@@ -207,6 +211,20 @@ impl AppState {
                 std::time::Duration::from_millis(ms)
             };
             let icon = r.icon.trim_start_matches("image://icon/").to_string();
+            // Keep a persisted copy for the dashboard history. Corner toasts
+            // still own their own lifetime; CloseNotification only closes a
+            // toast, it never removes the history entry.
+            let entry = crate::model::NotifHistory {
+                id: r.id,
+                app: r.app.clone(),
+                summary: r.summary.clone(),
+                body: r.body.clone(),
+                icon: icon.clone(),
+                urgency: r.urgency,
+                at: crate::history::now_secs(),
+            };
+            crate::history::push(&mut self.model.dashboard.history, entry);
+            crate::history::save(&self.model.dashboard.history);
             let toast = crate::model::Toast {
                 id: r.id,
                 app: r.app,
@@ -290,6 +308,7 @@ impl AppState {
         self.model.net = snap.net;
         self.model.bt = snap.bt;
         self.model.audio = snap.audio;
+        self.model.brightness = snap.brightness;
         self.sync_comp();
     }
 
@@ -315,6 +334,16 @@ impl AppState {
                         self.toast_out = i;
                     }
                 }
+            }
+            // The dashboard is a layer surface, so a click outside it lands
+            // on a window and changes the compositor's focus. That is the
+            // outside-click dismissal; layer-shell cannot see those clicks
+            // itself. The baseline is taken when the sidebar opens.
+            if self.model.panel == Some(Panel::Dashboard)
+                && !self.panel_closing
+                && self.dash_focus != self.model.comp.active
+            {
+                self.close_panel();
             }
             self.dirty_all();
             self.refresh_launcher_icons();
@@ -498,6 +527,12 @@ impl AppState {
             }
         }
         self.surfaces_up = true;
+        // Read brightness once at startup for the focused monitor, off the
+        // frame loop (ddcutil takes ~650 ms per display).
+        let i = self.focused_output();
+        if let Some(name) = self.outs.get(i).map(|o| o.name.clone()) {
+            services::brightness_refresh(&self.services, &name);
+        }
     }
 
     /// The full layer set for one (connected) output. `make_layer` asks for a
@@ -620,6 +655,29 @@ impl AppState {
             KeyboardInteractivity::None,
             (0, 0, 0, 0),
         );
+
+        // The control dashboard: a right-edge strip of its own, on the same
+        // popup namespace as the panels. It is always the same width; only
+        // the content slides and the exclusive zone grows with the slide, so
+        // the compositor moves windows instead of us resizing the surface.
+        out.dashboard = make_layer(
+            &comp,
+            &shell,
+            output,
+            qh,
+            sid(i, Kind::Dashboard),
+            Kind::Dashboard,
+            Layer::Overlay,
+            "pilo-popup",
+            config::DASH_W,
+            0,
+            Anchor::Top | Anchor::Right | Anchor::Bottom,
+            0,
+            KeyboardInteractivity::OnDemand,
+            (0, 0, 0, 0),
+        );
+        out.dashboard.unmapped = true;
+        out.dashboard_zone = 0;
     }
 
     /// One of the outputs reported its first `Done` (name, mode and scale are
@@ -724,9 +782,16 @@ impl AppState {
             }
         }
         self.outs.iter().any(|o| {
-            [&o.bar, &o.overlay, &o.toasts, &o.identify, &o.wall]
-                .iter()
-                .any(|s| s.change != Change::Nothing || s.frame_cb.is_some())
+            [
+                &o.bar,
+                &o.overlay,
+                &o.toasts,
+                &o.identify,
+                &o.wall,
+                &o.dashboard,
+            ]
+            .iter()
+            .any(|s| s.change != Change::Nothing || s.frame_cb.is_some())
         })
     }
 
@@ -779,10 +844,22 @@ impl AppState {
             }
         }
         if self.panel_t.is_active() {
+            let dash = self.model.panel == Some(Panel::Dashboard);
             for out in &mut self.outs {
-                out.overlay.change = Change::Full;
+                if dash {
+                    // The overlay is only the static click-outside backdrop;
+                    // the sidebar itself is the surface that slides.
+                    if out.dashboard.conf.is_some() {
+                        out.dashboard.change = Change::Full;
+                    }
+                } else {
+                    out.overlay.change = Change::Full;
+                }
             }
         }
+        // The dashboard reserves its width as it slides: the reserved strip
+        // steps with the tween, so tiled windows are pushed/let back.
+        self.apply_dashboard_zone();
 
         if crate::settings::auto_hide() && !self.hidden {
             if let Some(at) = self.hide_at {
@@ -800,6 +877,7 @@ impl AppState {
         if self.panel_closing && !self.panel_t.is_active() {
             self.model.panel = None;
             self.panel_closing = false;
+            self.apply_dashboard_zone();
             self.dirty_all();
         }
 
@@ -830,9 +908,9 @@ impl AppState {
         let panel = self.model.panel;
         services::set_fast(
             &self.services,
-            matches!(panel, Some(Panel::Network)),
-            matches!(panel, Some(Panel::Sound)),
-            matches!(panel, Some(Panel::Network)),
+            matches!(panel, Some(Panel::Network | Panel::Dashboard)),
+            matches!(panel, Some(Panel::Sound | Panel::Dashboard)),
+            matches!(panel, Some(Panel::Network | Panel::Dashboard)),
         );
     }
 
@@ -850,6 +928,34 @@ impl AppState {
             }
             out.bar_zone = zone;
             out.bar.change = Change::Full;
+        }
+    }
+
+    /// Step the dashboard's exclusive zone with the slide. Wayland exclusive
+    /// zones are integers and Hyprland re-tiles on every commit; changing it
+    /// per frame is what makes the tiled windows follow the edge instead of
+    /// snapping once at the end.
+    pub fn apply_dashboard_zone(&mut self) {
+        let open = self.model.panel == Some(Panel::Dashboard);
+        let t = self.panel_t.value().clamp(0.0, 1.0);
+        for (i, out) in self.outs.iter_mut().enumerate() {
+            let zone = if open && self.model.panel_out == i {
+                (t * config::DASH_W as f32).round() as i32
+            } else {
+                0
+            };
+            if out.dashboard_zone == zone {
+                continue;
+            }
+            if let Some(layer) = &out.dashboard.layer {
+                layer.set_exclusive_zone(zone);
+            }
+            if let Some(s) = &out.dashboard.surface {
+                // The zone only takes effect on commit; the next present will
+                // commit again with the frame.
+                s.commit();
+            }
+            out.dashboard_zone = zone;
         }
     }
 
@@ -891,7 +997,20 @@ impl AppState {
         if config::motion_on() {
             // Every open plays the enter animation, even when replacing an
             // already-open panel.
-            self.panel_t.set_ease(Ease::OutBack);
+            let dash = panel == Panel::Dashboard;
+            self.panel_t
+                .set_ease(if dash { Ease::OutCubic } else { Ease::OutBack });
+            // The dashboard's slide also steps the exclusive zone, and the
+            // compositor re-tiles on every step: a longer, gentler curve makes
+            // that read as windows following the edge instead of snapping.
+            self.panel_t.set_duration(
+                config::motion_scale()
+                    * if dash {
+                        config::DUR_SLOW
+                    } else {
+                        config::DUR_MED
+                    },
+            );
             self.panel_t.set(0.0);
             self.panel_t.to(1.0);
         } else {
@@ -920,6 +1039,15 @@ impl AppState {
                     KeyboardInteractivity::None
                 });
             }
+            if panel == Panel::Dashboard {
+                if let Some(layer) = &out.dashboard.layer {
+                    layer.set_keyboard_interactivity(if i == out_idx {
+                        KeyboardInteractivity::OnDemand
+                    } else {
+                        KeyboardInteractivity::None
+                    });
+                }
+            }
             if let Some(s) = &out.overlay.surface {
                 s.commit();
             }
@@ -942,6 +1070,23 @@ impl AppState {
                 .map(|g| g.key)
                 .collect();
         }
+        self.dash_focus = if panel == Panel::Dashboard {
+            self.model.comp.active.clone()
+        } else {
+            None
+        };
+        if panel == Panel::Dashboard {
+            // Start the history at the newest entry and read the brightness
+            // of the monitor this sidebar was invoked from.
+            self.model.dashboard.history_scroll = 0;
+            let connector = self
+                .outs
+                .get(out_idx)
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
+            services::brightness_refresh(&self.services, &connector);
+        }
+        self.apply_dashboard_zone();
         self.dirty_all();
     }
 
@@ -950,6 +1095,7 @@ impl AppState {
             return;
         }
         self.model.power_confirm = None;
+        self.dash_focus = None;
         if self.model.panel == Some(Panel::Wallpaper) {
             self.wall_thumbs.clear();
             self.wall_thumbs_pending.clear();
@@ -957,16 +1103,30 @@ impl AppState {
         if !config::motion_on() {
             self.model.panel = None;
             self.panel_closing = false;
+            self.apply_dashboard_zone();
             self.dirty_all();
             self.schedule_hide();
             return;
         }
         self.panel_closing = true;
         self.panel_t.set_ease(Ease::OutCubic);
+        if self.model.panel == Some(Panel::Dashboard) {
+            self.panel_t
+                .set_duration(config::motion_scale() * config::DUR_SLOW);
+        } else {
+            self.panel_t
+                .set_duration(config::motion_scale() * config::DUR_MED);
+        }
         self.panel_t.to(0.0);
         for out in &mut self.outs {
             out.overlay.change = Change::Full;
+            if out.dashboard.conf.is_some() {
+                out.dashboard.change = Change::Full;
+            }
             if let Some(layer) = &out.overlay.layer {
+                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            }
+            if let Some(layer) = &out.dashboard.layer {
                 layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             }
             if let Some(s) = &out.overlay.surface {
@@ -1260,6 +1420,11 @@ fn make_layer(
 /// The list of surfaces that should be visible right now.
 pub fn overlay_wanted(app: &AppState, idx: usize) -> bool {
     app.model.panel.is_some() && app.model.panel_out == idx
+}
+
+/// The dashboard has its own right-edge layer surface, not the overlay.
+pub fn dashboard_wanted(app: &AppState, idx: usize) -> bool {
+    app.model.panel == Some(Panel::Dashboard) && app.model.panel_out == idx
 }
 
 pub fn toasts_wanted(app: &AppState, idx: usize) -> bool {

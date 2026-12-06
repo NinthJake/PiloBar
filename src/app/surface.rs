@@ -32,6 +32,8 @@ pub enum Kind {
     Identify,
     /// The background picture, one per output.
     Wall,
+    /// The right-edge control dashboard: a full-height strip of its own.
+    Dashboard,
 }
 
 impl Kind {
@@ -42,6 +44,7 @@ impl Kind {
             Kind::Toasts => 2,
             Kind::Identify => 3,
             Kind::Wall => 4,
+            Kind::Dashboard => 5,
         }
     }
     pub fn from_code(c: usize) -> Kind {
@@ -50,6 +53,7 @@ impl Kind {
             2 => Kind::Toasts,
             3 => Kind::Identify,
             4 => Kind::Wall,
+            5 => Kind::Dashboard,
             _ => Kind::Bar,
         }
     }
@@ -346,14 +350,19 @@ pub struct Out {
     pub identify: Surf,
     /// The desktop background picture.
     pub wall: Surf,
+    /// The right-edge control dashboard.
+    pub dashboard: Surf,
     /// Per-output wallpaper state (what is shown, what is decoding, the fade).
     pub wall_state: crate::app::wallpaper::WallOut,
     /// The bar's exclusive zone last sent (0 = overlay / hidden).
     pub bar_zone: i32,
+    /// The dashboard's exclusive zone last sent (0 = closed).
+    pub dashboard_zone: i32,
     /// Pointer targets from the last frame, in surface coordinates.
     pub bar_hits: Vec<Hit>,
     pub overlay_hits: Vec<Hit>,
     pub toast_hits: Vec<Hit>,
+    pub dashboard_hits: Vec<Hit>,
     /// The panel anchor: center x, widget width, and widget y (bar-local).
     pub anchor: Option<(f32, f32, f32)>,
     /// Toast surface extent last requested.
@@ -378,11 +387,14 @@ impl Out {
             toasts: Surf::default(),
             identify: Surf::default(),
             wall: Surf::default(),
+            dashboard: Surf::default(),
             wall_state: Default::default(),
             bar_zone: -1,
+            dashboard_zone: 0,
             bar_hits: Vec::new(),
             overlay_hits: Vec::new(),
             toast_hits: Vec::new(),
+            dashboard_hits: Vec::new(),
             anchor: None,
             toast_size: (0, 0),
         }
@@ -403,6 +415,7 @@ impl Out {
             Kind::Toasts => &mut self.toasts,
             Kind::Identify => &mut self.identify,
             Kind::Wall => &mut self.wall,
+            Kind::Dashboard => &mut self.dashboard,
         }
     }
 
@@ -413,6 +426,7 @@ impl Out {
             Kind::Toasts => &self.toasts,
             Kind::Identify => &self.identify,
             Kind::Wall => &self.wall,
+            Kind::Dashboard => &self.dashboard,
         }
     }
 
@@ -421,6 +435,11 @@ impl Out {
         self.overlay.change = Change::Full;
         self.toasts.change = Change::Full;
         self.identify.change = Change::Full;
+        // Only a dashboard that has a Configure can draw; marking an unmapped
+        // one would keep `frames_pending` true and the loop awake.
+        if self.dashboard.conf.is_some() {
+            self.dashboard.change = Change::Full;
+        }
     }
 
     /// The compositor removed this output's global: tear its layers down and
@@ -434,6 +453,7 @@ impl Out {
             Kind::Toasts,
             Kind::Identify,
             Kind::Wall,
+            Kind::Dashboard,
         ] {
             self.surf_mut(kind).destroy();
         }
@@ -454,9 +474,11 @@ impl Out {
         self.screen_h = 0;
         self.scale = 1.0;
         self.bar_zone = -1;
+        self.dashboard_zone = 0;
         self.bar_hits.clear();
         self.overlay_hits.clear();
         self.toast_hits.clear();
+        self.dashboard_hits.clear();
         self.anchor = None;
         self.toast_size = (0, 0);
         // Drops the decoded pictures; a return seeds the output afresh.

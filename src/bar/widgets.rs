@@ -251,7 +251,7 @@ fn network(app: &AppState) -> Node {
     } else {
         s.error
     };
-    let active = app.model.panel == Some(Panel::Network);
+    let active = app.model.panel == Some(Panel::Dashboard);
     let hov = hovered(app, &Target::Network);
     let mut stack = Stack::new()
         .child(RectNode::new().size(26, BAR_H).tag(Target::Network))
@@ -285,7 +285,7 @@ fn sound(app: &AppState) -> Node {
     button(
         g,
         Target::Sound,
-        app.model.panel == Some(Panel::Sound),
+        app.model.panel == Some(Panel::Dashboard),
         s.fg,
         app,
     )

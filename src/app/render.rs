@@ -20,23 +20,38 @@ impl AppState {
     pub fn render(&mut self, qh: &QueueHandle<Self>) {
         // Pull fresh service state once per frame; only redraw what changed.
         let snap = self.services.snapshot();
-        if snap.net != self.model.net || snap.bt != self.model.bt || snap.audio != self.model.audio
+        if snap.net != self.model.net
+            || snap.bt != self.model.bt
+            || snap.audio != self.model.audio
+            || snap.brightness != self.model.brightness
         {
-            let dragging = self
+            let vol_drag = self
                 .services
                 .pending_volume
                 .lock()
                 .map(|p| p.is_some())
                 .unwrap_or(false)
                 || self.input.dragging_volume;
+            let mic_drag = self
+                .services
+                .pending_mic
+                .lock()
+                .map(|p| p.is_some())
+                .unwrap_or(false)
+                || self.input.dragging_mic;
             let local_vol = self.model.audio.volume;
+            let local_mic = self.model.audio.mic_volume;
             self.model.net = snap.net;
             self.model.bt = snap.bt;
             self.model.audio = snap.audio;
+            self.model.brightness = snap.brightness;
             // Don't let a stale snapshot yank the slider back while a
             // debounced write is still in flight.
-            if dragging {
+            if vol_drag {
                 self.model.audio.volume = local_vol;
+            }
+            if mic_drag {
+                self.model.audio.mic_volume = local_mic;
             }
             self.dirty_all();
         }
@@ -115,6 +130,29 @@ impl AppState {
                     }
                 } else if surf.buffers.is_some() || surf.conf_px.is_some() {
                     unmap.push((i, Kind::Overlay));
+                }
+            }
+
+            // ---------------------------------------------- dashboard --
+            {
+                let surf = &self.outs[i].dashboard;
+                if crate::app::dashboard_wanted(self, i) {
+                    if surf.conf_px.is_none() {
+                        map.push((i, Kind::Dashboard));
+                    } else if surf.ready() || surf.prev_items.is_empty() {
+                        if let Some(scene) = crate::panels::dashboard::build(self, i) {
+                            jobs.push(Job {
+                                idx: i,
+                                kind: Kind::Dashboard,
+                                items: scene.items,
+                                hits: scene.hits,
+                                input: scene.input,
+                                changed: None,
+                            });
+                        }
+                    }
+                } else if surf.buffers.is_some() || surf.conf_px.is_some() {
+                    unmap.push((i, Kind::Dashboard));
                 }
             }
 
@@ -213,6 +251,7 @@ impl AppState {
                     Kind::Bar => out.bar_hits = job.hits,
                     Kind::Overlay => out.overlay_hits = job.hits,
                     Kind::Toasts => out.toast_hits = job.hits,
+                    Kind::Dashboard => out.dashboard_hits = job.hits,
                     Kind::Identify | Kind::Wall => {}
                 }
                 out.surf_mut(job.kind).prev_items = job.items;

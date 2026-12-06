@@ -2,6 +2,7 @@
 //! notification toasts. Panels are pure scene builders, hosted by the overlay.
 
 pub mod calendar;
+pub mod dashboard;
 pub mod launcher;
 pub mod network;
 pub mod sound;
@@ -40,6 +41,7 @@ pub fn inner_width(panel: Panel) -> u32 {
         Panel::Launcher => 460,
         Panel::Wallpaper => 846,
         Panel::Workspaces => workspaces::CARD_W * 2 + 10 + 32,
+        Panel::Dashboard => config::DASH_W,
     }
 }
 
@@ -173,6 +175,24 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     if panel == Panel::Wallpaper {
         return wallpaper::build(app, out_idx);
     }
+    if panel == Panel::Dashboard {
+        // The dashboard draws on its own right-edge surface; the overlay is
+        // only the full-screen click-outside backdrop beneath it. Layer-shell
+        // has no pointer grab, so this is what makes an outside click dismiss
+        // the sidebar (and why windows are click-through-blocked while open).
+        let out = app.outs.get(out_idx)?;
+        let rect = Rect::new(0, 0, out.screen_w.max(1), out.screen_h.max(1));
+        let items = vec![Item::Rect {
+            rect,
+            style: Style::default(),
+            tag: Some(Target::ClosePanel),
+        }];
+        let hits = vec![Hit {
+            rect,
+            target: Target::ClosePanel,
+        }];
+        return Some(PanelScene { items, hits });
+    }
     let centered = panel == Panel::Launcher && app.model.panel_anchor.is_none();
     let (w, fixed_h) = if panel == Panel::Launcher {
         if centered {
@@ -193,6 +213,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         Panel::Launcher => launcher::build(app, inner, centered),
         Panel::Wallpaper => unreachable!("the carousel is built above"),
         Panel::Workspaces => workspaces::build(app, inner),
+        Panel::Dashboard => unreachable!("the dashboard has its own surface"),
     };
     let card: Node = Frame::new(content)
         .size(w, fixed_h.unwrap_or(0))

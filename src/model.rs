@@ -40,6 +40,13 @@ pub enum Target {
     VolSlider,
     VolSink(usize),
 
+    MicMute,
+    MicSlider,
+    DashWifi,
+    DashBt,
+    DashBright,
+    DashHistory,
+
     WinFocus(usize),
     WinClose(usize),
     AppAction(usize, usize),
@@ -155,6 +162,11 @@ pub struct AudioState {
     pub sink: String,
     pub sinks: Vec<Sink>,
     pub pw: bool,
+    /// Default source (microphone): volume 0..1.5, mute and whether a source
+    /// was found at all.
+    pub mic_volume: f32,
+    pub mic_muted: bool,
+    pub mic_available: bool,
 }
 
 impl Default for AudioState {
@@ -165,8 +177,35 @@ impl Default for AudioState {
             sink: String::new(),
             sinks: Vec::new(),
             pw: false,
+            mic_volume: 0.0,
+            mic_muted: false,
+            mic_available: false,
         }
     }
+}
+
+/// One notification kept in the dashboard's history (persisted across
+/// restarts). `at` is Unix seconds so it survives the process.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NotifHistory {
+    pub id: u32,
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+    pub icon: String,
+    pub urgency: u8,
+    pub at: u64,
+}
+
+/// Dashboard open state that is not a service: which headers are expanded and
+/// where the notification history is scrolled.
+#[derive(Clone, Debug, Default)]
+pub struct DashboardState {
+    pub wifi_open: bool,
+    pub bt_open: bool,
+    pub history: Vec<NotifHistory>,
+    /// Index of the newest entry shown at the top of the list.
+    pub history_scroll: usize,
 }
 
 /// A decoded icon (premultiplied ARGB, square-ish `w`×`h`).
@@ -278,6 +317,7 @@ pub enum Panel {
     Launcher,
     Wallpaper,
     Workspaces,
+    Dashboard,
 }
 
 impl Panel {
@@ -290,6 +330,7 @@ impl Panel {
             Panel::Launcher => "launcher",
             Panel::Wallpaper => "wallpaper",
             Panel::Workspaces => "workspaces",
+            Panel::Dashboard => "dashboard",
         }
     }
 
@@ -302,6 +343,7 @@ impl Panel {
             "launcher" => Panel::Launcher,
             "wallpaper" | "wallpapers" => Panel::Wallpaper,
             "workspaces" | "workspace" => Panel::Workspaces,
+            "dashboard" | "control" | "controlcenter" => Panel::Dashboard,
             _ => return None,
         })
     }
@@ -355,6 +397,8 @@ pub struct Model {
     pub net: NetState,
     pub bt: BtState,
     pub audio: AudioState,
+    pub brightness: crate::services::brightness::BrightnessState,
+    pub dashboard: DashboardState,
     pub toasts: Vec<Toast>,
     pub apps: Vec<DesktopApp>,
     pub launcher_query: String,
@@ -399,6 +443,11 @@ impl Model {
             net: NetState::default(),
             bt: BtState::default(),
             audio: AudioState::default(),
+            brightness: Default::default(),
+            dashboard: DashboardState {
+                history: crate::history::load(),
+                ..Default::default()
+            },
             toasts: Vec::new(),
             apps: Vec::new(),
             launcher_query: String::new(),
@@ -609,4 +658,21 @@ pub fn weekday_string(short: bool) -> String {
 pub fn date_iso() -> String {
     let (y, m, d) = today_ymd();
     format!("{y:04}-{:02}-{d:02}", m + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dashboard_panel_round_trips_its_ipc_names() {
+        assert_eq!(Panel::from_key("dashboard"), Some(Panel::Dashboard));
+        assert_eq!(Panel::from_key("control"), Some(Panel::Dashboard));
+        assert_eq!(Panel::Dashboard.key(), "dashboard");
+        // The old popups stay reachable for IPC even though the bar icons
+        // now open the dashboard.
+        assert_eq!(Panel::from_key("network"), Some(Panel::Network));
+        assert_eq!(Panel::from_key("sound"), Some(Panel::Sound));
+        assert_eq!(Panel::from_key("nonsense"), None);
+    }
 }

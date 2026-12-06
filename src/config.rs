@@ -385,6 +385,8 @@ pub const BAR_H: u32 = 32;
 pub const BAR_MARGIN: u32 = 8;
 pub const PANEL_RADIUS: f32 = 8.0;
 pub const PANEL_W: u32 = 340;
+/// The control dashboard's width in layout pixels.
+pub const DASH_W: u32 = 404;
 
 /// The type scale, in device pixels at 1x. Six steps about 8-12% apart:
 /// badges and units (micro), secondary labels (caption), list subtitles
@@ -511,6 +513,7 @@ pub mod glyph {
     pub const BLUETOOTH: &str = "\u{f293}";
     pub const VOLUME: &str = "\u{f028}";
     pub const VOLUME_MUTE: &str = "\u{f026}";
+    pub const MIC: &str = "\u{f130}";
     pub const SETTINGS: &str = "\u{f013}";
     pub const SEARCH: &str = "\u{f002}";
     pub const CLOSE: &str = "\u{f00d}";

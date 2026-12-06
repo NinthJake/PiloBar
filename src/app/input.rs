@@ -38,8 +38,10 @@ pub struct Input {
     pub pos: (f32, f32),
     pub hover: Option<Target>,
     pub pressed: Option<(Target, Rect, u32, (f32, f32))>,
-    /// The volume slider is dragged: updates follow motion, not clicks.
+    /// A slider is dragged: updates follow motion, not clicks.
     pub dragging_volume: bool,
+    pub dragging_mic: bool,
+    pub dragging_brightness: bool,
     /// The pointer is on the settings toplevel.
     pub settings: bool,
 }
@@ -57,6 +59,7 @@ impl AppState {
             Kind::Bar => &out.bar_hits,
             Kind::Overlay => &out.overlay_hits,
             Kind::Toasts => &out.toast_hits,
+            Kind::Dashboard => &out.dashboard_hits,
             Kind::Identify | Kind::Wall => &[],
         }
     }
@@ -91,6 +94,11 @@ impl AppState {
                         }
                     }
                     Kind::Toasts => self.update_toast_hover(),
+                    Kind::Dashboard => {
+                        if let Some(o) = self.outs.get_mut(idx) {
+                            o.dashboard.change = crate::app::Change::Full;
+                        }
+                    }
                     Kind::Identify | Kind::Wall => {}
                 }
             }
@@ -145,6 +153,9 @@ impl AppState {
             Kind::Toasts => {
                 self.update_toast_hover();
             }
+            Kind::Dashboard => {
+                self.hide_at = None;
+            }
             Kind::Identify => {
                 self.hide_at = None;
             }
@@ -168,9 +179,15 @@ impl AppState {
             self.input.active = None;
             self.input.hover = None;
             self.input.dragging_volume = false;
+            self.input.dragging_mic = false;
+            self.input.dragging_brightness = false;
         }
         match kind {
             Kind::Bar => self.schedule_hide(),
+            Kind::Dashboard => {
+                // The pointer left the sidebar: treat it like leaving a panel.
+                self.schedule_hide();
+            }
             Kind::Overlay => {
                 // Moving from the panel to the bar is normal; only schedule
                 // hiding when the pointer is really gone.
@@ -205,6 +222,23 @@ impl AppState {
                 self.dirty_all();
             }
         }
+        if self.input.dragging_mic {
+            if let Some((Target::MicSlider, rect, _, _)) = self.input.pressed {
+                let v = ((x as f32 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                self.model.audio.mic_volume = v;
+                services::request_mic_volume(v, &self.services);
+                self.dirty_all();
+            }
+        }
+        if self.input.dragging_brightness {
+            if let Some((Target::DashBright, rect, _, _)) = self.input.pressed {
+                let p = (((x as f32 - rect.x as f32) / rect.w.max(1) as f32) * 100.0)
+                    .clamp(0.0, 100.0) as u32;
+                self.model.brightness.percent = p;
+                services::brightness_set(&self.services, p, false);
+                self.dirty_all();
+            }
+        }
         self.update_hover();
     }
 
@@ -224,11 +258,28 @@ impl AppState {
         if let Some(hit) = self.active_hit() {
             self.input.pressed = Some((hit.target.clone(), hit.rect, button, self.input.pos));
             self.input.dragging_volume = matches!(hit.target, Target::VolSlider);
+            self.input.dragging_mic = matches!(hit.target, Target::MicSlider);
+            self.input.dragging_brightness = matches!(hit.target, Target::DashBright);
             if self.input.dragging_volume {
                 let v = ((self.input.pos.0 - hit.rect.x as f32) / hit.rect.w.max(1) as f32)
                     .clamp(0.0, 1.0);
                 self.model.audio.volume = v;
                 services::request_volume(v, &self.services);
+                self.dirty_all();
+            }
+            if self.input.dragging_mic {
+                let v = ((self.input.pos.0 - hit.rect.x as f32) / hit.rect.w.max(1) as f32)
+                    .clamp(0.0, 1.0);
+                self.model.audio.mic_volume = v;
+                services::request_mic_volume(v, &self.services);
+                self.dirty_all();
+            }
+            if self.input.dragging_brightness {
+                let p = (((self.input.pos.0 - hit.rect.x as f32) / hit.rect.w.max(1) as f32)
+                    * 100.0)
+                    .clamp(0.0, 100.0) as u32;
+                self.model.brightness.percent = p;
+                services::brightness_set(&self.services, p, false);
                 self.dirty_all();
             }
         } else {
@@ -247,6 +298,8 @@ impl AppState {
         let released = self.active_hit();
         let pressed = self.input.pressed.take();
         self.input.dragging_volume = false;
+        self.input.dragging_mic = false;
+        self.input.dragging_brightness = false;
         if let (Some((target, rect, button, _)), Some(hit)) = (pressed, released) {
             if hit.target == target {
                 self.click(target, rect, button);
@@ -265,6 +318,17 @@ impl AppState {
         }
         if self.model.panel == Some(Panel::Workspaces) {
             self.ws_nav(if up { -1 } else { 1 });
+            return;
+        }
+        if self.input.hover == Some(Target::DashHistory) {
+            let n = self.model.dashboard.history.len();
+            if n > 0 {
+                let cur = self.model.dashboard.history_scroll as i32;
+                let step = if up { -1 } else { 1 };
+                self.model.dashboard.history_scroll =
+                    (cur + step).clamp(0, (n - 1) as i32) as usize;
+                self.dirty_all();
+            }
             return;
         }
         match self.input.hover.clone() {
@@ -379,6 +443,19 @@ impl AppState {
     pub fn click(&mut self, target: Target, rect: Rect, button: u32) {
         let idx = self.focused_output();
         const BTN_RIGHT: u32 = 0x111;
+        // A click on the bar while the dashboard is open dismisses it (the
+        // window/desktop click path is caught by the focus change instead).
+        let on_bar = self
+            .input
+            .active
+            .is_some_and(|(_, k)| k == crate::app::surface::Kind::Bar);
+        if on_bar
+            && self.model.panel == Some(Panel::Dashboard)
+            && !self.panel_closing
+            && !matches!(target, Target::Network | Target::Sound)
+        {
+            self.close_panel();
+        }
         if button == BTN_RIGHT {
             match target {
                 Target::Taskbar(g) => {
@@ -453,13 +530,17 @@ impl AppState {
                 let anchor = Some(self.anchor_for(rect));
                 self.toggle_panel(Panel::Calendar, idx, anchor);
             }
-            Target::Network => {
-                let anchor = Some(self.anchor_for(rect));
-                self.toggle_panel(Panel::Network, idx, anchor);
-            }
-            Target::Sound => {
-                let anchor = Some(self.anchor_for(rect));
-                self.toggle_panel(Panel::Sound, idx, anchor);
+            // The two bar icons open the shared control dashboard; the old
+            // network/sound popups remain reachable through IPC.
+            Target::Network | Target::Sound => {
+                if self.model.panel == Some(Panel::Dashboard)
+                    && self.model.panel_out == idx
+                    && !self.panel_closing
+                {
+                    self.close_panel();
+                } else {
+                    self.toggle_panel(Panel::Dashboard, idx, None);
+                }
             }
             Target::Settings => self.open_settings(),
             Target::ClosePanel => self.close_panel(),
@@ -535,6 +616,26 @@ impl AppState {
                 self.dirty_all();
             }
             Target::VolSlider => {}
+            Target::MicMute => {
+                services::toggle_mic_mute(&self.services);
+                self.model.audio.mic_muted = !self.model.audio.mic_muted;
+                self.dirty_all();
+            }
+            Target::MicSlider => {}
+            Target::DashWifi => {
+                self.model.dashboard.wifi_open = !self.model.dashboard.wifi_open;
+                self.dirty_all();
+            }
+            Target::DashBt => {
+                self.model.dashboard.bt_open = !self.model.dashboard.bt_open;
+                self.dirty_all();
+            }
+            Target::DashBright => {
+                // The drag moved it; a click without motion writes the value
+                // it landed on, on release.
+                services::brightness_set(&self.services, self.model.brightness.percent, true);
+            }
+            Target::DashHistory => {}
             Target::VolSink(i) => {
                 if let Some(s) = self.model.audio.sinks.get(i).cloned() {
                     self.model.audio.sink = s.name.clone();
