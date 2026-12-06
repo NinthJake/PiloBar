@@ -94,9 +94,6 @@ pub struct AppState {
     pub panel_closing: bool,
 
     pub toast_out: usize,
-    /// The compositor's focused window when the dashboard opened: a different
-    /// focus means the user clicked outside the sidebar, which dismisses it.
-    pub dash_focus: Option<String>,
     pub identify_until: Option<Instant>,
     pub icons: crate::bar::icons::IconStore,
     pub launcher: crate::bar::launcher_data::LauncherData,
@@ -155,7 +152,6 @@ impl AppState {
             panel_t: Tween::eased(1.0, config::DUR_MED, Ease::OutBack),
             panel_closing: false,
             toast_out: 0,
-            dash_focus: None,
             identify_until: None,
             icons: crate::bar::icons::IconStore::new(),
             launcher,
@@ -337,16 +333,10 @@ impl AppState {
                     }
                 }
             }
-            // The dashboard is a layer surface, so a click outside it lands
-            // on a window and changes the compositor's focus. That is the
-            // outside-click dismissal; layer-shell cannot see those clicks
-            // itself. The baseline is taken when the sidebar opens.
-            if self.model.panel == Some(Panel::Dashboard)
-                && !self.panel_closing
-                && self.dash_focus != self.model.comp.active
-            {
-                self.close_panel();
-            }
+            // The dashboard is NOT dismissed here. The overlay backdrop owns
+            // outside clicks (and the bar icon toggles it); closing on a
+            // compositor focus change made the panel vanish when focus moved
+            // without a click (a notification, a tool, a window closing).
             self.dirty_all();
             self.refresh_launcher_icons();
         }
@@ -1109,11 +1099,6 @@ impl AppState {
                 .map(|g| g.key)
                 .collect();
         }
-        self.dash_focus = if panel == Panel::Dashboard {
-            self.model.comp.active.clone()
-        } else {
-            None
-        };
         if panel == Panel::Dashboard {
             // Start the history at the newest entry and read the brightness
             // of the monitor this sidebar was invoked from.
@@ -1143,7 +1128,6 @@ impl AppState {
             return;
         }
         self.model.power_confirm = None;
-        self.dash_focus = None;
         if self.model.panel == Some(Panel::Dashboard) {
             services::bt_scan_stop(&self.services);
             self.model.dashboard.wifi_edit = None;

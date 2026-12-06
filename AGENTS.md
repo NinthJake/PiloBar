@@ -120,7 +120,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `panels::build` gives `Panel::Dashboard` a full-screen transparent
   `ClosePanel` scene on the overlay beneath it. While open, a click outside
   closes the dashboard instead of reaching the window (same as other panels).
-  The sidebar's own input region is the visible strip, which slides.
+  The sidebar's own input region is the visible strip, which slides. Focus is
+  deliberately not a close trigger: `sync_comp` used to compare the active
+  window against the one at open, which made the panel vanish when a
+  notification or tool took focus without a click (T18 removed it).
 - **The Wi-Fi passphrase never goes in argv.** iwctl only prompts for it on
   a TTY, so `net_connect` runs `script -qec "iwctl station <dev> connect
   <ssid>" /dev/null` (a pty) and writes the passphrase on stdin; no
