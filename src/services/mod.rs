@@ -1053,11 +1053,21 @@ pub fn net_connect(shared: &Arc<Shared>, ssid: String, passphrase: Option<String
                 // stdin, never in argv: no `--passphrase` here.
                 Some(p) => {
                     let command = iwd_connect_command(&dev, &ssid);
-                    output_with_stdin(
-                        "script",
-                        &["-qec", command.as_str(), "/dev/null"],
-                        &format!("{p}\n"),
-                    )
+                    // `script` is the pty that makes iwctl's prompt
+                    // answerable without putting the passphrase in argv. If
+                    // it is missing, say so instead of "check the password".
+                    if Command::new("script").arg("--version").output().is_err() {
+                        (
+                            false,
+                            "The 'script' utility is missing, so the Wi-Fi passphrase cannot be entered safely".into(),
+                        )
+                    } else {
+                        output_with_stdin(
+                            "script",
+                            &["-qec", command.as_str(), "/dev/null"],
+                            &format!("{p}\n"),
+                        )
+                    }
                 }
                 None => output_of("iwctl", &["station", &dev, "connect", &ssid]),
             }
@@ -1095,7 +1105,10 @@ pub fn net_connect(shared: &Arc<Shared>, ssid: String, passphrase: Option<String
                     detail
                         .lines()
                         .map(str::trim)
-                        .find(|l| !l.is_empty())
+                        // `script` echoes the typed passphrase on the first
+                        // line; the scrub turned it into ***, which is not a
+                        // useful reason.
+                        .find(|l| !l.is_empty() && !l.contains("***"))
                         .unwrap_or("Could not connect; check the password.")
                         .to_string()
                 };
