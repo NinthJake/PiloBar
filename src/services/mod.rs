@@ -42,6 +42,9 @@ pub struct Shared {
     pub pending_volume: Mutex<Option<(f32, Instant)>>,
     pub pending_mic: Mutex<Option<(f32, Instant)>>,
     pub pending_brightness: Mutex<Option<BrightnessCmd>>,
+    /// The services wake pipe's write end, duplicated for the DDC thread so
+    /// its slow reads can wake the UI without touching the worker loop.
+    pub brightness_wake: OwnedFd,
     pub fast_net: AtomicBool,
     pub fast_audio: AtomicBool,
     pub fast_bt: AtomicBool,
@@ -73,22 +76,29 @@ fn wake_pipe() -> (OwnedFd, OwnedFd) {
     }
 }
 
-fn notify(wake: &mut OwnedFd) {
+fn notify(wake: &OwnedFd) {
     let _ = unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr() as *const _, 1) };
 }
 
+fn duplicate(fd: &OwnedFd) -> OwnedFd {
+    let raw = unsafe { libc::dup(fd.as_raw_fd()) };
+    assert!(raw >= 0, "dup failed");
+    unsafe { OwnedFd::from_raw_fd(raw) }
+}
+
 pub fn start() -> Worker {
+    let (read, mut write) = wake_pipe();
+    let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared {
         state: Mutex::new(Snapshot::default()),
         pending_volume: Mutex::new(None),
         pending_mic: Mutex::new(None),
         pending_brightness: Mutex::new(None),
+        brightness_wake: duplicate(&write),
         fast_net: AtomicBool::new(false),
         fast_audio: AtomicBool::new(false),
         fast_bt: AtomicBool::new(false),
     });
-    let (read, mut write) = wake_pipe();
-    let stop = Arc::new(AtomicBool::new(false));
 
     // Prime synchronously so the first frame shows real values.
     {
@@ -108,6 +118,15 @@ pub fn start() -> Worker {
         .name("services".into())
         .spawn(move || worker_loop(sh, &mut write, sp))
         .expect("services thread");
+
+    // DDC/CI has its own thread: a read is ~650 ms and a detect+read two
+    // processes, and neither may hold up the audio/network worker.
+    let sh = shared.clone();
+    let sp = stop.clone();
+    std::thread::Builder::new()
+        .name("brightness".into())
+        .spawn(move || brightness_loop(sh, sp))
+        .expect("brightness thread");
 
     Worker {
         shared,
@@ -192,45 +211,6 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
             }
         }
 
-        // Brightness: reads and writes are slow (a ddcutil read is ~650 ms),
-        // so they run here, never on the frame thread. Slider writes are
-        // coalesced and only sent once the drag has been quiet for 150 ms.
-        let bright_cmd = shared.pending_brightness.lock().ok().and_then(|mut p| {
-            let ready = match p.as_ref() {
-                Some(BrightnessCmd::Refresh(_)) => true,
-                Some(BrightnessCmd::Set { force, at, .. }) => {
-                    *force || at.elapsed() >= Duration::from_millis(150)
-                }
-                None => false,
-            };
-            if ready {
-                p.take()
-            } else {
-                None
-            }
-        });
-        if let Some(cmd) = bright_cmd {
-            let changed = match cmd {
-                BrightnessCmd::Refresh(connector) => {
-                    let next = read_brightness(&connector);
-                    if let Ok(mut s) = shared.state.lock() {
-                        if s.brightness != next {
-                            s.brightness = next;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                }
-                BrightnessCmd::Set { percent, .. } => write_brightness(&shared, percent),
-            };
-            if changed {
-                notify(wake);
-            }
-        }
-
         let fast_net = shared.fast_net.load(Ordering::Relaxed);
         let net_every = if fast_net { 2 } else { 15 };
         if last_net.elapsed() >= Duration::from_secs(net_every) {
@@ -268,6 +248,58 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
             notify(wake);
         }
         let _ = last_vol_set;
+    }
+}
+
+/// The DDC/CI thread. Reads and writes block for hundreds of milliseconds
+/// (detect + getvcp together can be ~1.4 s), so they never share the audio
+/// and network worker. Slider writes are coalesced and only sent once the
+/// drag has been quiet for 150 ms; a release forces them immediately.
+fn brightness_loop(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let cmd = shared.pending_brightness.lock().ok().and_then(|mut p| {
+            let ready = match p.as_ref() {
+                Some(BrightnessCmd::Refresh(_)) => true,
+                Some(BrightnessCmd::Set { force, at, .. }) => {
+                    *force || at.elapsed() >= Duration::from_millis(150)
+                }
+                None => false,
+            };
+            if ready {
+                p.take()
+            } else {
+                None
+            }
+        });
+        let Some(cmd) = cmd else { continue };
+        let changed = match cmd {
+            BrightnessCmd::Refresh(connector) => {
+                let prior = shared
+                    .state
+                    .lock()
+                    .map(|s| s.brightness.clone())
+                    .unwrap_or_default();
+                let next = read_brightness(&connector, &prior);
+                if let Ok(mut s) = shared.state.lock() {
+                    if s.brightness != next {
+                        s.brightness = next;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            BrightnessCmd::Set { percent, .. } => write_brightness(&shared, percent),
+        };
+        if changed {
+            notify(&shared.brightness_wake);
+        }
     }
 }
 
@@ -474,7 +506,7 @@ fn set_mic_volume(v: f32) {
         .arg("get-volume")
         .arg("@DEFAULT_AUDIO_SOURCE@")
         .output()
-        .is_ok()
+        .is_ok_and(|o| o.status.success())
     {
         let _ = Command::new("wpctl")
             .args(["set-volume", "@DEFAULT_AUDIO_SOURCE@", &format!("{pct}%")])
@@ -530,31 +562,49 @@ pub fn toggle_mic_mute(shared: &Shared) {
 
 // ---------------------------------------------------------- brightness --
 
-/// Read one display's brightness for the dashboard. Runs `ddcutil detect` and
-/// then `getvcp`; the worker thread absorbs the ~650 ms.
-fn read_brightness(connector: &str) -> BrightnessState {
+/// Read one display's brightness for the dashboard. Runs `ddcutil detect` (or
+/// the cached display number) and then `getvcp`; the DDC thread absorbs the
+/// ~650 ms.
+fn read_brightness(connector: &str, prior: &BrightnessState) -> BrightnessState {
     let mut st = BrightnessState {
         connector: connector.to_string(),
         ready: true,
         ..BrightnessState::default()
     };
-    let Some(detect) = run("ddcutil", &["detect"]) else {
-        st.hint = "ddcutil is not available".into();
-        return st;
-    };
-    let Some(display) = brightness::parse_detect(&detect, connector) else {
+    // The display number is stable while the connector is: re-detecting on
+    // every open costs a second `ddcutil` process for nothing.
+    let cached = (prior.connector == connector && prior.display != 0).then_some(prior.display);
+    let mut display = cached;
+    if display.is_none() {
+        let Some(detect) = run("ddcutil", &["detect"]) else {
+            st.hint = "ddcutil is not available".into();
+            return st;
+        };
+        display = brightness::parse_detect(&detect, connector);
+    }
+    let Some(display) = display else {
         st.hint = format!("no DDC/CI display for {connector}");
         return st;
     };
     st.display = display;
-    let Some(out) = run(
-        "ddcutil",
-        &["-d", &display.to_string(), "getvcp", "10", "--brief"],
-    ) else {
-        st.hint = "this display did not answer DDC/CI".into();
-        return st;
+    let read = |d: u32| {
+        run(
+            "ddcutil",
+            &["-d", &d.to_string(), "getvcp", "10", "--brief"],
+        )
+        .and_then(|out| brightness::parse_vcp(&out))
     };
-    let Some((raw, max)) = brightness::parse_vcp(&out) else {
+    let mut vcp = read(display);
+    if vcp.is_none() && cached.is_some() {
+        // A stale display number: detect once more before giving up.
+        if let Some(detect) = run("ddcutil", &["detect"]) {
+            if let Some(d) = brightness::parse_detect(&detect, connector) {
+                st.display = d;
+                vcp = read(d);
+            }
+        }
+    }
+    let Some((raw, max)) = vcp else {
         st.hint = "brightness is not supported on this display".into();
         return st;
     };

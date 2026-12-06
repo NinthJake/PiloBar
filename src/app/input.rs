@@ -323,10 +323,11 @@ impl AppState {
         if self.input.hover == Some(Target::DashHistory) {
             let n = self.model.dashboard.history.len();
             if n > 0 {
+                let rows = self.model.dashboard.history_rows.get().max(1);
+                let max = n.saturating_sub(rows) as i32;
                 let cur = self.model.dashboard.history_scroll as i32;
                 let step = if up { -1 } else { 1 };
-                self.model.dashboard.history_scroll =
-                    (cur + step).clamp(0, (n - 1) as i32) as usize;
+                self.model.dashboard.history_scroll = (cur + step).clamp(0, max) as usize;
                 self.dirty_all();
             }
             return;

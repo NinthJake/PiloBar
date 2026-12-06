@@ -65,6 +65,13 @@ bind = SUPER, Escape, exec, pilo close
   workspace as a card with its windows; the choice moves to the invoking
   monitor and is focused there).
   Panels open under the widget that opened them, or centered from IPC.
+- A right-edge control dashboard (`pilo toggle dashboard`, and the bar's
+  network/sound icons): expandable Wi-Fi/Bluetooth headers, volume and
+  microphone sliders with mute, a ddcutil brightness slider for the monitor
+  it was opened on (read off the frame loop), and a notification history
+  persisted across restarts. It slides in on its own layer surface and steps
+  its exclusive zone with the animation, so Hyprland pushes tiled windows
+  aside instead of snapping them once at the end.
 - A native notification daemon owning `org.freedesktop.Notifications`, with
   up to four toasts, icons, body wrap, action chips, default action, dismiss,
   timeout/pause-on-hover, and `NotificationClosed`/`ActionInvoked` signals.
@@ -77,7 +84,8 @@ bind = SUPER, Escape, exec, pilo close
   `$XDG_STATE_HOME/pilo/wallpaper.json`;
   `pilo wallpaper picker|next|prev|set|auto|interval|dir|status` drives it. hyprpaper
   is no longer needed.
-- Control socket and client: `pilo toggle|open|close|volume|brightness|bar|workspace|wallpaper|power|quit|status`.
+- Control socket and client: `pilo toggle|open|close|volume|brightness|bar|workspace|wallpaper|power|quit|status`
+  (`pilo toggle dashboard` opens the sidebar; network and sound stay available as panels).
   Hyprland starts `~/.local/bin/pilo`; its exec PATH does not include
   `~/.local/bin`, so the config spells the path out.
 - A native settings window (`pilo toggle settings`, or the bar's gear) with
@@ -105,8 +113,8 @@ src/
   notifications.rs  D-Bus notification daemon
   app/          orchestration: surfaces, frame loop, input, IPC handling
   bar/          chrome silhouettes, widgets, icons, launcher data
-  panels/       calendar, network, sound, windows, launcher, workspaces, settings, toasts
-  services/     Hyprland IPC, network backends, audio, Bluetooth worker
+  panels/       calendar, network, sound, windows, launcher, workspaces, dashboard, settings, toasts
+  services/     Hyprland IPC, network backends, audio, Bluetooth, DDC brightness
   ui/           scene graph + builder DSL, CPU renderer, fonts, paths, animation
   wl/           Wayland dispatch, keyboard (xkbcommon), wl_shm buffers
 ```
@@ -135,6 +143,11 @@ compile-time.
 - Panels are full-screen overlay layer surfaces (not xdg-popups): the
   transparent backdrop receives outside clicks, and the card body is tagged so
   inside clicks never fall through.
+- The dashboard is the exception: it draws on its own fixed-width right-edge
+  `Kind::Dashboard` surface so its exclusive zone can be stepped per frame,
+  while the overlay underneath is only the click-outside backdrop. Its
+  notification history is `$XDG_STATE_HOME/pilo/notifications.json` (100
+  entries); DDC reads run on a dedicated thread.
 - The bar's partial redraw clears the damaged region first; the overlay is
   repainted in full so a moved/closed panel cannot leave pixels behind.
 - Wayland/hotplug: one `Out` per `wl_output`, kept in place when the global

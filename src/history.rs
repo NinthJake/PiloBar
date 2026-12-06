@@ -13,8 +13,8 @@ pub const CAP: usize = 100;
 
 /// Insert `entry` at the front, replacing an entry with the same notification
 /// id (a daemon `replaces` update) instead of showing the same notification
-/// twice. Returns true when the list changed.
-pub fn push(history: &mut Vec<NotifHistory>, entry: NotifHistory) -> bool {
+/// twice.
+pub fn push(history: &mut Vec<NotifHistory>, entry: NotifHistory) {
     if entry.id != 0 {
         if let Some(pos) = history.iter().position(|h| h.id == entry.id) {
             history.remove(pos);
@@ -22,7 +22,6 @@ pub fn push(history: &mut Vec<NotifHistory>, entry: NotifHistory) -> bool {
     }
     history.insert(0, entry);
     history.truncate(CAP);
-    true
 }
 
 /// "now", "3m", "2h", "5d", "3w" for the history rows.

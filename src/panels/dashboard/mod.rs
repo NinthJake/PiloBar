@@ -23,7 +23,12 @@ const PAD: u32 = 16;
 const GAP: u32 = 10;
 /// One notification row: app+time, summary, two body lines and padding.
 const NOTIF_ROW_H: u32 = 80;
-const MAX_NOTIF_ROWS: usize = 9;
+const NOTIF_GAP: u32 = 6;
+pub const MAX_NOTIF_ROWS: usize = 9;
+
+fn history_height(rows: usize) -> u32 {
+    rows as u32 * NOTIF_ROW_H + NOTIF_GAP * rows.saturating_sub(1) as u32
+}
 
 pub struct DashboardScene {
     pub items: Vec<Item>,
@@ -79,7 +84,10 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     let fixed_h = fixed.measure(&ctx).h;
     let top = PAD + fixed_h + GAP;
     let available = h.saturating_sub(top + PAD);
-    let rows = ((available / NOTIF_ROW_H) as usize).clamp(1, MAX_NOTIF_ROWS);
+    let rows =
+        (((available + NOTIF_GAP) / (NOTIF_ROW_H + NOTIF_GAP)) as usize).clamp(1, MAX_NOTIF_ROWS);
+    let list_h = history_height(rows);
+    app.model.dashboard.history_rows.set(rows);
 
     let card: Node = Frame::new(fixed)
         .size(w, h)
@@ -97,16 +105,12 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     let mut items = scene::layout(&card, Rect::new(0, 0, w, h), &app.fonts);
 
     let list = history_list(app, inner, rows);
-    let mut hist_items = scene::layout(
-        &list,
-        Rect::new(PAD, top, inner, rows as u32 * NOTIF_ROW_H),
-        &app.fonts,
-    );
+    let mut hist_items = scene::layout(&list, Rect::new(PAD, top, inner, list_h), &app.fonts);
     items.append(&mut hist_items);
     // The history viewport is the wheel target; a transparent rect on top of
     // the rows keeps every entry inside it hoverable.
     items.push(Item::Rect {
-        rect: Rect::new(PAD, top, inner, rows as u32 * NOTIF_ROW_H),
+        rect: Rect::new(PAD, top, inner, list_h),
         style: Default::default(),
         tag: Some(Target::DashHistory),
     });
@@ -382,7 +386,11 @@ fn brightness_section(app: &AppState, inner: u32) -> Node {
 fn history_list(app: &AppState, inner: u32, rows: usize) -> Node {
     let s = scheme();
     let hist = &app.model.dashboard.history;
-    let start = app.model.dashboard.history_scroll.min(hist.len());
+    let start = app
+        .model
+        .dashboard
+        .history_scroll
+        .min(hist.len().saturating_sub(rows));
     let now = crate::history::now_secs();
     let mut col = Column::new().gap(6);
     if hist.is_empty() {

@@ -225,6 +225,8 @@ impl AppState {
             };
             crate::history::push(&mut self.model.dashboard.history, entry);
             crate::history::save(&self.model.dashboard.history);
+            // Rasterize the history icon now, off the first dashboard frame.
+            let _ = self.icons.get(&icon, 26);
             let toast = crate::model::Toast {
                 id: r.id,
                 app: r.app,
@@ -532,6 +534,19 @@ impl AppState {
         let i = self.focused_output();
         if let Some(name) = self.outs.get(i).map(|o| o.name.clone()) {
             services::brightness_refresh(&self.services, &name);
+        }
+        // Decode the visible history icons once, so the first dashboard open
+        // does not stall on SVG/PNG rasterization.
+        for h in self
+            .model
+            .dashboard
+            .history
+            .iter()
+            .take(crate::panels::dashboard::MAX_NOTIF_ROWS)
+        {
+            if !h.icon.is_empty() {
+                let _ = self.icons.get(&h.icon, 26);
+            }
         }
     }
 
