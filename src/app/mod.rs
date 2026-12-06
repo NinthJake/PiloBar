@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod input;
+pub mod outs;
 pub mod render;
 pub mod surface;
 pub mod wallpaper;
@@ -351,7 +352,49 @@ impl AppState {
         }
     }
 
+    /// A snapshot of the slots as the pure identity rules see them.
+    fn slot_view(&self) -> Vec<outs::Slot> {
+        self.outs
+            .iter()
+            .map(|o| outs::Slot {
+                connected: o.connected,
+                name: o.name.clone(),
+                layers: o.bar.surface.is_some(),
+            })
+            .collect()
+    }
+
+    /// The compositor can announce one physical output twice (a boot-time
+    /// re-enumeration): both globals get a slot before either name is known.
+    /// Now that `idx` has a name, disconnect any other connected slot claiming
+    /// the same monitor, so exactly one slot draws a bar and a wallpaper.
+    /// Returns true when `idx` itself was the duplicate and is gone.
+    fn resolve_duplicate_output(&mut self, idx: usize) -> bool {
+        loop {
+            let Some(drop) = outs::duplicate_to_drop(&self.slot_view(), idx) else {
+                return false;
+            };
+            if drop == idx {
+                self.drop_output(idx);
+                return true;
+            }
+            // The discarded slot is normally the empty duplicate. If it had
+            // already picked a picture for the name, the surviving output
+            // keeps it rather than the wallpaper vanishing with the slot.
+            if self.outs[idx].wall_state.shown.is_none() && self.outs[idx].wall_state.want.is_none()
+            {
+                self.outs[idx].wall_state = std::mem::take(&mut self.outs[drop].wall_state);
+            }
+            self.drop_output(drop);
+        }
+    }
+
     pub fn on_output_named(&mut self, idx: usize) {
+        if self.resolve_duplicate_output(idx) {
+            // A second global named the same monitor: this slot is gone and
+            // must not become the toast output or a panel anchor.
+            return;
+        }
         let name = self
             .outs
             .get(idx)
@@ -522,6 +565,11 @@ impl AppState {
         if out.name.is_empty() {
             // wl_output < 4 has no name; keep the output addressable.
             out.name = format!("output-{}", idx + 1);
+        }
+        // Safety net for a duplicate whose name arrived out of order: never
+        // build a second layer set for a monitor another slot already serves.
+        if self.resolve_duplicate_output(idx) {
+            return;
         }
         self.create_layers(idx, qh);
         // The wallpaper is picked when the wall surface's first Configure
