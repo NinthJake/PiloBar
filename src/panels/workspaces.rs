@@ -1,0 +1,363 @@
+//! The workspace switcher: every non-empty Hyprland workspace as a card, with
+//! its windows; selecting a card moves that workspace to the monitor the panel
+//! was opened on and focuses it there.
+
+use crate::app::AppState;
+use crate::config::{self, alpha, scheme};
+use crate::model::{Target, WsCard, WsWindow};
+use crate::panels::{elide, header};
+use crate::services::compositor::CompState;
+use crate::ui::render::font::Family;
+use crate::ui::scene::{Align, Column, Frame, ImageNode, Node, Row, TextNode};
+
+/// Card grid: two 290 px cards plus the 10 px gap fit the 600 px inner width.
+pub const CARD_W: u32 = 290;
+pub const CARD_H: u32 = 150;
+const CARD_GAP: u32 = 10;
+const COLUMNS: usize = 2;
+const WINDOW_LINES: usize = 3;
+
+/// The switcher's model: normal non-empty workspaces ordered by id. The
+/// workspace currently on `monitor` is flagged; its monitor name is compared
+/// exactly as Hyprland reports it.
+pub fn cards(comp: &CompState, monitor: &str) -> Vec<WsCard> {
+    let mut cards: Vec<WsCard> = comp
+        .workspaces
+        .iter()
+        .filter(|w| {
+            // Normal workspaces only (special ones have `type: special` and
+            // live under a `special:` name), and an empty workspace should not
+            // take a card.
+            !w.special && w.windows > 0
+        })
+        .map(|w| {
+            let mut windows: Vec<WsWindow> = comp
+                .clients
+                .iter()
+                .filter(|c| c.workspace == w.id && c.mapped && !c.hidden)
+                .map(|c| WsWindow {
+                    class: c.app_name().to_string(),
+                    title: if c.title.is_empty() {
+                        c.app_name().to_string()
+                    } else {
+                        c.title.clone()
+                    },
+                })
+                .collect();
+            windows.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+            WsCard {
+                id: w.id,
+                monitor: w.monitor.clone(),
+                windows,
+                count: w.windows,
+                current: w.monitor == monitor && w.active,
+            }
+        })
+        .collect();
+    cards.sort_by_key(|c| c.id);
+    cards
+}
+
+/// Move the selection by `delta`, wrapping at both ends (the launcher and the
+/// wallpaper picker wrap too).
+pub fn step(sel: usize, delta: isize, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    (sel as isize + delta).rem_euclid(n as isize) as usize
+}
+
+fn window_icon(app: &AppState, w: &WsWindow) -> Node {
+    let icon = app
+        .model
+        .app_for_class(&w.class)
+        .and_then(|ai| app.model.apps.get(ai))
+        .and_then(|a| app.icons.get(&a.icon, 16))
+        .or_else(|| app.icons.get(&w.class, 16));
+    match icon {
+        Some(px) => ImageNode::new(px).size(16).radius(4.0).into(),
+        None => {
+            let letter = w
+                .class
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            Frame::new(
+                TextNode::new(letter)
+                    .size(config::FONT_MICRO)
+                    .family(Family::Mono)
+                    .color(scheme().fg)
+                    .halign(crate::ui::scene::HAlign::Center),
+            )
+            .size(16, 16)
+            .radius(4.0)
+            .bg(alpha(scheme().steel, 0.22))
+            .into()
+        }
+    }
+}
+
+fn card(app: &AppState, c: &WsCard, selected: bool, idx: usize) -> Node {
+    let s = scheme();
+    let hov = app.input.hover.as_ref() == Some(&Target::WsSelect(idx));
+    let border = if selected {
+        alpha(s.teal, 1.0)
+    } else if hov {
+        alpha(s.steel, 0.9)
+    } else {
+        alpha(s.line, 0.85)
+    };
+    let bg = if selected {
+        alpha(s.teal, 0.10)
+    } else if hov {
+        alpha(s.steel, 0.12)
+    } else {
+        alpha(s.line, 0.10)
+    };
+
+    let count = if c.count == 1 {
+        "1 window".to_string()
+    } else {
+        format!("{} windows", c.count)
+    };
+    let mut top = Row::new()
+        .gap(8)
+        .align(Align::Center)
+        .child(
+            TextNode::new(c.id.to_string())
+                .size(30.0)
+                .family(Family::Mono)
+                .color(if c.current || selected { s.teal } else { s.fg }),
+        )
+        .child(
+            TextNode::new(count)
+                .size(config::FONT_MICRO)
+                .family(Family::Sans)
+                .color(s.muted),
+        )
+        .spacer();
+    if c.current {
+        top = top.child(
+            TextNode::new("current")
+                .size(config::FONT_MICRO)
+                .family(Family::Sans)
+                .color(s.teal),
+        );
+    }
+
+    let title_w = CARD_W - 24 - 16 - 6;
+    let mut body = Column::new().gap(2).child(top);
+    for w in c.windows.iter().take(WINDOW_LINES) {
+        body = body.child(
+            Row::new()
+                .gap(6)
+                .align(Align::Center)
+                .child(window_icon(app, w))
+                .child(
+                    TextNode::new(elide(
+                        Family::Sans,
+                        &w.title,
+                        title_w,
+                        &app.fonts,
+                        config::FONT_MICRO,
+                    ))
+                    .size(config::FONT_MICRO)
+                    .family(Family::Sans)
+                    .color(s.fg),
+                ),
+        );
+    }
+    if c.count > WINDOW_LINES {
+        body = body.child(
+            TextNode::new(format!("+{} more", c.count - WINDOW_LINES))
+                .size(config::FONT_MICRO)
+                .family(Family::Sans)
+                .color(s.muted),
+        );
+    }
+
+    Frame::new(body)
+        .size(CARD_W, CARD_H)
+        .pad(12)
+        .radius(10.0)
+        .bg(bg)
+        .border(if selected { 1.5 } else { 1.0 }, border)
+        .tag(Target::WsSelect(idx))
+        .into()
+}
+
+pub fn build(app: &AppState, _inner: u32) -> Node {
+    let s = scheme();
+    let cards = &app.model.ws_cards;
+    let sel = app.model.ws_sel.min(cards.len().saturating_sub(1));
+    let mut col = Column::new()
+        .gap(8)
+        .align(Align::Stretch)
+        .child(header("Workspaces"));
+    if cards.is_empty() {
+        col = col.child(
+            TextNode::new("No open windows")
+                .size(config::FONT_SMALL)
+                .family(Family::Sans)
+                .color(s.muted),
+        );
+    }
+    for (ci, chunk) in cards.chunks(COLUMNS).enumerate() {
+        let base = ci * COLUMNS;
+        let mut row = Row::new().gap(CARD_GAP);
+        for (j, c) in chunk.iter().enumerate() {
+            let idx = base + j;
+            row = row.child(card(app, c, idx == sel, idx));
+        }
+        col = col.child(row);
+    }
+    col = col.child(
+        TextNode::new("← → select · Enter moves it here and focuses · Esc close")
+            .size(config::FONT_MICRO)
+            .family(Family::Sans)
+            .color(s.muted),
+    );
+    col.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::compositor::{Client, Workspace};
+
+    fn ws(id: i32, name: &str, monitor: &str, windows: usize) -> Workspace {
+        Workspace {
+            id,
+            name: name.into(),
+            monitor: monitor.into(),
+            active: false,
+            urgent: false,
+            windows,
+            special: name.starts_with("special"),
+        }
+    }
+
+    fn client(class: &str, title: &str, workspace: i32) -> Client {
+        Client {
+            class: class.into(),
+            title: title.into(),
+            workspace,
+            mapped: true,
+            ..Client::default()
+        }
+    }
+
+    fn state(workspaces: Vec<Workspace>, clients: Vec<Client>) -> CompState {
+        CompState {
+            workspaces,
+            clients,
+            ..CompState::default()
+        }
+    }
+
+    #[test]
+    fn only_non_empty_normal_workspaces_get_cards() {
+        let comp = state(
+            vec![
+                ws(1, "1", "DP-1", 2),
+                ws(2, "2", "DP-1", 0),
+                ws(3, "3", "DP-2", 1),
+                ws(-99, "special:magic", "DP-1", 4),
+            ],
+            vec![
+                client("foot", "shell", 1),
+                client("firefox", "news", 1),
+                client("steam", "game", 3),
+            ],
+        );
+        let cards = cards(&comp, "DP-1");
+        assert_eq!(
+            cards.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [1, 3],
+            "empty and special workspaces are left out, order is by id"
+        );
+        assert_eq!(cards[0].windows.len(), 2);
+        assert_eq!(cards[0].count, 2);
+        assert_eq!(
+            cards[0].windows[0].title, "news",
+            "windows are title-sorted"
+        );
+        assert_eq!(cards[1].windows[0].class, "steam");
+    }
+
+    #[test]
+    fn the_workspace_on_the_invoking_monitor_is_marked() {
+        let mut shown = ws(1, "1", "DP-1", 1);
+        shown.active = true;
+        let mut hidden_here = ws(5, "5", "DP-1", 1);
+        hidden_here.active = false;
+        let comp = state(
+            vec![
+                shown,
+                ws(2, "2", "HDMI-A-1", 1),
+                ws(3, "3", "DP-2", 1),
+                hidden_here,
+            ],
+            vec![
+                client("foot", "a", 1),
+                client("foot", "b", 2),
+                client("foot", "c", 3),
+                client("foot", "d", 5),
+            ],
+        );
+        let on_dp1 = cards(&comp, "DP-1");
+        assert!(
+            on_dp1.iter().find(|c| c.id == 1).unwrap().current,
+            "the active workspace on the invoking monitor is the current one"
+        );
+        assert!(
+            !on_dp1.iter().find(|c| c.id == 5).unwrap().current,
+            "a hidden workspace on the same monitor is not current"
+        );
+        assert_eq!(
+            on_dp1.iter().filter(|c| c.current).count(),
+            1,
+            "only one workspace is shown on a monitor"
+        );
+        assert!(cards(&comp, "DP-9").iter().all(|c| !c.current));
+    }
+
+    #[test]
+    fn selection_wraps_at_both_ends() {
+        assert_eq!(step(0, -1, 3), 2);
+        assert_eq!(step(2, 1, 3), 0);
+        assert_eq!(step(1, 1, 3), 2);
+        assert_eq!(step(1, -1, 3), 0);
+        assert_eq!(step(0, 0, 3), 0);
+        assert_eq!(step(0, 1, 0), 0, "an empty switcher selects nothing");
+    }
+
+    #[test]
+    fn named_workspaces_are_normal_workspaces() {
+        // Hyprland gives named workspaces negative ids; they are still normal
+        // workspaces and belong in the switcher.
+        let comp = state(
+            vec![ws(-3, "code", "DP-1", 1)],
+            vec![client("foot", "editor", -3)],
+        );
+        let cards = cards(&comp, "DP-1");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, -3);
+        assert_eq!(cards[0].windows[0].title, "editor");
+    }
+
+    #[test]
+    fn hidden_windows_are_not_listed_but_still_counted() {
+        let mut hidden = client("discord", "secret", 1);
+        hidden.hidden = true;
+        let comp = state(
+            vec![ws(1, "1", "DP-1", 2)],
+            vec![client("foot", "shell", 1), hidden],
+        );
+        let cards = cards(&comp, "DP-1");
+        assert_eq!(cards[0].windows.len(), 1);
+        assert_eq!(cards[0].count, 2, "the card still says two windows");
+    }
+}

@@ -49,6 +49,8 @@ pub struct Workspace {
     pub active: bool,
     pub urgent: bool,
     pub windows: usize,
+    /// A special (scratchpad) workspace, which the switcher leaves out.
+    pub special: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -260,9 +262,11 @@ fn query(state: &Arc<Mutex<CompState>>) {
             .collect();
         for w in ws {
             let id = w["id"].as_i64().unwrap_or(0) as i32;
+            let name = w["name"].as_str().unwrap_or("").to_string();
             next.workspaces.push(Workspace {
+                special: w["type"].as_str() == Some("special") || name.starts_with("special"),
                 id,
-                name: w["name"].as_str().unwrap_or("").to_string(),
+                name,
                 monitor: w["monitor"].as_str().unwrap_or("").to_string(),
                 active: active_ids.contains(&id),
                 urgent: false,
@@ -325,6 +329,33 @@ pub fn dispatch(expr: String) {
 
 pub fn focus_workspace(id: i32) {
     dispatch(format!("hl.dsp.focus({{ workspace = {id} }})"));
+}
+
+/// Move a workspace to `monitor` and focus it there. The Lua
+/// `hl.dsp.workspace.move` dispatcher only moves; the focus dispatcher then
+/// raises the workspace (now on the target monitor).
+pub fn move_workspace_to_monitor(id: i32, monitor: &str) {
+    dispatch(format!(
+        "hl.dsp.workspace.move({{ workspace = {id}, monitor = {monitor:?} }})"
+    ));
+    focus_workspace(id);
+}
+
+/// Bring workspace `id` to `monitor`, send the workspace it replaces (`old`)
+/// back to `old_monitor`, and focus the selected one there. Hyprland's
+/// `workspace.move` does not swap on its own: without the second move the
+/// invoking monitor keeps both workspaces and the other monitor is left on a
+/// new empty one. Focusing the old workspace first makes it the visible one on
+/// its monitor; the last focus keeps the selection on the invoking screen.
+pub fn swap_workspace_into(id: i32, monitor: &str, old: i32, old_monitor: &str) {
+    dispatch(format!(
+        "hl.dsp.workspace.move({{ workspace = {id}, monitor = {monitor:?} }})"
+    ));
+    dispatch(format!(
+        "hl.dsp.workspace.move({{ workspace = {old}, monitor = {old_monitor:?} }})"
+    ));
+    focus_workspace(old);
+    focus_workspace(id);
 }
 
 pub fn focus_window(addr: &str) {

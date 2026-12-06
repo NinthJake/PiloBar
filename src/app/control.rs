@@ -32,6 +32,14 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
                     Err(e) => e,
                 };
             }
+            if panel == Panel::Workspaces {
+                if app.model.panel == Some(Panel::Workspaces) {
+                    app.close_panel();
+                } else {
+                    app.open_workspaces();
+                }
+                return "ok".into();
+            }
             let out = app.focused_output();
             if panel == Panel::Windows {
                 app.model.win_groups = app.model.task_groups().into_iter().map(|g| g.key).collect();
@@ -55,6 +63,10 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
                     Ok(()) => "ok".into(),
                     Err(e) => e,
                 };
+            }
+            if panel == Panel::Workspaces {
+                app.open_workspaces();
+                return "ok".into();
             }
             let out = app.focused_output();
             if panel == Panel::Windows {

@@ -40,6 +40,7 @@ Hyprland keybinds can call the built-in client:
 ```conf
 bind = SUPER, Space, exec, pilo toggle launcher
 bind = SUPER, C,     exec, pilo toggle calendar
+bind = SUPER, TAB,   exec, pilo toggle workspaces
 bind = SUPER, Escape, exec, pilo close
 ```
 
@@ -60,7 +61,9 @@ bind = SUPER, Escape, exec, pilo close
   window menu (right-click an app for its windows and Desktop Entry actions
   such as Firefox's private window or Steam's Library), app launcher (fuzzy
   search, keyboard, desktop entries, and a shutdown/reboot/sign-out/suspend
-  footer with confirmation).
+  footer with confirmation), and a workspace switcher (every non-empty
+  workspace as a card with its windows; the choice moves to the invoking
+  monitor and is focused there).
   Panels open under the widget that opened them, or centered from IPC.
 - A native notification daemon owning `org.freedesktop.Notifications`, with
   up to four toasts, icons, body wrap, action chips, default action, dismiss,
@@ -102,7 +105,7 @@ src/
   notifications.rs  D-Bus notification daemon
   app/          orchestration: surfaces, frame loop, input, IPC handling
   bar/          chrome silhouettes, widgets, icons, launcher data
-  panels/       calendar, network, sound, windows, launcher, settings, toasts
+  panels/       calendar, network, sound, windows, launcher, workspaces, settings, toasts
   services/     Hyprland IPC, network backends, audio, Bluetooth worker
   ui/           scene graph + builder DSL, CPU renderer, fonts, paths, animation
   wl/           Wayland dispatch, keyboard (xkbcommon), wl_shm buffers

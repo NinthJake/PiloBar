@@ -17,10 +17,17 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   spells the path out. The QML shell and pilo cannot both own
   `org.freedesktop.Notifications`; stop `qs -c pilo` before starting pilo for
   Rust toasts.
-- IPC: `pilo toggle <launcher|calendar|network|sound|windows|settings>`,
+- IPC: `pilo toggle <launcher|calendar|network|sound|windows|workspaces|settings>`,
   `pilo close`, `pilo volume up|down|set|mute|toggle-mute`,
   `pilo bar open|close|toggle`, `pilo workspace <id>`,
   `pilo wallpaper picker|next|prev|set|auto|interval|dir|status`, `pilo status`.
+- The workspace switcher (`Panel::Workspaces`, `src/panels/workspaces.rs`,
+  `pilo toggle workspaces`) snapshots every normal non-empty workspace at
+  open, ordered by id, and marks the one active on the compositor-focused
+  output. Selecting moves that workspace there and focuses it; the invoking
+  monitor's workspace is moved back so the two swap. Hyprland's Lua
+  `hl.dsp.workspace.move` only moves (and does not swap), so
+  `compositor::swap_workspace_into` issues move, move-back, focus, focus.
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared
