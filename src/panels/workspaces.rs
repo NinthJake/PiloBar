@@ -34,7 +34,7 @@ pub fn cards(comp: &CompState, monitor: &str) -> Vec<WsCard> {
             let mut windows: Vec<WsWindow> = comp
                 .clients
                 .iter()
-                .filter(|c| c.workspace == w.id && c.mapped && !c.hidden)
+                .filter(|c| w.holds(c) && c.mapped && !c.hidden)
                 .map(|c| WsWindow {
                     class: c.app_name().to_string(),
                     title: if c.title.is_empty() {
@@ -282,6 +282,18 @@ mod tests {
             class: class.into(),
             title: title.into(),
             workspace,
+            workspace_name: workspace.to_string(),
+            mapped: true,
+            ..Client::default()
+        }
+    }
+
+    fn named_client(class: &str, title: &str, workspace: &str) -> Client {
+        Client {
+            class: class.into(),
+            title: title.into(),
+            workspace: 0,
+            workspace_name: workspace.into(),
             mapped: true,
             ..Client::default()
         }
@@ -405,7 +417,7 @@ mod tests {
         // its name and a `name:` selector the dispatchers understand.
         let comp = state(
             vec![ws(0, "code", "DP-1", 1)],
-            vec![client("foot", "editor", 0)],
+            vec![named_client("foot", "editor", "code")],
         );
         let cards = cards(&comp, "DP-1");
         assert_eq!(cards.len(), 1);
@@ -418,6 +430,39 @@ mod tests {
             "2",
             "numbered workspaces keep their numeric selector"
         );
+    }
+
+    #[test]
+    fn two_named_workspaces_do_not_share_windows() {
+        // Both named workspaces read as id 0; their windows must follow the
+        // workspace name, not the id. A numbered workspace alongside keeps
+        // matching by id.
+        let comp = state(
+            vec![
+                ws(0, "alpha", "DP-1", 1),
+                ws(0, "beta", "DP-1", 1),
+                ws(3, "3", "HDMI-A-1", 1),
+            ],
+            vec![
+                named_client("foot", "in alpha", "alpha"),
+                named_client("firefox", "in beta", "beta"),
+                client("steam", "in three", 3),
+            ],
+        );
+        let cards = cards(&comp, "DP-1");
+        assert_eq!(cards.len(), 3);
+        let alpha = cards.iter().find(|c| c.name == "alpha").unwrap();
+        let beta = cards.iter().find(|c| c.name == "beta").unwrap();
+        let three = cards.iter().find(|c| c.id == 3).unwrap();
+        assert_eq!(alpha.windows.len(), 1);
+        assert_eq!(alpha.windows[0].title, "in alpha");
+        assert_eq!(alpha.count, 1);
+        assert_eq!(beta.windows.len(), 1);
+        assert_eq!(beta.windows[0].title, "in beta");
+        assert_eq!(beta.count, 1);
+        assert_eq!(three.windows.len(), 1);
+        assert_eq!(three.windows[0].title, "in three");
+        assert_eq!(three.count, 1);
     }
 
     #[test]
