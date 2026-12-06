@@ -332,6 +332,41 @@ impl AppState {
             }
             return;
         }
+        // The Wi-Fi/Bluetooth sections scroll their rows with the wheel.
+        let step = if up { -1 } else { 1 };
+        match self.input.hover {
+            Some(Target::DashWifiRow(_)) => {
+                let n = self
+                    .model
+                    .net
+                    .networks
+                    .iter()
+                    .filter(|n| !n.ssid.is_empty())
+                    .count();
+                let cur = self.model.dashboard.wifi_scroll as i32;
+                self.model.dashboard.wifi_scroll =
+                    (cur + step).clamp(0, n.saturating_sub(5) as i32) as usize;
+                self.dirty_all();
+                return;
+            }
+            Some(Target::DashBtPairedRow(_)) => {
+                let n = self.model.bt.devices.iter().filter(|d| d.paired).count();
+                let cur = self.model.dashboard.bt_pair_scroll as i32;
+                self.model.dashboard.bt_pair_scroll =
+                    (cur + step).clamp(0, n.saturating_sub(4) as i32) as usize;
+                self.dirty_all();
+                return;
+            }
+            Some(Target::DashBtNearbyRow(_)) => {
+                let n = self.model.bt.devices.iter().filter(|d| !d.paired).count();
+                let cur = self.model.dashboard.bt_near_scroll as i32;
+                self.model.dashboard.bt_near_scroll =
+                    (cur + step).clamp(0, n.saturating_sub(4) as i32) as usize;
+                self.dirty_all();
+                return;
+            }
+            _ => {}
+        }
         match self.input.hover.clone() {
             Some(Target::Sound) => {
                 let step = if up { 0.05 } else { -0.05 };
@@ -571,7 +606,7 @@ impl AppState {
                 self.dirty_all();
             }
             Target::NetDisconnect => {
-                services::net_disconnect();
+                services::net_disconnect(&self.services);
                 self.dirty_all();
             }
             Target::NetSsid(i) => {
@@ -584,7 +619,7 @@ impl AppState {
                     self.model.net_sel = Some(i);
                     self.model.net_pass.clear();
                 } else {
-                    services::net_connect(n.ssid, None);
+                    services::net_connect(&self.services, n.ssid, None);
                     self.model.net.busy = true;
                 }
                 self.dirty_all();
@@ -625,10 +660,19 @@ impl AppState {
             Target::MicSlider => {}
             Target::DashWifi => {
                 self.model.dashboard.wifi_open = !self.model.dashboard.wifi_open;
+                if !self.model.dashboard.wifi_open {
+                    self.model.dashboard.wifi_edit = None;
+                    self.model.dashboard.wifi_pass.clear();
+                }
                 self.dirty_all();
             }
             Target::DashBt => {
                 self.model.dashboard.bt_open = !self.model.dashboard.bt_open;
+                if self.model.dashboard.bt_open {
+                    services::bt_scan_start(&self.services);
+                } else {
+                    services::bt_scan_stop(&self.services);
+                }
                 self.dirty_all();
             }
             Target::DashBright => {
@@ -637,6 +681,87 @@ impl AppState {
                 services::brightness_set(&self.services, self.model.brightness.percent, true);
             }
             Target::DashHistory => {}
+            Target::DashWifiRow(i) => {
+                let Some(net) = self.model.net.networks.get(i).cloned() else {
+                    return;
+                };
+                match crate::panels::dashboard::wifi::tap_action(&net) {
+                    crate::panels::dashboard::wifi::WifiTap::AlreadyConnected => {}
+                    crate::panels::dashboard::wifi::WifiTap::Password => {
+                        self.model.dashboard.wifi_edit = Some(net.ssid.clone());
+                        self.model.dashboard.wifi_pass.clear();
+                    }
+                    crate::panels::dashboard::wifi::WifiTap::Connect => {
+                        self.model.dashboard.wifi_edit = None;
+                        self.model.net.conn = crate::model::TaskState::start(&net.ssid);
+                        self.model.dashboard.wifi_since = Some(Instant::now());
+                        services::net_connect(&self.services, net.ssid, None);
+                    }
+                }
+                self.dirty_all();
+            }
+            Target::DashWifiRadio => {
+                let on = !self.model.net.powered;
+                self.model.net.powered = on;
+                if !on {
+                    self.model.dashboard.wifi_edit = None;
+                    self.model.dashboard.wifi_pass.clear();
+                    self.model.dashboard.wifi_since = None;
+                }
+                services::net_radio(&self.services, on);
+                self.dirty_all();
+            }
+            Target::DashNetRefresh => {
+                self.model.net.busy = true;
+                services::net_scan();
+                self.dirty_all();
+            }
+            Target::DashNetDisconnect => {
+                self.model.dashboard.wifi_since = None;
+                self.model.dashboard.wifi_edit = None;
+                services::net_disconnect(&self.services);
+                self.dirty_all();
+            }
+            Target::DashBtRadio => {
+                let on = !self.model.bt.powered;
+                self.model.bt.powered = on;
+                if !on {
+                    services::bt_scan_stop(&self.services);
+                }
+                services::bt_power(&self.services, on);
+                self.dirty_all();
+            }
+            Target::DashBtScan => {
+                if self.model.bt.scanning {
+                    services::bt_scan_stop(&self.services);
+                } else {
+                    services::bt_scan_start(&self.services);
+                }
+                self.dirty_all();
+            }
+            Target::DashBtPairedRow(i) | Target::DashBtNearbyRow(i) => {
+                let Some(d) = self.model.bt.devices.get(i).cloned() else {
+                    return;
+                };
+                if d.paired {
+                    if d.connected {
+                        services::bt_disconnect(&self.services, d.address);
+                    } else {
+                        services::bt_connect(&self.services, d.address);
+                    }
+                } else {
+                    services::bt_pair(&self.services, d.address);
+                }
+                self.dirty_all();
+            }
+            Target::DashBtPromptYes => {
+                services::bt_prompt_answer(&self.services, true);
+                self.dirty_all();
+            }
+            Target::DashBtPromptNo => {
+                services::bt_prompt_answer(&self.services, false);
+                self.dirty_all();
+            }
             Target::VolSink(i) => {
                 if let Some(s) = self.model.audio.sinks.get(i).cloned() {
                     self.model.audio.sink = s.name.clone();
@@ -771,6 +896,15 @@ impl AppState {
             return;
         }
         if key == Key::Escape {
+            // Escape leaves the password field first; only then the panel.
+            if self.model.panel == Some(Panel::Dashboard)
+                && self.model.dashboard.wifi_edit.is_some()
+            {
+                self.model.dashboard.wifi_edit = None;
+                self.model.dashboard.wifi_pass.clear();
+                self.dirty_all();
+                return;
+            }
             if self.model.panel.is_some() {
                 self.close_panel();
             }
@@ -780,8 +914,33 @@ impl AppState {
             Some(Panel::Launcher) => self.launcher_key(key),
             Some(Panel::Wallpaper) => self.wallpaper_key(key),
             Some(Panel::Workspaces) => self.workspaces_key(key),
+            Some(Panel::Dashboard) => self.dashboard_key(key),
             Some(Panel::Network) if self.model.net_sel.is_some() => self.network_key(key),
             _ => {}
+        }
+    }
+
+    /// The dashboard only takes text while its Wi-Fi passphrase field is
+    /// open; everything else goes through the targets.
+    fn dashboard_key(&mut self, key: Key) {
+        let Some(ssid) = self.model.dashboard.wifi_edit.clone() else {
+            return;
+        };
+        match key {
+            Key::Enter => {
+                let pass = self.model.dashboard.wifi_pass.clone();
+                self.model.net.conn = crate::model::TaskState::start(&ssid);
+                self.model.dashboard.wifi_since = Some(Instant::now());
+                services::net_connect(&self.services, ssid, Some(pass));
+                self.model.dashboard.wifi_edit = None;
+                self.model.dashboard.wifi_pass.clear();
+                self.dirty_all();
+            }
+            k => {
+                if Self::edit_text(&mut self.model.dashboard.wifi_pass, k) {
+                    self.dirty_all();
+                }
+            }
         }
     }
 
@@ -909,7 +1068,7 @@ impl AppState {
                         } else {
                             None
                         };
-                        services::net_connect(n.ssid, pass);
+                        services::net_connect(&self.services, n.ssid, pass);
                         self.model.net.busy = true;
                         self.model.net_sel = None;
                         self.model.net_pass.clear();

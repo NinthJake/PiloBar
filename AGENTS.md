@@ -30,10 +30,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `compositor::swap_workspace_into` issues move, move-back, focus, focus.
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
-  sidebar: Wi-Fi/Bluetooth headers (state only; T16 fills the stubs in
-  `dashboard/wifi.rs` and `bt.rs`), volume and microphone sliders, a ddcutil
-  VCP 0x10 brightness slider for the sidebar's monitor, and a persisted
-  notification history (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100).
+  sidebar: expandable Wi-Fi (network list with inline passphrase field,
+  connect/disconnect, radio and scan) and Bluetooth (paired and nearby
+  devices, connect/pair, bounded scan, confirm prompt, radio) sections, volume
+  and microphone sliders, a ddcutil VCP 0x10 brightness slider for the
+  sidebar's monitor, and a persisted notification history
+  (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100).
   It has its own `Kind::Dashboard` layer surface (namespace `pilo-popup`),
   always `config::DASH_W` wide; its content slides in and its exclusive zone
   steps with the tween so Hyprland pushes tiled windows as it opens. Only one
@@ -119,6 +121,32 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `ClosePanel` scene on the overlay beneath it. While open, a click outside
   closes the dashboard instead of reaching the window (same as other panels).
   The sidebar's own input region is the visible strip, which slides.
+- **The Wi-Fi passphrase never goes in argv.** iwctl only prompts for it on
+  a TTY, so `net_connect` runs `script -qec "iwctl station <dev> connect
+  <ssid>" /dev/null` (a pty) and writes the passphrase on stdin; no
+  `--passphrase` argument exists to show in `/proc/<pid>/cmdline`. `script`
+  echoes the typed passphrase, so the captured output has it replaced with
+  `***` before it can become the row's error. The command runs off the frame
+  thread, and a task that never resolves is failed by the UI's 12 s timer
+  (`net_connect_timeout`); a slow link that comes up afterwards retires the
+  Failed row in `read_net`. The passphrase field is keyed by SSID, not list
+  index, because the 2 s scan poll reorders the list. nmcli uses `--ask` with
+  the password on stdin for the same reason.
+- **Bluetooth scan is bounded and pairing is interactive.** The section's
+  scan is `bluetoothctl --timeout 20 scan on` on its own thread; closing the
+  section/panel or the radio sends `scan off`. Pairing runs an interactive
+  `bluetoothctl --agent KeyboardDisplay` child, keeps its stdin in
+  `Shared::bt_stdin`, and turns a "confirm passkey"/yes-no line into a
+  dashboard prompt answered by `bt_prompt_answer` (the pair thread also
+  trusts and connects on success, with a 25 s cap). Paired-device battery is
+  parsed from `bluetoothctl info` only in the fast (dashboard-open) poll;
+  `read_bt` replaces the device list but the worker preserves the task,
+  scan and prompt fields owned by those threads. "Nearby" is not BlueZ's
+  whole unpaired cache: the scan thread parses `[NEW]`/`[CHG] Device …`
+  lines into `Shared::bt_found` and only those addresses are shown, so a
+  stale cache entry cannot be tapped. Battery `info` runs only for paired
+  connected devices. Wi-Fi/Bluetooth lists show 5/4 rows and scroll with the
+  wheel when longer.
 - **DDC brightness is its own thread.** `services/brightness_loop` handles
   `pending_brightness` (detect + `getvcp 10`, then `setvcp`) and wakes the UI
   through a dup of the services pipe. A read is ~650 ms each; never run it on
