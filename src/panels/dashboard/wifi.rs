@@ -168,14 +168,15 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         return col.into();
     }
 
-    let nets: Vec<(usize, &crate::model::Net)> = n
+    let all: Vec<(usize, &crate::model::Net)> = n
         .networks
         .iter()
         .enumerate()
         .filter(|(_, net)| !net.ssid.is_empty())
-        .take(5)
         .collect();
-    for (i, net) in nets {
+    let total = all.len();
+    let scroll = app.model.dashboard.wifi_scroll.min(total.saturating_sub(5));
+    for (i, net) in all.into_iter().skip(scroll).take(5) {
         let connecting = n.conn.running_for(&net.ssid);
         let status = if net.connected {
             "connected".to_string()
@@ -238,6 +239,24 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             Some(Target::DashWifiRow(i)),
             app,
         ));
+    }
+
+    if total > 5 {
+        let shown = total.saturating_sub(scroll).min(5);
+        let more = total.saturating_sub(scroll + shown);
+        let text = if scroll > 0 && more > 0 {
+            format!("{more} more below · scroll the list")
+        } else if more > 0 {
+            format!("{more} more · scroll the list")
+        } else {
+            format!("{} above · scroll the list", scroll)
+        };
+        col = col.child(
+            TextNode::new(text)
+                .size(config::FONT_MICRO)
+                .family(Family::Sans)
+                .color(s.muted),
+        );
     }
 
     // Radio-off hint at the bottom keeps the list's meaning clear.

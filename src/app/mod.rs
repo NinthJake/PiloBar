@@ -1118,6 +1118,9 @@ impl AppState {
             // Start the history at the newest entry and read the brightness
             // of the monitor this sidebar was invoked from.
             self.model.dashboard.history_scroll = 0;
+            self.model.dashboard.wifi_scroll = 0;
+            self.model.dashboard.bt_pair_scroll = 0;
+            self.model.dashboard.bt_near_scroll = 0;
             self.model.dashboard.wifi_edit = None;
             self.model.dashboard.wifi_pass.clear();
             self.model.dashboard.wifi_since = None;

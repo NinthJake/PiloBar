@@ -39,7 +39,7 @@ fn pill(label: &str, target: Target, app: &AppState, active: bool) -> Node {
         .into()
 }
 
-fn device_row(app: &AppState, inner: u32, index: usize, d: &BtDevice) -> Node {
+fn device_row(app: &AppState, inner: u32, d: &BtDevice, target: Target) -> Node {
     let s = scheme();
     let bt = &app.model.bt;
     let running = bt.conn.running_for(&d.address);
@@ -103,14 +103,22 @@ fn device_row(app: &AppState, inner: u32, index: usize, d: &BtDevice) -> Node {
                 .width(132)
                 .halign(HAlign::Right),
         );
-    crate::panels::row(
-        content,
-        inner,
-        32,
-        d.connected,
-        Some(Target::DashBtRow(index)),
-        app,
-    )
+    crate::panels::row(content, inner, 32, d.connected, Some(target), app)
+}
+
+fn scroll_hint(total: usize, scroll: usize, visible: usize, what: &str) -> Node {
+    let shown = total.saturating_sub(scroll).min(visible);
+    let more = total.saturating_sub(scroll + shown);
+    let text = if more > 0 {
+        format!("{more} more {what} · scroll")
+    } else {
+        format!("{} above · scroll", scroll)
+    };
+    TextNode::new(text)
+        .size(config::FONT_MICRO)
+        .family(Family::Sans)
+        .color(scheme().muted)
+        .into()
 }
 
 /// The expanded Bluetooth body (below the header row).
@@ -216,7 +224,6 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         .iter()
         .enumerate()
         .filter(|(_, d)| d.paired)
-        .take(4)
         .collect();
     let nearby: Vec<(usize, &BtDevice)> = bt
         .devices
@@ -224,6 +231,18 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         .enumerate()
         .filter(|(_, d)| !d.paired)
         .collect();
+    let paired_total = paired.len();
+    let nearby_total = nearby.len();
+    let pair_scroll = app
+        .model
+        .dashboard
+        .bt_pair_scroll
+        .min(paired_total.saturating_sub(4));
+    let near_scroll = app
+        .model
+        .dashboard
+        .bt_near_scroll
+        .min(nearby_total.saturating_sub(4));
 
     if paired.is_empty() {
         col = col.child(
@@ -234,15 +253,21 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         );
     } else {
         col = col.child(crate::panels::header("Paired"));
-        for (i, d) in paired {
-            col = col.child(device_row(app, inner, i, d));
+        for (i, d) in paired.into_iter().skip(pair_scroll).take(4) {
+            col = col.child(device_row(app, inner, d, Target::DashBtPairedRow(i)));
+        }
+        if paired_total > 4 {
+            col = col.child(scroll_hint(paired_total, pair_scroll, 4, "paired"));
         }
     }
 
     if !nearby.is_empty() {
         col = col.child(crate::panels::header("Nearby"));
-        for (i, d) in nearby.into_iter().take(4) {
-            col = col.child(device_row(app, inner, i, d));
+        for (i, d) in nearby.into_iter().skip(near_scroll).take(4) {
+            col = col.child(device_row(app, inner, d, Target::DashBtNearbyRow(i)));
+        }
+        if nearby_total > 4 {
+            col = col.child(scroll_hint(nearby_total, near_scroll, 4, "nearby"));
         }
     } else if bt.scanning {
         col = col.child(

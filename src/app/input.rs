@@ -332,6 +332,41 @@ impl AppState {
             }
             return;
         }
+        // The Wi-Fi/Bluetooth sections scroll their rows with the wheel.
+        let step = if up { -1 } else { 1 };
+        match self.input.hover {
+            Some(Target::DashWifiRow(_)) => {
+                let n = self
+                    .model
+                    .net
+                    .networks
+                    .iter()
+                    .filter(|n| !n.ssid.is_empty())
+                    .count();
+                let cur = self.model.dashboard.wifi_scroll as i32;
+                self.model.dashboard.wifi_scroll =
+                    (cur + step).clamp(0, n.saturating_sub(5) as i32) as usize;
+                self.dirty_all();
+                return;
+            }
+            Some(Target::DashBtPairedRow(_)) => {
+                let n = self.model.bt.devices.iter().filter(|d| d.paired).count();
+                let cur = self.model.dashboard.bt_pair_scroll as i32;
+                self.model.dashboard.bt_pair_scroll =
+                    (cur + step).clamp(0, n.saturating_sub(4) as i32) as usize;
+                self.dirty_all();
+                return;
+            }
+            Some(Target::DashBtNearbyRow(_)) => {
+                let n = self.model.bt.devices.iter().filter(|d| !d.paired).count();
+                let cur = self.model.dashboard.bt_near_scroll as i32;
+                self.model.dashboard.bt_near_scroll =
+                    (cur + step).clamp(0, n.saturating_sub(4) as i32) as usize;
+                self.dirty_all();
+                return;
+            }
+            _ => {}
+        }
         match self.input.hover.clone() {
             Some(Target::Sound) => {
                 let step = if up { 0.05 } else { -0.05 };
@@ -704,7 +739,7 @@ impl AppState {
                 }
                 self.dirty_all();
             }
-            Target::DashBtRow(i) => {
+            Target::DashBtPairedRow(i) | Target::DashBtNearbyRow(i) => {
                 let Some(d) = self.model.bt.devices.get(i).cloned() else {
                     return;
                 };

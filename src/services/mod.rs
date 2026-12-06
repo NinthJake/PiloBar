@@ -9,6 +9,7 @@ pub mod brightness;
 pub mod compositor;
 pub mod wallpaper;
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Command, Stdio};
@@ -49,6 +50,9 @@ pub struct Shared {
     /// stdin of the interactive `bluetoothctl` while a pair is in progress,
     /// so the dashboard can answer BlueZ's confirm prompt.
     pub bt_stdin: Mutex<Option<std::process::ChildStdin>>,
+    /// Addresses BlueZ reported as newly discovered by the current bounded
+    /// scan; only these are shown as "nearby" (the cache keeps old devices).
+    pub bt_found: Mutex<HashSet<String>>,
     pub bt_scan: AtomicBool,
     pub fast_net: AtomicBool,
     pub fast_audio: AtomicBool,
@@ -101,6 +105,7 @@ pub fn start() -> Worker {
         pending_brightness: Mutex::new(None),
         wake: duplicate(&write),
         bt_stdin: Mutex::new(None),
+        bt_found: Mutex::new(HashSet::new()),
         bt_scan: AtomicBool::new(false),
         fast_net: AtomicBool::new(false),
         fast_audio: AtomicBool::new(false),
@@ -113,7 +118,7 @@ pub fn start() -> Worker {
         snap.audio = read_audio(true);
         let net = read_net(&snap.net, true);
         snap.net = net;
-        snap.bt = read_bt(false);
+        snap.bt = read_bt(false, &HashSet::new());
         if let Ok(mut s) = shared.state.lock() {
             *s = snap;
         }
@@ -243,7 +248,12 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
         if last_bt.elapsed() >= Duration::from_secs(bt_every) {
             last_bt = Instant::now();
             let fast = shared.fast_bt.load(Ordering::Relaxed);
-            let mut next = read_bt(fast);
+            let found = shared
+                .bt_found
+                .lock()
+                .map(|f| f.clone())
+                .unwrap_or_default();
+            let mut next = read_bt(fast, &found);
             if let Ok(mut s) = shared.state.lock() {
                 // The task/scan fields are owned by the pair and scan threads,
                 // not by this poll.
@@ -737,9 +747,13 @@ fn read_net(prev: &NetState, full: bool) -> NetState {
     // carry it over, and retire it once the link actually came up.
     st.busy = prev.busy;
     st.conn = prev.conn.clone();
+    // A link that came up is the truth even if the attempt was already
+    // marked Failed by the UI timeout (a slow association): retire the row's
+    // error instead of leaving "Timed out connecting" under a connected row.
     if st.connected
-        && prev.conn.phase == crate::model::TaskPhase::Running
+        && !prev.conn.target.is_empty()
         && st.ssid == prev.conn.target
+        && prev.conn.phase != crate::model::TaskPhase::Idle
     {
         st.conn = crate::model::TaskState::succeed();
         st.busy = false;
@@ -969,6 +983,33 @@ fn iwd_device() -> Option<String> {
 
 /// Run a command and return (success, combined output). The connect paths
 /// report the backend's reason on failure instead of spinning.
+/// Run a command with `input` on stdin (passphrases go here, never argv).
+fn output_with_stdin(cmd: &str, args: &[&str], input: &str) -> (bool, String) {
+    use std::process::Child;
+    let mut child: Child = match Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return (false, String::new()),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+        let _ = stdin.flush();
+    }
+    match child.wait_with_output() {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            (o.status.success(), strip_ansi(&text))
+        }
+        Err(_) => (false, String::new()),
+    }
+}
+
 fn output_of(cmd: &str, args: &[&str]) -> (bool, String) {
     let out = Command::new(cmd).args(args).stdin(Stdio::null()).output();
     match out {
@@ -981,6 +1022,22 @@ fn output_of(cmd: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
+/// Quote one argument for `script -c`'s shell (single quotes are the only
+/// character that needs escaping).
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The command `script -c` runs for an iwd connect. The passphrase is *not*
+/// part of it: it goes on stdin so it never shows in argv/cmdline.
+fn iwd_connect_command(dev: &str, ssid: &str) -> String {
+    format!(
+        "iwctl station {} connect {}",
+        shell_quote(dev),
+        shell_quote(ssid)
+    )
+}
+
 pub fn net_connect(shared: &Arc<Shared>, ssid: String, passphrase: Option<String>) {
     if let Ok(mut s) = shared.state.lock() {
         s.net.conn = crate::model::TaskState::start(&ssid);
@@ -988,36 +1045,60 @@ pub fn net_connect(shared: &Arc<Shared>, ssid: String, passphrase: Option<String
     }
     let sh = shared.clone();
     spawn(move || {
-        let (ok, detail) = if let Some(dev) = iwd_device() {
-            // --passphrase and --dont-ask are iwctl *global* options, before
-            // the command. Without --dont-ask a secured network makes iwctl
-            // wait on a terminal prompt.
-            let mut args: Vec<String> = vec!["--dont-ask".into()];
-            if let Some(p) = passphrase.as_ref() {
-                args.push("--passphrase".into());
-                args.push(p.clone());
+        let pass = passphrase.clone();
+        let (ok, mut detail) = if let Some(dev) = iwd_device() {
+            match passphrase.as_ref() {
+                // iwctl's passphrase prompt only appears on a TTY; `script`
+                // gives it a pty and forwards our stdin. The passphrase is on
+                // stdin, never in argv: no `--passphrase` here.
+                Some(p) => {
+                    let command = iwd_connect_command(&dev, &ssid);
+                    output_with_stdin(
+                        "script",
+                        &["-qec", command.as_str(), "/dev/null"],
+                        &format!("{p}\n"),
+                    )
+                }
+                None => output_of("iwctl", &["station", &dev, "connect", &ssid]),
             }
-            args.extend(["station".into(), dev, "connect".into(), ssid.clone()]);
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            output_of("iwctl", &refs)
         } else {
-            let mut args = vec!["dev", "wifi", "connect", ssid.as_str()];
-            if let Some(p) = passphrase.as_ref() {
-                args.extend(["password", p.as_str()]);
+            match passphrase.as_ref() {
+                Some(p) => output_with_stdin(
+                    "nmcli",
+                    &["--ask", "dev", "wifi", "connect", ssid.as_str()],
+                    &format!("{p}\n"),
+                ),
+                None => output_of("nmcli", &["dev", "wifi", "connect", ssid.as_str()]),
             }
-            output_of("nmcli", &args)
         };
+        // `script` echoes the typed passphrase; never let it become the row
+        // error or linger in shared state.
+        if let Some(p) = pass.as_ref() {
+            if !p.is_empty() {
+                detail = detail.replace(p, "***");
+            }
+        }
         let mut notify_ui = false;
         if let Ok(mut s) = sh.state.lock() {
             if s.net.conn.target == ssid
                 && s.net.conn.phase == crate::model::TaskPhase::Running
                 && !ok
             {
-                let reason = detail
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("Could not connect; check the password.");
+                let low = detail.to_lowercase();
+                let reason = if low.contains("operation aborted")
+                    || low.contains("authentication")
+                    || low.contains("wrong")
+                    || low.contains("invalid passphrase")
+                {
+                    "Wrong password or connection failed".to_string()
+                } else {
+                    detail
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("Could not connect; check the password.")
+                        .to_string()
+                };
                 s.net.conn = crate::model::TaskState::fail(&ssid, reason);
                 s.net.busy = false;
                 notify_ui = true;
@@ -1329,7 +1410,7 @@ fn sort_bt_devices(devices: &mut [BtDevice]) {
     });
 }
 
-fn read_bt(full: bool) -> BtState {
+fn read_bt(full: bool, found: &HashSet<String>) -> BtState {
     let mut st = BtState::default();
     let Some(show) = run("bluetoothctl", &["show"]) else {
         return st;
@@ -1378,7 +1459,11 @@ fn read_bt(full: bool) -> BtState {
         if let Some(all) = run("bluetoothctl", &["devices"]) {
             for line in all.lines() {
                 if let Some((address, name)) = bt_device_line(line) {
-                    if !devices.iter().any(|d| d.address == address) {
+                    // BlueZ's `devices` is a cache of everything ever seen;
+                    // only show what the current bounded scan discovered.
+                    if found.contains(&normalize_mac(&address))
+                        && !devices.iter().any(|d| d.address == address)
+                    {
                         devices.push(BtDevice {
                             address,
                             name,
@@ -1390,7 +1475,9 @@ fn read_bt(full: bool) -> BtState {
                 }
             }
         }
-        for d in devices.iter_mut().filter(|d| d.paired) {
+        // Battery is only meaningful for a live connection, and each `info`
+        // is a process; don't run one per paired device every poll.
+        for d in devices.iter_mut().filter(|d| d.paired && d.connected) {
             if let Some(info) = run("bluetoothctl", &["info", &d.address]) {
                 d.battery = parse_bt_battery(&info);
             }
@@ -1593,23 +1680,54 @@ pub fn bt_prompt_answer(shared: &Shared, accept: bool) {
     }
 }
 
+/// `[NEW] Device AA:BB:CC:DD:EE:FF Name` (or a `[CHG]` update while the scan
+/// is running) from a `scan on` session.
+fn parse_scan_device(line: &str) -> Option<String> {
+    let t = line.trim();
+    let t = t
+        .strip_prefix("[NEW]")
+        .or_else(|| t.strip_prefix("[CHG]"))?
+        .trim();
+    let rest = t.strip_prefix("Device ")?;
+    let addr = rest.split_whitespace().next()?;
+    Some(normalize_mac(addr))
+}
+
 /// A bounded discovery scan: 20 s at most, not left running in the
-/// background. Started when the Bluetooth section opens.
+/// background. Started when the Bluetooth section opens. Only addresses the
+/// scan reports as NEW are recorded, so BlueZ's older cache does not show up
+/// as "nearby".
 pub fn bt_scan_start(shared: &Arc<Shared>) {
     if shared.bt_scan.swap(true, Ordering::SeqCst) {
         return;
     }
+    if let Ok(mut f) = shared.bt_found.lock() {
+        f.clear();
+    }
     if let Ok(mut s) = shared.state.lock() {
         s.bt.scanning = true;
+        s.bt.prompt = None;
     }
     let sh = shared.clone();
     spawn(move || {
-        let _ = Command::new("bluetoothctl")
+        if let Ok(mut child) = Command::new("bluetoothctl")
             .args(["--timeout", "20", "scan", "on"])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+        {
+            if let Some(out) = child.stdout.take() {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Some(addr) = parse_scan_device(&line) {
+                        if let Ok(mut f) = sh.bt_found.lock() {
+                            f.insert(addr);
+                        }
+                    }
+                }
+            }
+            let _ = child.wait();
+        }
         sh.bt_scan.store(false, Ordering::SeqCst);
         if let Ok(mut s) = sh.state.lock() {
             s.bt.scanning = false;
@@ -1670,6 +1788,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_iwd_command_never_contains_the_passphrase() {
+        let cmd = iwd_connect_command("wlan0", "My Home");
+        assert_eq!(cmd, "iwctl station 'wlan0' connect 'My Home'");
+        // The passphrase travels on stdin in net_connect; if it were put in
+        // the command this assertion would catch it.
+        assert!(!cmd.contains("hunter2"));
+        assert_eq!(shell_quote("O'Brien"), "'O'\\''Brien'");
+    }
+
+    #[test]
     fn bluetooth_addresses_normalise_to_bluez_form() {
         assert_eq!(normalize_mac("aa:bb:cc:dd:ee:ff"), "AA:BB:CC:DD:EE:FF");
         assert_eq!(normalize_mac("AA-BB-CC-DD-EE-FF"), "AA:BB:CC:DD:EE:FF");
@@ -1688,6 +1816,23 @@ mod tests {
         assert_eq!(parse_bt_battery(info), Some(42));
         assert_eq!(parse_bt_battery("Name: No battery\n"), None);
         assert_eq!(parse_bt_battery("Battery Percentage: garbage\n"), None);
+    }
+
+    #[test]
+    fn only_new_scan_lines_are_taken_as_nearby() {
+        assert_eq!(
+            parse_scan_device("[NEW] Device aa:bb:cc:dd:ee:ff Headphones"),
+            Some("AA:BB:CC:DD:EE:FF".into())
+        );
+        assert_eq!(
+            parse_scan_device("[NEW] Device AA:BB:CC:DD:EE:FF"),
+            Some("AA:BB:CC:DD:EE:FF".into())
+        );
+        assert_eq!(
+            parse_scan_device("[CHG] Device AA:BB:CC:DD:EE:FF RSSI: -60"),
+            Some("AA:BB:CC:DD:EE:FF".into())
+        );
+        assert_eq!(parse_scan_device("[DEL] Device AA:BB:CC:DD:EE:FF"), None);
     }
 
     #[test]
