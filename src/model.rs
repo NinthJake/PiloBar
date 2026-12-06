@@ -320,6 +320,11 @@ pub struct WsWindow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WsCard {
     pub id: i32,
+    /// The workspace name: "1" for a numbered workspace, its name for a named
+    /// one (named workspaces have no id in Hyprland's JSON).
+    pub name: String,
+    /// The selector the Lua move/focus dispatchers take.
+    pub selector: String,
     /// The monitor the workspace was on when the panel opened.
     pub monitor: String,
     /// Windows in the workspace (mapped ones), at most a few are drawn.
@@ -328,6 +333,18 @@ pub struct WsCard {
     pub count: usize,
     /// This workspace is the one on the monitor the panel was opened on.
     pub current: bool,
+}
+
+impl WsCard {
+    /// What the card shows as its heading: the number, or the name when the
+    /// workspace has no number.
+    pub fn label(&self) -> String {
+        if self.id > 0 {
+            self.id.to_string()
+        } else {
+            self.name.clone()
+        }
+    }
 }
 
 pub struct Model {
@@ -356,8 +373,9 @@ pub struct Model {
     pub ws_sel: usize,
     pub ws_monitor: String,
     /// The workspace on `ws_monitor` when the switcher opened; it is what the
-    /// selected workspace swaps places with.
-    pub ws_old: i32,
+    /// selected workspace swaps places with. `None` when the monitor had no
+    /// active workspace to swap back.
+    pub ws_old: Option<String>,
     pub panel: Option<Panel>,
     pub panel_open: bool,
     pub panel_out: usize,
@@ -393,7 +411,7 @@ impl Model {
             ws_cards: Vec::new(),
             ws_sel: 0,
             ws_monitor: String::new(),
-            ws_old: 0,
+            ws_old: None,
             panel: None,
             panel_open: false,
             panel_out: 0,

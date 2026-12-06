@@ -418,8 +418,7 @@ impl AppState {
         self.model.ws_old = self
             .model
             .comp
-            .workspace_on(&self.model.ws_monitor)
-            .unwrap_or(0);
+            .active_workspace_selector(&self.model.ws_monitor);
         if self.model.panel != Some(Panel::Workspaces) || self.panel_closing {
             self.toggle_panel(Panel::Workspaces, out, None);
         } else {
@@ -444,16 +443,24 @@ impl AppState {
         let Some(card) = self.model.ws_cards.get(self.model.ws_sel) else {
             return;
         };
-        let (id, here, source) = (card.id, card.current, card.monitor.clone());
+        let (selector, here, source) = (card.selector.clone(), card.current, card.monitor.clone());
         let monitor = self.model.ws_monitor.clone();
-        let old = self.model.ws_old;
+        let action = crate::panels::workspaces::decide(
+            &source,
+            &monitor,
+            here,
+            self.model.ws_old.as_deref(),
+            &selector,
+        );
         self.close_panel();
-        if here || monitor.is_empty() {
-            compositor::focus_workspace(id);
-        } else if source.is_empty() || source == monitor || old <= 0 || old == id {
-            compositor::move_workspace_to_monitor(id, &monitor);
-        } else {
-            compositor::swap_workspace_into(id, &monitor, old, &source);
+        match action {
+            crate::panels::workspaces::Apply::Focus => compositor::focus_workspace_sel(&selector),
+            crate::panels::workspaces::Apply::Move => {
+                compositor::move_workspace_to_monitor(&selector, &monitor)
+            }
+            crate::panels::workspaces::Apply::Swap(old) => {
+                compositor::swap_workspace_into(&selector, &monitor, &old, &source)
+            }
         }
     }
 

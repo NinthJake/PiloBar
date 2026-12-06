@@ -47,6 +47,8 @@ pub fn cards(comp: &CompState, monitor: &str) -> Vec<WsCard> {
             windows.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
             WsCard {
                 id: w.id,
+                name: w.name.clone(),
+                selector: crate::services::compositor::workspace_selector(w.id, &w.name),
                 monitor: w.monitor.clone(),
                 windows,
                 count: w.windows,
@@ -54,7 +56,7 @@ pub fn cards(comp: &CompState, monitor: &str) -> Vec<WsCard> {
             }
         })
         .collect();
-    cards.sort_by_key(|c| c.id);
+    cards.sort_by(|a, b| (a.id, &a.name).cmp(&(b.id, &b.name)));
     cards
 }
 
@@ -65,6 +67,42 @@ pub fn step(sel: usize, delta: isize, n: usize) -> usize {
         return 0;
     }
     (sel as isize + delta).rem_euclid(n as isize) as usize
+}
+
+/// What applying a card does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Apply {
+    /// The workspace is already the one shown on the invoking monitor.
+    Focus,
+    /// Bring it to the invoking monitor (it is already there, or there is no
+    /// workspace on the invoking monitor to swap back).
+    Move,
+    /// Swap it with this workspace selector of the invoking monitor.
+    Swap(String),
+}
+
+/// Choose how to apply the card `selector`: `current` means it is the
+/// workspace active on the invoking monitor, `old` is that monitor's workspace
+/// selector at open (a `name:<name>` selector for named workspaces, which is
+/// why it stays an `Option` rather than an id).
+pub fn decide(
+    card_monitor: &str,
+    invoking: &str,
+    current: bool,
+    old: Option<&str>,
+    selector: &str,
+) -> Apply {
+    if current || invoking.is_empty() {
+        Apply::Focus
+    } else if card_monitor.is_empty()
+        || card_monitor == invoking
+        || old.is_none()
+        || old == Some(selector)
+    {
+        Apply::Move
+    } else {
+        Apply::Swap(old.expect("checked just above").to_string())
+    }
 }
 
 fn window_icon(app: &AppState, w: &WsWindow) -> Node {
@@ -126,7 +164,7 @@ fn card(app: &AppState, c: &WsCard, selected: bool, idx: usize) -> Node {
         .gap(8)
         .align(Align::Center)
         .child(
-            TextNode::new(c.id.to_string())
+            TextNode::new(c.label())
                 .size(30.0)
                 .family(Family::Mono)
                 .color(if c.current || selected { s.teal } else { s.fg }),
@@ -335,17 +373,51 @@ mod tests {
     }
 
     #[test]
+    fn the_apply_decision_swaps_with_a_named_workspace() {
+        // A named workspace on the invoking monitor has no numeric id; it must
+        // still be swapped back, not mistaken for "no workspace".
+        assert_eq!(
+            decide("HDMI-A-1", "DP-1", false, Some("name:code"), "2"),
+            Apply::Swap("name:code".into())
+        );
+        assert_eq!(
+            decide("HDMI-A-1", "DP-1", false, Some("1"), "2"),
+            Apply::Swap("1".into())
+        );
+        // A monitor with nothing to swap back: plain move.
+        assert_eq!(decide("HDMI-A-1", "DP-1", false, None, "2"), Apply::Move);
+        // Already on the invoking monitor (hidden or shown): just focus it.
+        assert_eq!(
+            decide("DP-1", "DP-1", false, Some("1"), "name:code"),
+            Apply::Move
+        );
+        assert_eq!(decide("DP-1", "DP-1", true, Some("1"), "1"), Apply::Focus);
+        // Selecting the same workspace that would be swapped back: move/focus.
+        assert_eq!(
+            decide("HDMI-A-1", "DP-1", false, Some("name:code"), "name:code"),
+            Apply::Move
+        );
+    }
+
+    #[test]
     fn named_workspaces_are_normal_workspaces() {
-        // Hyprland gives named workspaces negative ids; they are still normal
-        // workspaces and belong in the switcher.
+        // Hyprland's JSON has no id for a named workspace; the card must carry
+        // its name and a `name:` selector the dispatchers understand.
         let comp = state(
-            vec![ws(-3, "code", "DP-1", 1)],
-            vec![client("foot", "editor", -3)],
+            vec![ws(0, "code", "DP-1", 1)],
+            vec![client("foot", "editor", 0)],
         );
         let cards = cards(&comp, "DP-1");
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].id, -3);
+        assert_eq!(cards[0].id, 0);
+        assert_eq!(cards[0].label(), "code");
+        assert_eq!(cards[0].selector, "name:code");
         assert_eq!(cards[0].windows[0].title, "editor");
+        assert_eq!(
+            crate::services::compositor::workspace_selector(2, "2"),
+            "2",
+            "numbered workspaces keep their numeric selector"
+        );
     }
 
     #[test]
