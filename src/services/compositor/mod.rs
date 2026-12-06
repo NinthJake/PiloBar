@@ -20,6 +20,9 @@ pub struct Client {
     pub class: String,
     pub title: String,
     pub workspace: i32,
+    /// Workspace name: named workspaces all report id 0, so their windows are
+    /// only distinguishable by this.
+    pub workspace_name: String,
     pub monitor: String,
     pub mapped: bool,
     pub hidden: bool,
@@ -51,6 +54,14 @@ pub struct Workspace {
     pub windows: usize,
     /// A special (scratchpad) workspace, which the switcher leaves out.
     pub special: bool,
+}
+
+impl Workspace {
+    /// Whether `c` lives in this workspace. Hyprland gives named workspaces no
+    /// id at all (they all read as 0), so those are told apart by name.
+    pub fn holds(&self, c: &Client) -> bool {
+        c.workspace == self.id && (self.id > 0 || c.workspace_name == self.name)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -315,6 +326,7 @@ fn query(state: &Arc<Mutex<CompState>>) {
                 class: c["class"].as_str().unwrap_or("").to_string(),
                 title: c["title"].as_str().unwrap_or("").to_string(),
                 workspace: c["workspace"]["id"].as_i64().unwrap_or(0) as i32,
+                workspace_name: c["workspace"]["name"].as_str().unwrap_or("").to_string(),
                 monitor: c["monitor"].as_str().unwrap_or("").to_string(),
                 mapped: c["mapped"].as_bool().unwrap_or(true),
                 hidden: c["hidden"].as_bool().unwrap_or(false),
@@ -333,7 +345,7 @@ fn query(state: &Arc<Mutex<CompState>>) {
         w.windows = next
             .clients
             .iter()
-            .filter(|c| c.workspace == w.id && c.mapped)
+            .filter(|c| w.holds(c) && c.mapped)
             .count();
     }
 
