@@ -17,7 +17,7 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   spells the path out. The QML shell and pilo cannot both own
   `org.freedesktop.Notifications`; stop `qs -c pilo` before starting pilo for
   Rust toasts.
-- IPC: `pilo toggle <launcher|calendar|network|sound|windows|workspaces|settings>`,
+- IPC: `pilo toggle <launcher|calendar|network|sound|windows|workspaces|dashboard|settings>`,
   `pilo close`, `pilo volume up|down|set|mute|toggle-mute`,
   `pilo bar open|close|toggle`, `pilo workspace <id>`,
   `pilo wallpaper picker|next|prev|set|auto|interval|dir|status`, `pilo status`.
@@ -28,6 +28,17 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   monitor's workspace is moved back so the two swap. Hyprland's Lua
   `hl.dsp.workspace.move` only moves (and does not swap), so
   `compositor::swap_workspace_into` issues move, move-back, focus, focus.
+- The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
+  `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
+  sidebar: Wi-Fi/Bluetooth headers (state only; T16 fills the stubs in
+  `dashboard/wifi.rs` and `bt.rs`), volume and microphone sliders, a ddcutil
+  VCP 0x10 brightness slider for the sidebar's monitor, and a persisted
+  notification history (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100).
+  It has its own `Kind::Dashboard` layer surface (namespace `pilo-popup`),
+  always `config::DASH_W` wide; its content slides in and its exclusive zone
+  steps with the tween so Hyprland pushes tiled windows as it opens. Only one
+  dashboard exists at a time (`model.panel` + `panel_out`), like other panels.
+  The network/sound panels stay reachable over IPC.
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared
@@ -93,8 +104,30 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   Configure while a surface is intentionally hidden; `request_map` clears it.
 - **Animate on the frame clock.** `step()` advances the tweens; every surface
   they move must be marked dirty in the same step (`bar` for slide/flare,
-  `overlay` for `panel_t`). Without that the first frame lands mid-animation
-  and the panel freezes until an unrelated pointer event arrives.
+  `overlay` for `panel_t`, `dashboard` when the dashboard is the open panel).
+  Without that the first frame lands mid-animation and the panel freezes until
+  an unrelated pointer event arrives.
+- **The dashboard's exclusive zone is stepped per frame, and it marks an
+  unmapped surface dirty only if it has a Configure.** `apply_dashboard_zone`
+  commits the dashboard layer with the slide so Hyprland re-tiles windows;
+  it runs from `step()`. `Out::dirty_all` and the close path only set
+  `dashboard.change` when `dashboard.conf` is `Some`, otherwise
+  `frames_pending()` would stay true and the loop would never sleep.
+- **The dashboard needs the overlay backdrop to dismiss on an outside click.**
+  Its 404 px surface only receives events inside its input region, so
+  `panels::build` gives `Panel::Dashboard` a full-screen transparent
+  `ClosePanel` scene on the overlay beneath it. While open, a click outside
+  closes the dashboard instead of reaching the window (same as other panels).
+  The sidebar's own input region is the visible strip, which slides.
+- **DDC brightness is its own thread.** `services/brightness_loop` handles
+  `pending_brightness` (detect + `getvcp 10`, then `setvcp`) and wakes the UI
+  through a dup of the services pipe. A read is ~650 ms each; never run it on
+  the audio/network worker or the frame loop. Every open re-runs `detect`
+  because ddcutil numbers displays in i2c-bus order and renumbers them when a
+  lower-bus monitor is unplugged; the number from that detect is reused only
+  for slider writes during the same open. The notification history file is
+  `$XDG_STATE_HOME/pilo/notifications.json` (cap 100); loaded entries have
+  their daemon ids cleared because ids restart with each process.
 - **Overlays are mostly transparent.** `present()` clears the damaged region
   before drawing. Partial damage is safe for the overlay because the damage
   union follows the card during scale/fade and includes the old position; the

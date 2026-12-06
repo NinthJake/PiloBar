@@ -5,6 +5,7 @@
 //! preserved here. A worker refreshes state on a slow cadence and wakes the
 //! compositor loop through a pipe; nothing is polled by the renderer.
 
+pub mod brightness;
 pub mod compositor;
 pub mod wallpaper;
 
@@ -16,17 +17,34 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::{AudioState, BtDevice, BtState, Net, NetBackend, NetState, Sink};
+use brightness::BrightnessState;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub net: NetState,
     pub bt: BtState,
     pub audio: AudioState,
+    pub brightness: BrightnessState,
+}
+
+/// A brightness read (on open/startup) or a slider write.
+pub enum BrightnessCmd {
+    Refresh(String),
+    Set {
+        percent: u32,
+        force: bool,
+        at: Instant,
+    },
 }
 
 pub struct Shared {
     pub state: Mutex<Snapshot>,
     pub pending_volume: Mutex<Option<(f32, Instant)>>,
+    pub pending_mic: Mutex<Option<(f32, Instant)>>,
+    pub pending_brightness: Mutex<Option<BrightnessCmd>>,
+    /// The services wake pipe's write end, duplicated for the DDC thread so
+    /// its slow reads can wake the UI without touching the worker loop.
+    pub brightness_wake: OwnedFd,
     pub fast_net: AtomicBool,
     pub fast_audio: AtomicBool,
     pub fast_bt: AtomicBool,
@@ -58,20 +76,29 @@ fn wake_pipe() -> (OwnedFd, OwnedFd) {
     }
 }
 
-fn notify(wake: &mut OwnedFd) {
+fn notify(wake: &OwnedFd) {
     let _ = unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr() as *const _, 1) };
 }
 
+fn duplicate(fd: &OwnedFd) -> OwnedFd {
+    let raw = unsafe { libc::dup(fd.as_raw_fd()) };
+    assert!(raw >= 0, "dup failed");
+    unsafe { OwnedFd::from_raw_fd(raw) }
+}
+
 pub fn start() -> Worker {
+    let (read, mut write) = wake_pipe();
+    let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared {
         state: Mutex::new(Snapshot::default()),
         pending_volume: Mutex::new(None),
+        pending_mic: Mutex::new(None),
+        pending_brightness: Mutex::new(None),
+        brightness_wake: duplicate(&write),
         fast_net: AtomicBool::new(false),
         fast_audio: AtomicBool::new(false),
         fast_bt: AtomicBool::new(false),
     });
-    let (read, mut write) = wake_pipe();
-    let stop = Arc::new(AtomicBool::new(false));
 
     // Prime synchronously so the first frame shows real values.
     {
@@ -91,6 +118,15 @@ pub fn start() -> Worker {
         .name("services".into())
         .spawn(move || worker_loop(sh, &mut write, sp))
         .expect("services thread");
+
+    // DDC/CI has its own thread: a read is ~650 ms and a detect+read two
+    // processes, and neither may hold up the audio/network worker.
+    let sh = shared.clone();
+    let sp = stop.clone();
+    std::thread::Builder::new()
+        .name("brightness".into())
+        .spawn(move || brightness_loop(sh, sp))
+        .expect("brightness thread");
 
     Worker {
         shared,
@@ -130,6 +166,24 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
             }
             last_vol_set = Instant::now();
             last_audio = last_vol_set;
+        }
+
+        // The microphone slider uses the same settle window.
+        let pending_mic = shared.pending_mic.lock().ok().and_then(|mut p| {
+            if p.as_ref()
+                .is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(70))
+            {
+                p.take()
+            } else {
+                None
+            }
+        });
+        if let Some((v, _)) = pending_mic {
+            set_mic_volume(v);
+            if let Ok(mut s) = shared.state.lock() {
+                s.audio.mic_volume = v;
+            }
+            last_audio = Instant::now();
         }
 
         let fast_audio = shared.fast_audio.load(Ordering::Relaxed);
@@ -197,6 +251,53 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
     }
 }
 
+/// The DDC/CI thread. Reads and writes block for hundreds of milliseconds
+/// (detect + getvcp together can be ~1.4 s), so they never share the audio
+/// and network worker. Slider writes are coalesced and only sent once the
+/// drag has been quiet for 150 ms; a release forces them immediately.
+fn brightness_loop(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let cmd = shared.pending_brightness.lock().ok().and_then(|mut p| {
+            let ready = match p.as_ref() {
+                Some(BrightnessCmd::Refresh(_)) => true,
+                Some(BrightnessCmd::Set { force, at, .. }) => {
+                    *force || at.elapsed() >= Duration::from_millis(150)
+                }
+                None => false,
+            };
+            if ready {
+                p.take()
+            } else {
+                None
+            }
+        });
+        let Some(cmd) = cmd else { continue };
+        let changed = match cmd {
+            BrightnessCmd::Refresh(connector) => {
+                let next = read_brightness(&connector);
+                if let Ok(mut s) = shared.state.lock() {
+                    if s.brightness != next {
+                        s.brightness = next;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            BrightnessCmd::Set { percent, .. } => write_brightness(&shared, percent),
+        };
+        if changed {
+            notify(&shared.brightness_wake);
+        }
+    }
+}
+
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(cmd)
         .args(args)
@@ -251,14 +352,29 @@ fn read_audio(full: bool) -> AudioState {
     let mut st = AudioState::default();
     if let Some(v) = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]) {
         st.pw = true;
-        parse_wpctl_volume(&v, &mut st);
+        parse_wpctl_volume(&v, &mut st.volume, &mut st.muted);
     } else if let Some(v) = run("pactl", &["get-sink-volume", "@DEFAULT_SINK@"]) {
-        parse_pactl_volume(&v, &mut st);
+        parse_pactl_volume(&v, &mut st.volume);
         if let Some(m) = run("pactl", &["get-sink-mute", "@DEFAULT_SINK@"]) {
             st.muted = m.contains("yes");
         }
     } else if let Some(v) = run("amixer", &["get", "Master"]) {
-        parse_amixer(&v, &mut st);
+        parse_amixer(&v, &mut st.volume, &mut st.muted);
+    }
+
+    // Default source (microphone), same backends.
+    if let Some(v) = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"]) {
+        st.mic_available = true;
+        parse_wpctl_volume(&v, &mut st.mic_volume, &mut st.mic_muted);
+    } else if let Some(v) = run("pactl", &["get-source-volume", "@DEFAULT_SOURCE@"]) {
+        st.mic_available = true;
+        parse_pactl_volume(&v, &mut st.mic_volume);
+        if let Some(m) = run("pactl", &["get-source-mute", "@DEFAULT_SOURCE@"]) {
+            st.mic_muted = m.contains("yes");
+        }
+    } else if let Some(v) = run("amixer", &["get", "Capture"]) {
+        st.mic_available = true;
+        parse_amixer(&v, &mut st.mic_volume, &mut st.mic_muted);
     }
 
     if let Some(name) = run("pactl", &["get-default-sink"]) {
@@ -300,16 +416,16 @@ fn read_audio(full: bool) -> AudioState {
     st
 }
 
-fn parse_wpctl_volume(s: &str, st: &mut AudioState) {
+fn parse_wpctl_volume(s: &str, volume: &mut f32, muted: &mut bool) {
     let line = s.lines().next().unwrap_or("");
     if let Some(v) = line.strip_prefix("Volume: ") {
         let v = v.split_whitespace().next().unwrap_or("0");
-        st.volume = v.parse::<f32>().unwrap_or(0.0);
+        *volume = v.parse::<f32>().unwrap_or(0.0);
     }
-    st.muted = line.contains("[MUTED]");
+    *muted = line.contains("[MUTED]");
 }
 
-fn parse_pactl_volume(s: &str, st: &mut AudioState) {
+fn parse_pactl_volume(s: &str, volume: &mut f32) {
     if let Some(p) = s.find('%') {
         let before = &s[..p];
         let num: String = before
@@ -320,11 +436,11 @@ fn parse_pactl_volume(s: &str, st: &mut AudioState) {
             .chars()
             .rev()
             .collect();
-        st.volume = num.parse::<f32>().unwrap_or(0.0) / 100.0;
+        *volume = num.parse::<f32>().unwrap_or(0.0) / 100.0;
     }
 }
 
-fn parse_amixer(s: &str, st: &mut AudioState) {
+fn parse_amixer(s: &str, volume: &mut f32, muted: &mut bool) {
     if let Some(p) = s.find('%') {
         let before = &s[..p];
         let num: String = before
@@ -335,9 +451,9 @@ fn parse_amixer(s: &str, st: &mut AudioState) {
             .chars()
             .rev()
             .collect();
-        st.volume = num.parse::<f32>().unwrap_or(0.0) / 100.0;
+        *volume = num.parse::<f32>().unwrap_or(0.0) / 100.0;
     }
-    st.muted = s.contains("[off]");
+    *muted = s.contains("[off]");
 }
 
 fn pretty_sink(name: &str) -> String {
@@ -376,6 +492,165 @@ fn set_volume(v: f32) {
 pub fn request_volume(v: f32, shared: &Shared) {
     if let Ok(mut p) = shared.pending_volume.lock() {
         *p = Some((v, Instant::now()));
+    }
+}
+
+fn set_mic_volume(v: f32) {
+    let pct = (v.clamp(0.0, 1.5) * 100.0).round() as i32;
+    if Command::new("wpctl")
+        .arg("get-volume")
+        .arg("@DEFAULT_AUDIO_SOURCE@")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let _ = Command::new("wpctl")
+            .args(["set-volume", "@DEFAULT_AUDIO_SOURCE@", &format!("{pct}%")])
+            .stderr(Stdio::null())
+            .status();
+    } else if Command::new("pactl").arg("--version").output().is_ok() {
+        let _ = Command::new("pactl")
+            .args(["set-source-volume", "@DEFAULT_SOURCE@", &format!("{pct}%")])
+            .stderr(Stdio::null())
+            .status();
+    } else {
+        let _ = Command::new("amixer")
+            .args(["sset", "Capture", &format!("{pct}%")])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn request_mic_volume(v: f32, shared: &Shared) {
+    if let Ok(mut p) = shared.pending_mic.lock() {
+        *p = Some((v, Instant::now()));
+    }
+}
+
+pub fn toggle_mic_mute(shared: &Shared) {
+    if let Ok(mut s) = shared.state.lock() {
+        s.audio.mic_muted = !s.audio.mic_muted;
+    }
+    spawn(|| {
+        if Command::new("wpctl")
+            .arg("get-volume")
+            .arg("@DEFAULT_AUDIO_SOURCE@")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let _ = Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+                .stderr(Stdio::null())
+                .status();
+        } else if Command::new("pactl").arg("--version").output().is_ok() {
+            let _ = Command::new("pactl")
+                .args(["set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
+                .stderr(Stdio::null())
+                .status();
+        } else {
+            let _ = Command::new("amixer")
+                .args(["sset", "Capture", "toggle"])
+                .stderr(Stdio::null())
+                .status();
+        }
+    });
+}
+
+// ---------------------------------------------------------- brightness --
+
+/// Read one display's brightness for the dashboard. Runs `ddcutil detect` and
+/// then `getvcp`; the DDC thread absorbs the ~1.3 s.
+///
+/// Always re-detects: `ddcutil` numbers displays in i2c-bus order over what
+/// is currently plugged in, so unplugging a lower-bus monitor renumbers the
+/// rest. A cached number would then read (and write) the wrong screen while
+/// `getvcp` still succeeds. The number in the state is only reused for slider
+/// writes during the same open, never to skip this detect.
+fn read_brightness(connector: &str) -> BrightnessState {
+    let mut st = BrightnessState {
+        connector: connector.to_string(),
+        ready: true,
+        ..BrightnessState::default()
+    };
+    let Some(detect) = run("ddcutil", &["detect"]) else {
+        st.hint = "ddcutil is not available".into();
+        return st;
+    };
+    let Some(display) = brightness::parse_detect(&detect, connector) else {
+        st.hint = format!("no DDC/CI display for {connector}");
+        return st;
+    };
+    st.display = display;
+    let Some((raw, max)) = run(
+        "ddcutil",
+        &["-d", &display.to_string(), "getvcp", "10", "--brief"],
+    )
+    .and_then(|out| brightness::parse_vcp(&out)) else {
+        st.hint = "this display did not answer DDC/CI".into();
+        return st;
+    };
+    st.available = true;
+    st.raw = raw;
+    st.max = max;
+    st.percent = brightness::percent_from_raw(raw, max);
+    st
+}
+
+/// Send a slider value to the display. Returns true when the state changed.
+fn write_brightness(shared: &Shared, percent: u32) -> bool {
+    let (display, max) = match shared.state.lock() {
+        Ok(s) if s.brightness.available => (s.brightness.display, s.brightness.max),
+        _ => return false,
+    };
+    let raw = brightness::raw_from_percent(percent, max);
+    let _ = Command::new("ddcutil")
+        .args(["-d", &display.to_string(), "setvcp", "10", &raw.to_string()])
+        .stderr(Stdio::null())
+        .status();
+    if let Ok(mut s) = shared.state.lock() {
+        if s.brightness.available {
+            s.brightness.raw = raw;
+            s.brightness.percent = brightness::percent_from_raw(raw, max);
+            return true;
+        }
+    }
+    false
+}
+
+/// Ask for a fresh read of the display under `connector` (startup and open).
+pub fn brightness_refresh(shared: &Shared, connector: &str) {
+    if connector.is_empty() {
+        return;
+    }
+    // Show "reading…" instead of a stale value from another monitor until
+    // the worker answers.
+    if let Ok(mut s) = shared.state.lock() {
+        s.brightness.reading(connector);
+    }
+    if let Ok(mut p) = shared.pending_brightness.lock() {
+        *p = Some(BrightnessCmd::Refresh(connector.to_string()));
+    }
+}
+
+/// Queue a slider value. `force` writes immediately (pointer released);
+/// otherwise the worker waits for the drag to settle.
+pub fn brightness_set(shared: &Shared, percent: u32, force: bool) {
+    // Optimistic local value: the next service snapshot must not yank the
+    // slider back to the old brightness while the debounced write is in
+    // flight (the UI thread never waits for ddcutil).
+    if let Ok(mut s) = shared.state.lock() {
+        if s.brightness.available {
+            let max = s.brightness.max;
+            let raw = brightness::raw_from_percent(percent, max);
+            s.brightness.raw = raw;
+            s.brightness.percent = brightness::percent_from_raw(raw, max);
+        }
+    }
+    if let Ok(mut p) = shared.pending_brightness.lock() {
+        *p = Some(BrightnessCmd::Set {
+            percent,
+            force,
+            at: Instant::now(),
+        });
     }
 }
 
