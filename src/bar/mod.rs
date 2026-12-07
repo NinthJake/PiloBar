@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
-use crate::config::{self, alpha, scheme, Chrome, Edge, ShapeKind, BAR_H};
+use crate::config::{self, alpha, Chrome, Edge, ShapeKind, BAR_H};
 use crate::model::Target;
 use crate::settings::{self, Section};
 use crate::ui::render::fb::Rect;
 use crate::ui::scene::{self, Corners, Item, Node, Style};
+use crate::ui::theme;
 
 pub struct BarScene {
     pub items: Vec<Item>,
@@ -186,7 +187,7 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     if w == 0 {
         return BarScene::empty();
     }
-    let s = scheme();
+    let tokens = theme::t();
     let chrome = settings::chrome();
     let shape = settings::shape();
     let on_top = settings::edge() == Edge::Top;
@@ -241,7 +242,8 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     };
 
     let mut items: Vec<Item> = Vec::new();
-    let bg = alpha(s.bg, opacity);
+    // M3 surface role at the user's bar opacity; silhouettes stay pilo's.
+    let bg = alpha(tokens.surface_container_base(), opacity);
 
     match chrome {
         Chrome::Flush => {
@@ -255,7 +257,7 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
             let y = if on_top { h - 2 } else { 0 };
             items.push(Item::Rect {
                 rect: Rect::new(0, y, w, 2),
-                style: Style::default().bg(alpha(s.line, opacity)),
+                style: Style::default().bg(alpha(tokens.outline_variant, opacity)),
                 tag: None,
             });
         }

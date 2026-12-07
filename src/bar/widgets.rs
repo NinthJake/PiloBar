@@ -1,47 +1,38 @@
 //! The bar's widgets, built as scene nodes.
 
 use crate::app::AppState;
-use crate::config::{self, alpha, glyph, scheme, Widget, BAR_H, ICON_SIZE};
+use crate::config::{self, glyph, Widget, BAR_H};
 use crate::model::{weekday_string, Panel, Target};
+use crate::ui::components;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Frame, ImageNode, Node, Place, RectNode, Row, Stack, TextNode};
+use crate::ui::theme::{self, Layer};
 
 fn hovered(app: &AppState, target: &Target) -> bool {
     app.input.hover.as_ref() == Some(target)
 }
 
-fn button(glyph_text: &str, target: Target, active: bool, base: [u8; 4], app: &AppState) -> Node {
-    let s = scheme();
-    let hov = hovered(app, &target);
-    let fg = if active || hov { s.teal } else { base };
-    Stack::new()
-        .child(RectNode::new().size(26, BAR_H).tag(target))
-        .child(RectNode::new().size(20, 26).radius(6.0).bg(if hov {
-            alpha(s.steel, 0.25)
-        } else {
-            [0, 0, 0, 0]
-        }))
-        .child(
-            TextNode::new(glyph_text)
-                .size(ICON_SIZE)
-                .family(Family::Mono)
-                .color(fg),
-        )
-        .into()
+/// The M3 state layer for a hovered bar cell (`state(on_surface_variant,
+/// Hover, surface)`); `None` when the cell is not hovered.
+fn hover_bg(app: &AppState, target: &Target) -> Option<config::Rgba> {
+    hovered(app, target).then(|| {
+        let t = theme::t();
+        theme::state(t.on_surface_variant, Layer::Hover, t.surface)
+    })
 }
 
 fn launcher(app: &AppState) -> Node {
-    button(
+    components::icon_button_size(
+        app,
         glyph::LAUNCHER,
         Target::Launcher,
         app.model.panel == Some(Panel::Launcher),
-        scheme().fg,
-        app,
+        32,
     )
 }
 
 fn taskbar(app: &AppState) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let groups = app.model.task_groups();
     let mut row = Row::new().gap(2);
     let shown = groups.len().min(6);
@@ -59,14 +50,22 @@ fn taskbar(app: &AppState) -> Node {
             .and_then(|ai| app.model.apps.get(ai))
             .and_then(|a| app.icons.get(&a.icon, 20))
             .or_else(|| app.icons.get(&label, 20));
-        let hov = hovered(app, &Target::Taskbar(g));
-        let mut cell = Stack::new()
-            .child(RectNode::new().size(30, BAR_H).tag(Target::Taskbar(g)))
-            .child(RectNode::new().size(24, 26).radius(6.0).bg(if hov {
-                alpha(s.steel, 0.25)
-            } else {
-                [0, 0, 0, 0]
-            }));
+        let mut cell = Stack::new().child(RectNode::new().size(30, BAR_H).tag(Target::Taskbar(g)));
+        if active {
+            cell = cell.child(
+                RectNode::new()
+                    .size(28, 28)
+                    .radius(theme::SHAPE_FULL)
+                    .bg(t.secondary_container),
+            );
+        } else if let Some(bg) = hover_bg(app, &Target::Taskbar(g)) {
+            cell = cell.child(
+                RectNode::new()
+                    .size(28, 28)
+                    .radius(theme::SHAPE_FULL)
+                    .bg(bg),
+            );
+        }
         match icon {
             Some(px) => {
                 cell = cell.child(ImageNode::new(px).size(20).radius(0.0));
@@ -78,47 +77,48 @@ fn taskbar(app: &AppState) -> Node {
                     .unwrap_or('?')
                     .to_uppercase()
                     .to_string();
-                cell = cell.child(
-                    Frame::new(
-                        TextNode::new(letter)
-                            .size(config::FONT_CAPTION)
-                            .family(Family::Mono)
-                            .color(s.fg)
-                            .halign(crate::ui::scene::HAlign::Center),
-                    )
-                    .size(18, 18)
-                    .radius(5.0)
-                    .bg(alpha(s.steel, 0.22)),
-                );
-            }
-        }
-        if active {
-            cell = cell.child(
-                Frame::new(
-                    Place::new(RectNode::new().size(16, 2).radius(1.0).bg(s.teal)).at(7, 27),
+                let (ink, bg) = if active {
+                    (t.on_secondary_container, None)
+                } else {
+                    (t.on_primary_container, Some(t.primary_container))
+                };
+                let mut chip = Frame::new(
+                    TextNode::new(letter)
+                        .size(theme::TYPE_BODY_SMALL)
+                        .tracking(theme::TRACK_BODY)
+                        .family(Family::Mono)
+                        .color(ink)
+                        .halign(crate::ui::scene::HAlign::Center),
                 )
-                .size(30, BAR_H),
-            );
+                .size(18, 18)
+                .radius(theme::SHAPE_SM);
+                if let Some(c) = bg {
+                    chip = chip.bg(c);
+                }
+                cell = cell.child(chip);
+            }
         }
         row = row.child(cell);
     }
     if groups.len() > shown {
         let extra = groups.len() - shown;
-        let hov = hovered(app, &Target::TaskbarOverflow);
+        let mut cell =
+            Stack::new().child(RectNode::new().size(30, BAR_H).tag(Target::TaskbarOverflow));
+        if let Some(bg) = hover_bg(app, &Target::TaskbarOverflow) {
+            cell = cell.child(
+                RectNode::new()
+                    .size(28, 28)
+                    .radius(theme::SHAPE_FULL)
+                    .bg(bg),
+            );
+        }
         row = row.child(
-            Stack::new()
-                .child(RectNode::new().size(30, BAR_H).tag(Target::TaskbarOverflow))
-                .child(RectNode::new().size(24, 26).radius(6.0).bg(if hov {
-                    alpha(s.steel, 0.25)
-                } else {
-                    [0, 0, 0, 0]
-                }))
-                .child(
-                    TextNode::new(format!("+{extra}"))
-                        .size(config::FONT_SMALL)
-                        .family(Family::Mono)
-                        .color(if hov { s.teal } else { s.fg }),
-                ),
+            cell.child(
+                TextNode::new(format!("+{extra}"))
+                    .size(theme::TYPE_BODY_MEDIUM)
+                    .family(Family::Mono)
+                    .color(t.on_surface),
+            ),
         );
     }
     row.into()
@@ -128,7 +128,7 @@ fn taskbar(app: &AppState) -> Node {
 const WS_CELL_W: u32 = 26;
 
 fn workspaces(app: &AppState, out_idx: usize) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let name = &app.outs[out_idx].name;
     let active = app.model.comp.workspace_on(name).unwrap_or(-1);
     let mut ids: Vec<i32> = if crate::settings::occupied_workspaces() {
@@ -156,36 +156,42 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         let occupied = ws.is_some_and(|w| w.windows > 0);
         let hov = hovered(app, &Target::Workspace(id));
         let color = if is_active {
-            s.teal
+            t.on_secondary_container
         } else if ws.is_some_and(|w| w.urgent) {
-            s.error
+            t.error
         } else if occupied {
-            s.fg
+            t.on_surface
         } else {
-            s.muted
+            t.on_surface_variant
         };
-        let mut cell = Stack::new()
-            .child(RectNode::new().size(WS_CELL_W, BAR_H).tag(Target::Workspace(id)))
-            .child(
-                TextNode::new(id.to_string())
-                    .size(if is_active {
-                        config::FONT_TITLE
-                    } else if hov {
-                        config::FONT_SIZE
-                    } else {
-                        config::FONT_SMALL
-                    })
-                    .family(Family::Mono)
-                    .color(color),
-            );
+        let size = if is_active {
+            theme::TYPE_HEADLINE_SMALL
+        } else if hov {
+            theme::TYPE_TITLE_MEDIUM
+        } else {
+            theme::TYPE_BODY_MEDIUM
+        };
+        let mut cell = Stack::new().child(
+            RectNode::new()
+                .size(WS_CELL_W, BAR_H)
+                .tag(Target::Workspace(id)),
+        );
         if is_active {
+            // M3 navigation-bar idiom: the indicator pill carries the active
+            // cell, replacing the old 2 px teal underline.
             cell = cell.child(
-                Frame::new(
-                    Place::new(RectNode::new().size(WS_CELL_W, 2).radius(1.0).bg(s.teal)).at(0, 30),
-                )
-                .size(WS_CELL_W, BAR_H),
+                RectNode::new()
+                    .size(WS_CELL_W, 28)
+                    .radius(theme::SHAPE_FULL)
+                    .bg(t.secondary_container),
             );
         }
+        cell = cell.child(
+            TextNode::new(id.to_string())
+                .size(size)
+                .family(Family::Mono)
+                .color(color),
+        );
         row = row.child(cell);
     }
     row.into()
@@ -211,93 +217,90 @@ fn clock_text(app: &AppState) -> String {
 }
 
 fn clock(app: &AppState) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let text = clock_text(app);
-    let w = app
-        .fonts
-        .measure(Family::Sans, &text, config::FONT_SIZE, 0.0)
-        + 24;
-    let hov = hovered(app, &Target::Clock);
-    Stack::new()
-        .child(RectNode::new().size(w, BAR_H).tag(Target::Clock))
-        .child(
+    let w = app.fonts.measure(
+        Family::Sans,
+        &text,
+        theme::TYPE_TITLE_MEDIUM,
+        theme::TRACK_TITLE,
+    ) + 24;
+    let mut stack = Stack::new().child(RectNode::new().size(w, BAR_H).tag(Target::Clock));
+    if let Some(bg) = hover_bg(app, &Target::Clock) {
+        stack = stack.child(
             RectNode::new()
                 .size(w.saturating_sub(6), 26)
-                .radius(6.0)
-                .bg(if hov {
-                    alpha(s.steel, 0.25)
-                } else {
-                    [0, 0, 0, 0]
-                }),
-        )
+                .radius(theme::SHAPE_FULL)
+                .bg(bg),
+        );
+    }
+    stack
         .child(
             TextNode::new(text)
-                .size(config::FONT_SIZE)
+                .size(theme::TYPE_TITLE_MEDIUM)
+                .tracking(theme::TRACK_TITLE)
                 .family(Family::Sans)
-                .color(s.teal),
+                .color(t.primary),
         )
         .into()
 }
 
 fn network(app: &AppState) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let g = if app.model.net.wired {
         glyph::ETHERNET
     } else {
         glyph::WIFI
     };
     let base = if app.model.net.connected {
-        s.fg
+        t.on_surface
     } else {
-        s.error
+        t.error
     };
-    let active = app.model.panel == Some(Panel::Dashboard);
-    let hov = hovered(app, &Target::Network);
-    let mut stack = Stack::new()
-        .child(RectNode::new().size(26, BAR_H).tag(Target::Network))
-        .child(RectNode::new().size(20, 26).radius(6.0).bg(if hov {
-            alpha(s.steel, 0.25)
-        } else {
-            [0, 0, 0, 0]
-        }))
-        .child(
-            TextNode::new(g)
-                .size(ICON_SIZE)
-                .family(Family::Mono)
-                .color(if active || hov { s.teal } else { base }),
-        );
+    let selected = app.model.panel == Some(Panel::Dashboard);
+    let mut node = components::icon_button_colored(app, g, Target::Network, selected, base, 32);
     if app.model.bt.devices.iter().any(|d| d.connected) {
-        stack = stack.child(
-            Frame::new(Place::new(RectNode::new().size(5, 5).radius(2.5).bg(s.teal)).at(19, 3))
-                .size(26, BAR_H),
-        );
+        node = Stack::new()
+            .child(node)
+            .child(
+                Frame::new(
+                    Place::new(
+                        RectNode::new()
+                            .size(5, 5)
+                            .radius(theme::SHAPE_FULL)
+                            .bg(t.primary),
+                    )
+                    .at(24, 3),
+                )
+                .size(32, BAR_H),
+            )
+            .into();
     }
-    stack.into()
+    node
 }
 
 fn sound(app: &AppState) -> Node {
-    let s = scheme();
     let g = if app.model.audio.muted || app.model.audio.volume <= 0.001 {
         glyph::VOLUME_MUTE
     } else {
         glyph::VOLUME
     };
-    button(
+    components::icon_button_size(
+        app,
         g,
         Target::Sound,
         app.model.panel == Some(Panel::Dashboard),
-        s.fg,
-        app,
+        32,
     )
 }
 
 fn settings(app: &AppState) -> Node {
-    button(
+    components::icon_button_size(
+        app,
         glyph::SETTINGS,
         Target::Settings,
         app.settings_open(),
-        scheme().fg,
-        app,
+        32,
     )
 }
 
