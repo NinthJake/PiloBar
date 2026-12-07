@@ -228,7 +228,11 @@ impl Node {
             Node::Pad(p) => p.child.layout(inset(area, &p.insets), ctx, out),
             Node::Frame(f) => {
                 let m = self.measure(ctx);
-                let w = f.size.map(|z| z.w).unwrap_or(m.w).min(area.w);
+                let w = match f.size {
+                    Some(z) if z.w > 0 => z.w,
+                    _ => m.w,
+                }
+                .min(area.w);
                 let h = match f.size {
                     Some(z) if z.h > 0 => z.h,
                     _ => m.h,
