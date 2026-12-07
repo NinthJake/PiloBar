@@ -4,7 +4,7 @@
 use crate::app::AppState;
 use crate::config::glyph;
 use crate::model::{Target, TaskGroup};
-use crate::panels::{header, row, wrap};
+use crate::panels::{elide, header, row};
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Align, Column, Frame, ImageNode, Node, RectNode, Row, Stack, TextNode};
 use crate::ui::theme::{self, Layer};
@@ -87,7 +87,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     let mut col = Column::new()
         .gap(4)
         .align(Align::Stretch)
-        .child(header(&title));
+        .child(header(&elide(
+            Family::Sans,
+            &title,
+            inner,
+            &app.fonts,
+            theme::TYPE_TITLE_LARGE,
+        )));
 
     if selected.is_empty() {
         col = col.child(
@@ -102,11 +108,17 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         let mut body = Column::new().gap(2).align(Align::Stretch);
         if !single {
             body = body.child(
-                TextNode::new(group.name.clone())
-                    .size(theme::TYPE_LABEL_SMALL)
-                    .family(Family::Sans)
-                    .tracking(theme::TRACK_LABEL)
-                    .color(t.on_surface_variant),
+                TextNode::new(elide(
+                    Family::Sans,
+                    &group.name,
+                    inner,
+                    &app.fonts,
+                    theme::TYPE_LABEL_SMALL,
+                ))
+                .size(theme::TYPE_LABEL_SMALL)
+                .family(Family::Sans)
+                .tracking(theme::TRACK_LABEL)
+                .color(t.on_surface_variant),
             );
         }
 
@@ -115,14 +127,18 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 continue;
             };
             let active = app.model.comp.active.as_deref() == Some(c.address.as_str());
-            let title = wrap(
+            // The text column is pinned to the space left of the close button:
+            // a long unbreakable title (a path, a URL) elides instead of
+            // widening the row and pushing the × off the card.
+            let text_w = inner.saturating_sub(70);
+            let title = elide(
+                Family::Sans,
                 if c.title.is_empty() {
                     c.app_name()
                 } else {
                     &c.title
                 },
-                inner.saturating_sub(70),
-                1,
+                text_w,
                 &app.fonts,
                 theme::TYPE_TITLE_MEDIUM,
             );
@@ -131,6 +147,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             } else {
                 format!("ws {}  ·  {}", c.workspace, c.monitor)
             };
+            let meta = elide(
+                Family::Mono,
+                &meta,
+                text_w,
+                &app.fonts,
+                theme::TYPE_BODY_SMALL,
+            );
             let ink = if active {
                 t.on_secondary_container
             } else {
@@ -143,7 +166,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                         .size(theme::TYPE_TITLE_MEDIUM)
                         .family(Family::Sans)
                         .tracking(theme::TRACK_TITLE)
-                        .color(ink),
+                        .color(ink)
+                        .width(text_w)
+                        .clip(),
                 )
                 .child(
                     TextNode::new(meta)
@@ -153,7 +178,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                             t.on_secondary_container
                         } else {
                             t.on_surface_variant
-                        }),
+                        })
+                        .width(text_w)
+                        .clip(),
                 );
             let content = Row::new()
                 .gap(6)
@@ -241,17 +268,26 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             .first()
             .and_then(|g| g.app)
             .is_some_and(|ai| app.native_quit_available(ai));
+    let hint = if native_quit {
+        "Click to focus · × closes · last window quits · Quit stops the app"
+    } else if single {
+        "Click a window to focus · × closes · actions launch"
+    } else {
+        "Click a window to focus · × closes"
+    };
     col = col.child(
-        TextNode::new(if native_quit {
-            "Click to focus · × closes · last window quits · Quit stops the app"
-        } else if single {
-            "Click a window to focus · × closes · actions launch"
-        } else {
-            "Click a window to focus · × closes"
-        })
+        TextNode::new(elide(
+            Family::Sans,
+            hint,
+            inner,
+            &app.fonts,
+            theme::TYPE_LABEL_SMALL,
+        ))
         .size(theme::TYPE_LABEL_SMALL)
         .family(Family::Sans)
-        .color(t.on_surface_variant),
+        .color(t.on_surface_variant)
+        .width(inner)
+        .clip(),
     );
     col.into()
 }
