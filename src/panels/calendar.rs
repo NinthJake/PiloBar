@@ -1,13 +1,14 @@
 //! Calendar panel: month grid with week numbers and today highlight.
 
 use crate::app::AppState;
-use crate::config::{self, alpha, glyph, scheme};
+use crate::config::{self, glyph};
 use crate::holidays;
 use crate::model::{days_in_month, today_ymd, weekday, Target};
 use crate::panels::icon_button;
 use crate::settings;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Align, Column, Frame, HAlign, Node, Place, RectNode, Row, Stack, TextNode};
+use crate::ui::theme::{self, Layer};
 
 fn month_name(m: u32) -> &'static str {
     const N: [&str; 12] = [
@@ -28,30 +29,33 @@ fn month_name(m: u32) -> &'static str {
 }
 
 fn text_button(label: &str, target: Target, app: &AppState) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let w = app
         .fonts
-        .measure(Family::Sans, label, config::FONT_SMALL, 0.0)
+        .measure(Family::Sans, label, theme::TYPE_BODY_MEDIUM, 0.0)
         + 16;
     let hov = app.input.hover.as_ref() == Some(&target);
-    Stack::new()
-        .child(RectNode::new().size(w, 24).tag(target))
-        .child(RectNode::new().size(w, 24).radius(6.0).bg(if hov {
-            alpha(s.steel, 0.25)
-        } else {
-            alpha(s.line, 0.6)
-        }))
+    let mut stack = Stack::new().child(RectNode::new().size(w, 24).tag(target));
+    if hov {
+        stack = stack.child(
+            RectNode::new()
+                .size(w, 24)
+                .radius(theme::SHAPE_FULL)
+                .bg(config::alpha(t.primary, Layer::Hover.alpha())),
+        );
+    }
+    stack
         .child(
             TextNode::new(label)
-                .size(config::FONT_SMALL)
+                .size(theme::TYPE_BODY_MEDIUM)
                 .family(Family::Sans)
-                .color(if hov { s.teal } else { s.fg }),
+                .color(t.primary),
         )
         .into()
 }
 
 pub fn build(app: &AppState, inner: u32) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let (ty, tm, td) = today_ymd();
     let (y, m) = (app.model.cal_year, app.model.cal_month.min(11));
     let today = (ty, tm, td) == (y, m, td);
@@ -61,9 +65,10 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         .child(icon_button(glyph::LEFT, Target::CalPrev, false, app))
         .child(
             TextNode::new(format!("{} {}", month_name(m), y))
-                .size(config::FONT_HEAD)
+                .size(theme::TYPE_TITLE_LARGE)
                 .family(Family::Sans)
-                .color(s.fg),
+                .tracking(theme::TRACK_TITLE)
+                .color(t.on_surface),
         )
         .spacer()
         .child(text_button("Today", Target::CalToday, app))
@@ -83,9 +88,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     if week_numbers {
         wd_row = wd_row.child(
             TextNode::new("Wk")
-                .size(config::FONT_MICRO)
+                .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Mono)
-                .color(s.muted)
+                .color(t.on_surface_variant)
                 .width(cell_w)
                 .halign(HAlign::Center),
         );
@@ -93,9 +98,10 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     for d in wd_names.drain(..) {
         wd_row = wd_row.child(
             TextNode::new(d)
-                .size(config::FONT_MICRO)
+                .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Mono)
-                .color(s.muted)
+                .tracking(theme::TRACK_LABEL)
+                .color(t.on_surface_variant)
                 .width(cell_w)
                 .halign(HAlign::Center),
         );
@@ -115,9 +121,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             let week_no = iso_week_of_cell(y, m, 1 - offset as i32 + (w * 7) as i32);
             r = r.child(
                 TextNode::new(week_no.to_string())
-                    .size(config::FONT_MICRO)
+                    .size(theme::TYPE_LABEL_SMALL)
                     .family(Family::Mono)
-                    .color(s.muted)
+                    .color(t.on_surface_variant)
                     .width(cell_w)
                     .halign(HAlign::Center),
             );
@@ -141,37 +147,57 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             let code = date_code(cy, cm, cd);
             let target = Target::CalDay(code);
             let hov = app.input.hover.as_ref() == Some(&target);
-            let bg = if is_today {
-                alpha(s.teal, 0.18)
-            } else if hov {
-                alpha(s.steel, 0.14)
+            let color = if dimmed {
+                t.on_surface_variant
             } else {
-                [0, 0, 0, 0]
-            };
-            let color = if is_today {
-                s.teal
-            } else if holiday.is_some() {
-                s.warning
-            } else if dimmed {
-                alpha(s.muted, 0.75)
-            } else {
-                s.fg
+                t.on_surface
             };
             let inner_w = cell_w.saturating_sub(2);
-            let mut cell = Stack::new()
-                .child(RectNode::new().size(inner_w, 24).tag(target).radius(5.0))
-                .child(RectNode::new().size(inner_w, 24).radius(5.0).bg(bg))
-                .child(
-                    TextNode::new(shown.to_string())
-                        .size(config::FONT_CAPTION)
-                        .family(Family::Mono)
-                        .color(color),
+            let mut cell = Stack::new().child(
+                RectNode::new()
+                    .size(inner_w, 24)
+                    .tag(target)
+                    .radius(theme::SHAPE_FULL),
+            );
+            if hov {
+                // The only "selected" day pilo has is the one under the
+                // pointer (a day click is a no-op): the M3 hover state layer.
+                cell = cell.child(
+                    RectNode::new()
+                        .size(inner_w, 24)
+                        .radius(theme::SHAPE_FULL)
+                        .bg(theme::state(
+                            t.on_surface,
+                            Layer::Hover,
+                            t.surface_container_low,
+                        )),
                 );
+            }
+            if is_today {
+                // Today is marked with M3's date-picker ring.
+                cell = cell.child(
+                    RectNode::new()
+                        .size(inner_w, 24)
+                        .radius(theme::SHAPE_FULL)
+                        .border(1.0, t.outline),
+                );
+            }
+            cell = cell.child(
+                TextNode::new(shown.to_string())
+                    .size(config::FONT_CAPTION)
+                    .family(Family::Mono)
+                    .color(color),
+            );
             if holiday.is_some() {
                 cell = cell.child(
                     Frame::new(
-                        Place::new(RectNode::new().size(4, 4).radius(2.0).bg(s.warning))
-                            .at((inner_w / 2) as i32 - 2, 20),
+                        Place::new(
+                            RectNode::new()
+                                .size(4, 4)
+                                .radius(theme::SHAPE_FULL)
+                                .bg(t.tertiary),
+                        )
+                        .at((inner_w / 2) as i32 - 2, 20),
                     )
                     .size(inner_w, 24),
                 );
@@ -204,15 +230,11 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     } else {
         String::new()
     };
-    let footer_is_holiday = !footer_text.is_empty() && !footer_text.starts_with("Scroll");
     let footer = TextNode::new(footer_text)
-        .size(config::FONT_MICRO)
+        .size(theme::TYPE_BODY_SMALL)
         .family(Family::Sans)
-        .color(if footer_is_holiday {
-            s.warning
-        } else {
-            s.muted
-        });
+        .tracking(theme::TRACK_BODY)
+        .color(t.on_surface_variant);
 
     let date_of = |y: i32, _: u32, d: u32| (y, d);
     let _ = date_of;

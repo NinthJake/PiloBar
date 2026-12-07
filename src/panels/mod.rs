@@ -13,11 +13,12 @@ pub mod workspaces;
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
-use crate::config::{self, alpha, scheme, PANEL_RADIUS};
+use crate::config::{self, alpha};
 use crate::model::{Panel, Target};
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::{Family, FontSet};
 use crate::ui::scene::{self, Ctx, Frame, Item, Node, Style};
+use crate::ui::theme::{self, Layer};
 
 pub struct PanelScene {
     pub items: Vec<Item>,
@@ -25,11 +26,11 @@ pub struct PanelScene {
 }
 
 pub fn card_style() -> Style {
-    let s = scheme();
+    let t = theme::t();
     Style::default()
-        .bg(alpha(s.bg, 0.94))
-        .radius(PANEL_RADIUS)
-        .border(1.0, alpha(s.line, 0.9))
+        .bg(alpha(t.surface_container_low, 0.97))
+        .radius(theme::SHAPE_LG)
+        .border(1.0, alpha(t.outline_variant, 0.9))
 }
 
 pub fn inner_width(panel: Panel) -> u32 {
@@ -45,12 +46,14 @@ pub fn inner_width(panel: Panel) -> u32 {
     }
 }
 
+/// A panel's title, in M3's headline voice.
 pub fn header(text: &str) -> Node {
-    crate::ui::scene::TextNode::new(text.to_uppercase())
-        .size(config::FONT_CAPTION)
+    let t = theme::t();
+    crate::ui::scene::TextNode::new(text)
+        .size(theme::TYPE_TITLE_LARGE)
         .family(Family::Sans)
-        .tracking(0.8)
-        .color(scheme().muted)
+        .tracking(theme::TRACK_TITLE)
+        .color(t.on_surface)
         .into()
 }
 
@@ -118,7 +121,8 @@ pub fn wrap(text: &str, max_w: u32, max_lines: usize, fonts: &FontSet, size: f32
     lines.join("\n")
 }
 
-/// A left-aligned list row with hover/selected fill and a tag.
+/// A left-aligned M3 list row: selected rows sit on the secondary container,
+/// hovered ones take a state layer over the panel surface.
 pub fn row(
     content: impl Into<Node>,
     inner: u32,
@@ -128,46 +132,36 @@ pub fn row(
     app: &AppState,
 ) -> Node {
     let content: Node = content.into();
-    let s = scheme();
+    let t = theme::t();
     let hov = tag
         .as_ref()
         .is_some_and(|t| app.input.hover.as_ref() == Some(t));
     let bg = if selected {
-        alpha(s.teal, 0.16)
+        Some(t.secondary_container)
     } else if hov {
-        alpha(s.steel, 0.18)
+        Some(theme::state(
+            t.on_surface,
+            Layer::Hover,
+            t.surface_container_low,
+        ))
     } else {
-        [0, 0, 0, 0]
+        None
     };
-    let mut f = Frame::new(content).size(inner, height).radius(6.0).bg(bg);
+    let mut f = Frame::new(content)
+        .size(inner, height)
+        .radius(theme::SHAPE_MD);
+    if let Some(c) = bg {
+        f = f.bg(c);
+    }
     if let Some(t) = tag {
         f = f.tag(t);
     }
     f.into()
 }
 
+/// A 32 px icon button for panel headers (the M3 icon-button style).
 pub fn icon_button(glyph_text: &str, target: Target, active: bool, app: &AppState) -> Node {
-    let s = scheme();
-    let hov = app.input.hover.as_ref() == Some(&target);
-    crate::ui::scene::Stack::new()
-        .child(crate::ui::scene::RectNode::new().size(26, 26).tag(target))
-        .child(
-            crate::ui::scene::RectNode::new()
-                .size(22, 22)
-                .radius(5.0)
-                .bg(if hov {
-                    alpha(s.steel, 0.25)
-                } else {
-                    [0, 0, 0, 0]
-                }),
-        )
-        .child(
-            crate::ui::scene::TextNode::new(glyph_text)
-                .size(config::FONT_SIZE)
-                .family(Family::Mono)
-                .color(if active || hov { s.teal } else { s.fg }),
-        )
-        .into()
+    crate::ui::components::icon_button_size(app, glyph_text, target, active, 32)
 }
 
 pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
@@ -215,12 +209,13 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         Panel::Workspaces => workspaces::build(app, inner),
         Panel::Dashboard => unreachable!("the dashboard has its own surface"),
     };
+    let t = theme::t();
     let card: Node = Frame::new(content)
         .size(w, fixed_h.unwrap_or(0))
         .pad(16)
-        .radius(PANEL_RADIUS)
-        .bg(alpha(scheme().bg, 0.94))
-        .border(1.0, alpha(scheme().line, 0.9))
+        .radius(theme::SHAPE_LG)
+        .bg(alpha(t.surface_container_low, 0.97))
+        .border(1.0, alpha(t.outline_variant, 0.9))
         .tag(Target::PanelBody)
         .into();
 
