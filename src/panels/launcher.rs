@@ -57,6 +57,15 @@ fn power_button(
         .into()
 }
 
+/// First result row drawn so the selected one is inside the window.
+fn window_start(sel: usize, len: usize, visible: usize) -> usize {
+    if visible == 0 || len <= visible {
+        0
+    } else {
+        sel.min(len - 1).saturating_sub(visible - 1)
+    }
+}
+
 pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
     let t = theme::t();
     let q = &app.model.launcher_query;
@@ -93,18 +102,15 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
 
     let results = &app.model.launcher_results;
     let sel = app.model.launcher_sel.min(results.len().saturating_sub(1));
-    let start = if results.len() > 8 {
-        sel.saturating_sub(7)
-    } else {
-        0
-    };
     let mut visible = if centered { 8 } else { 7 };
-    // The confirm row's 40 px buttons are 10 px taller than the power row, and
-    // the centred launcher card's height is fixed: keep one result row back
-    // while a power confirmation is showing so Cancel/Yes stay inside it.
-    if centered && app.model.power_confirm.is_some() {
+    // The confirm row's 40 px buttons are 10 px taller than the compact power
+    // row and the launcher card's height is fixed (560 centred, 520 anchored):
+    // keep one result row back while a power confirmation is showing so
+    // Cancel/Yes stay inside the card.
+    if app.model.power_confirm.is_some() {
         visible -= 1;
     }
+    let start = window_start(sel, results.len(), visible);
     let mut col = Column::new().gap(6).align(Align::Stretch).child(field);
     if results.is_empty() {
         col = col.child(
@@ -333,4 +339,23 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
     };
     col = col.child(footer);
     col.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_start;
+
+    #[test]
+    fn the_selected_result_stays_inside_the_drawn_window() {
+        // While the power confirm is up the list shows one row less: the 8th
+        // match (sel = 7 over 9 results) must scroll into view.
+        assert_eq!(window_start(7, 9, 7), 1);
+        assert_eq!(window_start(7, 9, 8), 0);
+        assert_eq!(window_start(8, 9, 8), 1);
+        assert_eq!(window_start(8, 9, 7), 2);
+        assert_eq!(window_start(0, 9, 7), 0);
+        // Shorter than the window, or empty: always start at the top.
+        assert_eq!(window_start(3, 5, 8), 0);
+        assert_eq!(window_start(0, 0, 8), 0);
+    }
 }
