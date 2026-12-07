@@ -1,39 +1,18 @@
 //! Network panel: backend status, Wi-Fi list, connect / radio / scan.
+//! The legacy popup next to the dashboard; the same M3 roles and list items.
 
 use crate::app::AppState;
-use crate::config::{self, alpha, glyph, scheme};
+use crate::config::{self, glyph};
 use crate::model::Target;
-use crate::panels::{header, row};
+use crate::panels::header;
+use crate::ui::components::{self, Button};
 use crate::ui::render::font::Family;
-use crate::ui::scene::{Align, Column, Frame, HAlign, Node, RectNode, Row, Stack, TextNode};
-
-fn text_button(label: &str, target: Target, app: &AppState, active: bool) -> Node {
-    let s = scheme();
-    let hov = app.input.hover.as_ref() == Some(&target);
-    let w = app
-        .fonts
-        .measure(Family::Sans, label, config::FONT_CAPTION, 0.0)
-        + 14;
-    Stack::new()
-        .child(RectNode::new().size(w, 24).tag(target))
-        .child(RectNode::new().size(w, 24).radius(6.0).bg(if active {
-            alpha(s.teal, 0.2)
-        } else if hov {
-            alpha(s.steel, 0.22)
-        } else {
-            alpha(s.line, 0.55)
-        }))
-        .child(
-            TextNode::new(label)
-                .size(config::FONT_CAPTION)
-                .family(Family::Sans)
-                .color(if active || hov { s.teal } else { s.fg }),
-        )
-        .into()
-}
+use crate::ui::scene::style::Insets;
+use crate::ui::scene::{Align, Column, Corners, Frame, Node, Row, TextNode};
+use crate::ui::theme;
 
 pub fn build(app: &AppState, inner: u32) -> Node {
-    let s = scheme();
+    let tk = theme::t();
     let n = &app.model.net;
     let connected = n.connected;
     let title = if n.wired && connected {
@@ -58,63 +37,72 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     };
 
     let status = Row::new()
-        .gap(10)
+        .gap(12)
         .child(
-            Stack::new()
-                .child(
-                    RectNode::new()
-                        .size(36, 36)
-                        .radius(8.0)
-                        .bg(alpha(s.line, 0.5)),
-                )
-                .child(
-                    TextNode::new(if n.wired {
-                        glyph::ETHERNET
-                    } else {
-                        glyph::WIFI
-                    })
-                    .size(config::FONT_TITLE)
-                    .family(Family::Mono)
-                    .color(if connected { s.teal } else { s.error }),
-                ),
+            Frame::new(
+                TextNode::new(if n.wired {
+                    glyph::ETHERNET
+                } else {
+                    glyph::WIFI
+                })
+                .size(config::FONT_TITLE)
+                .family(Family::Mono)
+                .color(tk.on_primary_container),
+            )
+            .size(40, 40)
+            .radius(theme::SHAPE_FULL)
+            .bg(tk.primary_container),
         )
         .child(
             Column::new()
                 .gap(1)
                 .child(
                     TextNode::new(title)
-                        .size(config::FONT_HEAD)
+                        .size(theme::TYPE_TITLE_MEDIUM)
+                        .tracking(theme::TRACK_TITLE)
                         .family(Family::Sans)
-                        .color(if connected { s.fg } else { s.muted }),
+                        .color(tk.on_surface),
                 )
                 .child(
                     TextNode::new(sub)
-                        .size(config::FONT_MICRO)
+                        .size(theme::TYPE_LABEL_SMALL)
                         .family(Family::Mono)
-                        .color(s.muted),
+                        .color(tk.on_surface_variant),
                 ),
         )
         .spacer()
         .child(
             TextNode::new(n.backend.name())
-                .size(config::FONT_MICRO)
+                .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Mono)
-                .color(s.muted),
+                .color(tk.on_surface_variant),
         );
 
-    let mut actions = Row::new().gap(6).child(text_button(
-        if n.powered { "Radio on" } else { "Radio off" },
-        Target::NetRadio,
-        app,
-        n.powered,
-    ));
+    let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
+    let mut actions = Row::new()
+        .gap(10)
+        .child(components::switch_(
+            n.powered,
+            if n.powered { 1.0 } else { 0.0 },
+            Target::NetRadio,
+        ))
+        .child(components::button(
+            Button::Text,
+            "Scan",
+            Target::NetRefresh,
+            hov(&Target::NetRefresh),
+        ));
     if connected {
-        actions = actions.child(text_button("Disconnect", Target::NetDisconnect, app, false));
+        actions = actions.child(components::button(
+            Button::Text,
+            "Disconnect",
+            Target::NetDisconnect,
+            hov(&Target::NetDisconnect),
+        ));
     }
-    actions = actions.child(text_button("Scan", Target::NetRefresh, app, false));
 
     let mut col = Column::new()
-        .gap(10)
+        .gap(12)
         .align(Align::Stretch)
         .child(header("Network"))
         .child(status)
@@ -123,6 +111,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     if let Some(sel) = app.model.net_sel {
         if let Some(net) = n.networks.get(sel) {
             let masked: String = "•".repeat(app.model.net_pass.chars().count().min(24));
+            let empty = app.model.net_pass.is_empty();
             let field = Frame::new(
                 Row::new().gap(6).child(
                     TextNode::new(if masked.is_empty() {
@@ -130,127 +119,113 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     } else {
                         masked
                     })
-                    .size(config::FONT_SMALL)
+                    .size(theme::TYPE_BODY_MEDIUM)
                     .family(Family::Mono)
-                    .color(if app.model.net_pass.is_empty() {
-                        s.muted
+                    .color(if empty {
+                        tk.on_surface_variant
                     } else {
-                        s.fg
+                        tk.on_surface
                     }),
                 ),
             )
-            .size(inner, 30)
-            .radius(6.0)
-            .bg(alpha(s.line, 0.55));
+            .size(inner, 44)
+            .insets(Insets::xh(12, 0))
+            .corners(Corners {
+                tl: theme::SHAPE_XS,
+                tr: theme::SHAPE_XS,
+                bl: 0.0,
+                br: 0.0,
+            })
+            .bg(tk.surface_container_highest)
+            .border(1.0, tk.primary);
             col = col.child(
                 Column::new()
-                    .gap(4)
+                    .gap(6)
                     .align(Align::Stretch)
-                    .child(header(&format!("Password · {}", net.ssid)))
+                    .child(
+                        TextNode::new(format!("Password · {}", net.ssid))
+                            .size(theme::TYPE_LABEL_SMALL)
+                            .tracking(theme::TRACK_LABEL)
+                            .family(Family::Sans)
+                            .color(tk.on_surface_variant),
+                    )
                     .child(field)
                     .child(
                         TextNode::new("Enter connects · Esc closes")
-                            .size(config::FONT_MICRO)
+                            .size(theme::TYPE_BODY_SMALL)
+                            .tracking(theme::TRACK_BODY)
                             .family(Family::Sans)
-                            .color(s.muted),
+                            .color(tk.on_surface_variant),
                     ),
             );
         }
     }
 
-    col = col.child(header("Wi-Fi"));
+    col = col.child(sub_label("Wi-Fi"));
     if n.networks.is_empty() {
-        col = col.child(
-            TextNode::new(if n.busy {
-                "Scanning…"
-            } else {
-                "No networks in range"
-            })
-            .size(config::FONT_SMALL)
-            .color(s.muted),
-        );
+        col = col.child(hint(if n.busy {
+            "Scanning…"
+        } else {
+            "No networks in range"
+        }));
     } else {
         for (i, net) in n.networks.iter().take(8).enumerate() {
-            let selected = net.connected;
-            let hov = app.input.hover.as_ref() == Some(&Target::NetSsid(i));
-            let color = if selected {
-                s.teal
-            } else if hov {
-                s.teal
+            let status = if net.connected {
+                "Connected".to_string()
+            } else if net.signal > 0 {
+                format!("{}%", net.signal)
             } else {
-                s.fg
+                String::new()
             };
-            let content = Row::new()
-                .gap(8)
-                .child(
-                    TextNode::new(if net.secured {
-                        glyph::LOCK
-                    } else {
-                        glyph::WIFI
-                    })
-                    .size(config::FONT_CAPTION)
-                    .family(Family::Mono)
-                    .color(if selected { s.teal } else { s.muted }),
-                )
-                .child(
-                    TextNode::new(crate::panels::elide(
-                        Family::Sans,
-                        &net.ssid,
-                        inner.saturating_sub(110),
-                        &app.fonts,
-                        config::FONT_SMALL,
-                    ))
-                    .size(config::FONT_SMALL)
-                        .family(Family::Sans)
-                        .color(color),
-                )
-                .spacer()
-                .child(
-                    TextNode::new(if net.connected {
-                        "connected".to_string()
-                    } else if net.signal > 0 {
-                        format!("{}%", net.signal)
-                    } else {
-                        String::new()
-                    })
-                    .size(config::FONT_MICRO)
-                    .family(Family::Mono)
-                    .color(if selected {
-                        s.teal
-                    } else {
-                        s.muted
-                    })
-                    .width(64)
-                    .halign(HAlign::Right),
-                );
-            col = col.child(row(
-                content,
-                inner,
-                30,
-                selected || app.model.net_sel == Some(i),
-                Some(Target::NetSsid(i)),
+            let leading: Node = TextNode::new(if net.secured {
+                glyph::LOCK
+            } else {
+                glyph::WIFI
+            })
+            .size(config::FONT_SIZE)
+            .family(Family::Mono)
+            .color(if net.connected {
+                tk.primary
+            } else {
+                tk.on_surface_variant
+            })
+            .into();
+            let title = crate::panels::elide(
+                Family::Sans,
+                &net.ssid,
+                inner.saturating_sub(140),
+                &app.fonts,
+                theme::TYPE_BODY_MEDIUM,
+            );
+            col = col.child(components::list_item(
                 app,
+                inner,
+                Some(leading),
+                &title,
+                &status,
+                None,
+                Target::NetSsid(i),
             ));
         }
     }
 
     // Bluetooth lives here too: the bar's network pip shows its state.
-    col = col.child(header("Bluetooth"));
+    col = col.child(sub_label("Bluetooth"));
     let bt = &app.model.bt;
     if !bt.available {
-        col = col.child(
-            TextNode::new("No Bluetooth adapter")
-                .size(config::FONT_SMALL)
-                .color(s.muted),
-        );
+        col = col.child(hint("No Bluetooth adapter"));
     } else {
-        let row_head = Row::new()
-            .gap(8)
+        let head = Row::new()
+            .gap(12)
             .child(
                 TextNode::new(glyph::BLUETOOTH)
                     .size(config::FONT_SIZE)
                     .family(Family::Mono)
-                    .color(if bt.powered { s.teal } else { s.muted }),
+                    .color(if bt.powered {
+                        tk.primary
+                    } else {
+                        tk.on_surface_variant
+                    }),
             )
             .child(
                 TextNode::new(if bt.adapter.is_empty() {
@@ -258,89 +233,81 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 } else {
                     bt.adapter.clone()
                 })
-                .size(config::FONT_SMALL)
+                .size(theme::TYPE_BODY_MEDIUM)
+                .tracking(theme::TRACK_BODY)
                 .family(Family::Sans)
-                .color(if bt.powered { s.fg } else { s.muted }),
+                .color(tk.on_surface),
             )
             .spacer()
-            .child(text_button(
-                if bt.powered { "On" } else { "Off" },
-                Target::BtRadio,
-                app,
+            .child(components::switch_(
                 bt.powered,
+                if bt.powered { 1.0 } else { 0.0 },
+                Target::BtRadio,
             ));
-        col = col.child(row_head);
+        col = col.child(Frame::new(head).insets(Insets::xh(16, 0)).size(inner, 52));
         if bt.powered {
             if bt.devices.is_empty() {
-                col = col.child(
-                    TextNode::new("No paired devices")
-                        .size(config::FONT_MICRO)
-                        .family(Family::Sans)
-                        .color(s.muted),
-                );
+                col = col.child(hint("No paired devices"));
             }
             for (i, d) in bt.devices.iter().take(5).enumerate() {
-                let content = Row::new()
-                    .gap(8)
-                    .child(
-                        TextNode::new(glyph::BLUETOOTH)
-                            .size(config::FONT_CAPTION)
-                            .family(Family::Mono)
-                            .color(if d.connected { s.teal } else { s.muted }),
-                    )
-                    .child(
-                        TextNode::new(crate::panels::elide(
-                            Family::Sans,
-                            &d.name,
-                            inner.saturating_sub(120),
-                            &app.fonts,
-                            config::FONT_SMALL,
-                        ))
-                        .size(config::FONT_SMALL)
-                            .family(Family::Sans)
-                            .color(if d.connected { s.teal } else { s.fg }),
-                    )
-                    .spacer()
-                    .child(
-                        TextNode::new(if d.connected { "connected" } else { "paired" })
-                            .size(config::FONT_MICRO)
-                            .family(Family::Mono)
-                            .color(if d.connected {
-                                s.teal
-                            } else {
-                                s.muted
-                            })
-                            .width(72)
-                            .halign(HAlign::Right),
-                    );
-                col = col.child(row(
-                    content,
-                    inner,
-                    30,
-                    d.connected,
-                    Some(Target::BtDevice(i)),
+                let leading: Node = TextNode::new(glyph::BLUETOOTH)
+                    .size(config::FONT_SIZE)
+                    .family(Family::Mono)
+                    .color(if d.connected {
+                        tk.primary
+                    } else {
+                        tk.on_surface_variant
+                    })
+                    .into();
+                let title = crate::panels::elide(
+                    Family::Sans,
+                    &d.name,
+                    inner.saturating_sub(150),
+                    &app.fonts,
+                    theme::TYPE_BODY_MEDIUM,
+                );
+                col = col.child(components::list_item(
                     app,
+                    inner,
+                    Some(leading),
+                    &title,
+                    if d.connected { "Connected" } else { "Paired" },
+                    None,
+                    Target::BtDevice(i),
                 ));
             }
         }
     }
 
-    let hint = if n.powered {
+    let hint_text = if n.powered {
         "Click a network to connect · secured new networks ask for a passphrase"
     } else {
         "Wi-Fi is off"
     };
-    col = col.child(
-        TextNode::new(crate::panels::wrap(
-            hint,
-            inner,
-            3,
-            &app.fonts,
-            config::FONT_MICRO,
-        ))
-        .size(config::FONT_MICRO)
-        .family(Family::Sans)
-        .color(s.muted),
-    );
+    col = col.child(hint(&crate::panels::wrap(
+        hint_text,
+        inner,
+        3,
+        &app.fonts,
+        theme::TYPE_BODY_SMALL,
+    )));
     col.into()
+}
+
+fn sub_label(text: &str) -> Node {
+    TextNode::new(text)
+        .size(theme::TYPE_LABEL_SMALL)
+        .tracking(theme::TRACK_LABEL)
+        .family(Family::Sans)
+        .color(theme::t().on_surface_variant)
+        .into()
+}
+
+fn hint(text: &str) -> Node {
+    TextNode::new(text)
+        .size(theme::TYPE_BODY_SMALL)
+        .tracking(theme::TRACK_BODY)
+        .family(Family::Sans)
+        .color(theme::t().on_surface_variant)
+        .into()
 }

@@ -33,7 +33,7 @@ use crate::config::{self, Edge};
 use crate::model::{Model, Panel};
 use crate::services::compositor::{self, CompState};
 use crate::services::{self, Shared, Worker};
-use crate::ui::anim::{Ease, Tween};
+use crate::ui::anim::{Anim, Ease, Tween};
 use crate::ui::render::font::FontSet;
 
 use surface::{sid, Kind, Out, Surf};
@@ -92,6 +92,9 @@ pub struct AppState {
     pub flare: Tween,
     pub panel_t: Tween,
     pub panel_closing: bool,
+    /// The dashboard's Wi-Fi and Bluetooth radio handles (M3 switches),
+    /// stepped on the frame clock.
+    pub dash_switch: [Anim; 2],
 
     pub toast_out: usize,
     pub identify_until: Option<Instant>,
@@ -151,6 +154,7 @@ impl AppState {
             flare: Tween::eased(1.0, config::DUR_REVEAL, Ease::OutBack),
             panel_t: Tween::eased(1.0, config::DUR_MED, Ease::OutBack),
             panel_closing: false,
+            dash_switch: [Anim::spring(0.0, 260.0, 1.0); 2],
             toast_out: 0,
             identify_until: None,
             icons: crate::bar::icons::IconStore::new(),
@@ -781,6 +785,7 @@ impl AppState {
             || self.panel_t.is_active()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
+            || self.dash_switch.iter().any(|a| a.is_active())
             || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
     }
 
@@ -847,6 +852,24 @@ impl AppState {
         self.step_wallpaper_anim(dt);
         if let Some(w) = self.settings_win.as_mut() {
             w.step(dt);
+        }
+        // The dashboard's radio switches ease on the same frame clock; the
+        // sidebar has to be marked dirty while they move.
+        let want = [
+            if self.model.net.powered { 1.0 } else { 0.0 },
+            if self.model.bt.powered { 1.0 } else { 0.0 },
+        ];
+        let mut dash_moved = false;
+        for (anim, target) in self.dash_switch.iter_mut().zip(want) {
+            anim.to(target);
+            dash_moved |= anim.step(dt);
+        }
+        if dash_moved && self.model.panel == Some(Panel::Dashboard) {
+            if let Some(o) = self.outs.get_mut(self.model.panel_out) {
+                if o.dashboard.conf.is_some() {
+                    o.dashboard.change = Change::Full;
+                }
+            }
         }
         if self.wall_scroll.step(dt) {
             if let Some(o) = self.outs.get_mut(self.model.panel_out) {
@@ -1117,6 +1140,9 @@ impl AppState {
             self.model.dashboard.wifi_edit = None;
             self.model.dashboard.wifi_pass.clear();
             self.model.dashboard.wifi_since = None;
+            // Opening should not animate the radio switches from off.
+            self.dash_switch[0].set(if self.model.net.powered { 1.0 } else { 0.0 });
+            self.dash_switch[1].set(if self.model.bt.powered { 1.0 } else { 0.0 });
             let connector = self
                 .outs
                 .get(out_idx)

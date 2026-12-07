@@ -1,109 +1,81 @@
 //! The Bluetooth section of the control dashboard.
 //!
 //! Paired devices and devices found by the bounded scan, connect/pair
-//! actions, BlueZ's confirmation prompt and the radio/scan controls.
+//! actions, the scan controls and the radio's state. BlueZ's confirmation
+//! prompt is drawn by the dashboard as a dialog; this file is the list.
+//! Material 3: list items, a text-button scan control and secondary text for
+//! the bounded scan.
 
 use crate::app::AppState;
-use crate::config::{self, alpha, glyph, scheme};
+use crate::config::{self, glyph};
 use crate::model::{BtDevice, BtTaskKind, Target, TaskPhase};
+use crate::ui::components::{self, Button};
 use crate::ui::render::font::Family;
-use crate::ui::scene::{Align, Column, Frame, HAlign, Node, Row, Stack, TextNode};
+use crate::ui::scene::{Align, Column, Node, Row, TextNode};
+use crate::ui::theme;
 
-fn pill(label: &str, target: Target, app: &AppState, active: bool) -> Node {
-    let s = scheme();
-    let hov = app.input.hover.as_ref() == Some(&target);
-    let w = app
-        .fonts
-        .measure(Family::Sans, label, config::FONT_CAPTION, 0.0)
-        + 14;
-    Stack::new()
-        .child(crate::ui::scene::RectNode::new().size(w, 24).tag(target))
-        .child(
-            crate::ui::scene::RectNode::new()
-                .size(w, 24)
-                .radius(6.0)
-                .bg(if active {
-                    alpha(s.teal, 0.2)
-                } else if hov {
-                    alpha(s.steel, 0.22)
-                } else {
-                    alpha(s.line, 0.55)
-                }),
-        )
-        .child(
-            TextNode::new(label)
-                .size(config::FONT_CAPTION)
-                .family(Family::Sans)
-                .color(if active || hov { s.teal } else { s.fg }),
-        )
+fn hint(text: &str) -> Node {
+    TextNode::new(text)
+        .size(theme::TYPE_BODY_SMALL)
+        .tracking(theme::TRACK_BODY)
+        .family(Family::Sans)
+        .color(theme::t().on_surface_variant)
+        .into()
+}
+
+fn sub_label(text: &str) -> Node {
+    TextNode::new(text)
+        .size(theme::TYPE_LABEL_SMALL)
+        .tracking(theme::TRACK_LABEL)
+        .family(Family::Sans)
+        .color(theme::t().on_surface_variant)
         .into()
 }
 
 fn device_row(app: &AppState, inner: u32, d: &BtDevice, target: Target) -> Node {
-    let s = scheme();
+    let tk = theme::t();
     let bt = &app.model.bt;
     let running = bt.conn.running_for(&d.address);
-    let (status, color) = if running {
-        (
-            match bt.task_kind {
-                BtTaskKind::Pair => "pairing…",
-                BtTaskKind::Disconnect => "disconnecting…",
-                _ => "connecting…",
-            }
-            .to_string(),
-            s.teal,
-        )
+    let status = if running {
+        match bt.task_kind {
+            BtTaskKind::Pair => "Pairing…",
+            BtTaskKind::Disconnect => "Disconnecting…",
+            _ => "Connecting…",
+        }
+        .to_string()
     } else if d.connected {
-        (
-            d.battery
-                .map(|b| format!("connected · {b}%"))
-                .unwrap_or_else(|| "connected".into()),
-            s.teal,
-        )
+        d.battery
+            .map(|b| format!("Connected · {b}%"))
+            .unwrap_or_else(|| "Connected".into())
     } else if d.paired {
-        (
-            d.battery
-                .map(|b| format!("paired · {b}%"))
-                .unwrap_or_else(|| "paired".into()),
-            s.muted,
-        )
+        d.battery
+            .map(|b| format!("Paired · {b}%"))
+            .unwrap_or_else(|| "Paired".into())
     } else {
-        ("nearby".to_string(), s.muted)
+        "Nearby".to_string()
     };
-    let content = Row::new()
-        .gap(8)
-        .child(
-            TextNode::new(glyph::BLUETOOTH)
-                .size(config::FONT_CAPTION)
-                .family(Family::Mono)
-                .color(if d.connected { s.teal } else { s.muted }),
-        )
-        .child(
-            TextNode::new(crate::panels::elide(
-                Family::Sans,
-                if d.name.is_empty() {
-                    &d.address
-                } else {
-                    &d.name
-                },
-                inner.saturating_sub(150),
-                &app.fonts,
-                config::FONT_SMALL,
-            ))
-            .size(config::FONT_SMALL)
-            .family(Family::Sans)
-            .color(if d.connected { s.teal } else { s.fg }),
-        )
-        .spacer()
-        .child(
-            TextNode::new(status)
-                .size(config::FONT_MICRO)
-                .family(Family::Mono)
-                .color(color)
-                .width(132)
-                .halign(HAlign::Right),
-        );
-    crate::panels::row(content, inner, 32, d.connected, Some(target), app)
+    let name = if d.name.is_empty() {
+        d.address.clone()
+    } else {
+        d.name.clone()
+    };
+    let leading: Node = TextNode::new(glyph::BLUETOOTH)
+        .size(config::FONT_SIZE)
+        .family(Family::Mono)
+        .color(if d.connected {
+            tk.primary
+        } else {
+            tk.on_surface_variant
+        })
+        .into();
+    let title = crate::panels::elide(
+        Family::Sans,
+        &name,
+        inner.saturating_sub(140),
+        &app.fonts,
+        theme::TYPE_BODY_MEDIUM,
+    );
+    components::list_item(app, inner, Some(leading), &title, &status, None, target)
 }
 
 fn scroll_hint(total: usize, scroll: usize, visible: usize, what: &str) -> Node {
@@ -114,94 +86,45 @@ fn scroll_hint(total: usize, scroll: usize, visible: usize, what: &str) -> Node 
     } else {
         format!("{} above · scroll", scroll)
     };
-    TextNode::new(text)
-        .size(config::FONT_MICRO)
-        .family(Family::Sans)
-        .color(scheme().muted)
-        .into()
+    hint(&text)
 }
 
-/// The expanded Bluetooth body (below the header row).
+/// The expanded Bluetooth body (below the header row). `inner` is the body
+/// width.
 pub fn build(app: &AppState, inner: u32) -> Node {
-    let s = scheme();
+    let tk = theme::t();
     let bt = &app.model.bt;
-    let mut col = Column::new().gap(8).align(Align::Stretch);
+    let mut col = Column::new().gap(10).align(Align::Stretch);
 
-    let mut actions = Row::new().gap(6);
-    actions = actions.child(pill(
-        if bt.powered { "Radio on" } else { "Radio off" },
-        Target::DashBtRadio,
-        app,
-        bt.powered,
-    ));
-    if bt.powered {
-        actions = actions.child(pill(
-            if bt.scanning { "Stop scan" } else { "Scan" },
+    if bt.available && bt.powered {
+        let scan_label = if bt.scanning { "Stop scan" } else { "Scan" };
+        let mut actions = Row::new().gap(8).child(components::button(
+            Button::Text,
+            scan_label,
             Target::DashBtScan,
-            app,
-            bt.scanning,
+            app.input.hover.as_ref() == Some(&Target::DashBtScan),
         ));
         if bt.scanning {
+            // The bounded scan runs at most 20 s; its state line uses the
+            // secondary role.
             actions = actions.child(
-                TextNode::new("scanning…")
-                    .size(config::FONT_MICRO)
+                TextNode::new("Scanning…")
+                    .size(theme::TYPE_BODY_SMALL)
+                    .tracking(theme::TRACK_BODY)
                     .family(Family::Sans)
-                    .color(s.teal),
+                    .color(tk.secondary),
             );
         }
+        col = col.child(actions);
     }
-    col = col.child(actions);
 
     if !bt.available {
-        col = col.child(
-            TextNode::new("No Bluetooth adapter")
-                .size(config::FONT_SMALL)
-                .family(Family::Sans)
-                .color(s.muted),
-        );
+        col = col.child(hint("No Bluetooth adapter"));
         return col.into();
     }
     if !bt.powered {
-        col = col.child(
-            TextNode::new("Bluetooth is off")
-                .size(config::FONT_SMALL)
-                .family(Family::Sans)
-                .color(s.muted),
-        );
+        col = col.child(hint("Bluetooth is off"));
         return col.into();
-    }
-
-    // BlueZ's confirmation prompt while pairing.
-    if let Some(prompt) = bt.prompt.as_ref() {
-        col = col.child(
-            Frame::new(
-                Column::new()
-                    .gap(6)
-                    .align(Align::Stretch)
-                    .child(crate::panels::header("Pairing confirmation"))
-                    .child(
-                        TextNode::new(crate::panels::wrap(
-                            prompt,
-                            inner.saturating_sub(12),
-                            3,
-                            &app.fonts,
-                            config::FONT_MICRO,
-                        ))
-                        .size(config::FONT_MICRO)
-                        .family(Family::Sans)
-                        .color(s.fg),
-                    )
-                    .child(
-                        Row::new()
-                            .gap(6)
-                            .child(pill("Confirm", Target::DashBtPromptYes, app, true))
-                            .child(pill("Cancel", Target::DashBtPromptNo, app, false)),
-                    ),
-            )
-            .pad(8)
-            .radius(6.0)
-            .bg(alpha(s.line, 0.25)),
-        );
     }
 
     if bt.conn.phase == TaskPhase::Failed && !bt.conn.error.is_empty() {
@@ -211,11 +134,12 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 &bt.conn.error,
                 inner,
                 &app.fonts,
-                config::FONT_MICRO,
+                theme::TYPE_BODY_SMALL,
             ))
-            .size(config::FONT_MICRO)
+            .size(theme::TYPE_BODY_SMALL)
+            .tracking(theme::TRACK_BODY)
             .family(Family::Sans)
-            .color(s.error),
+            .color(tk.error),
         );
     }
 
@@ -245,14 +169,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         .min(nearby_total.saturating_sub(4));
 
     if paired.is_empty() {
-        col = col.child(
-            TextNode::new("No paired devices")
-                .size(config::FONT_MICRO)
-                .family(Family::Sans)
-                .color(s.muted),
-        );
+        col = col.child(hint("No paired devices"));
     } else {
-        col = col.child(crate::panels::header("Paired"));
+        col = col.child(sub_label("Paired"));
         for (i, d) in paired.into_iter().skip(pair_scroll).take(4) {
             col = col.child(device_row(app, inner, d, Target::DashBtPairedRow(i)));
         }
@@ -262,7 +181,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     }
 
     if !nearby.is_empty() {
-        col = col.child(crate::panels::header("Nearby"));
+        col = col.child(sub_label("Nearby"));
         for (i, d) in nearby.into_iter().skip(near_scroll).take(4) {
             col = col.child(device_row(app, inner, d, Target::DashBtNearbyRow(i)));
         }
@@ -272,17 +191,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     } else if bt.scanning {
         col = col.child(
             TextNode::new("Scanning for devices…")
-                .size(config::FONT_MICRO)
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
                 .family(Family::Sans)
-                .color(s.muted),
+                .color(tk.secondary),
         );
     } else {
-        col = col.child(
-            TextNode::new("No devices found")
-                .size(config::FONT_MICRO)
-                .family(Family::Sans)
-                .color(s.muted),
-        );
+        col = col.child(hint("No devices found"));
     }
     col.into()
 }
