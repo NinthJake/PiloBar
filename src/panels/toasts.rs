@@ -1,4 +1,11 @@
-//! Notification toasts: up to four cards in the top-right stack.
+//! Notification toasts: a stack of up to four cards at the top (or bottom)
+//! right.
+//!
+//! The stack never clips: the layer's band is measured against each card
+//! (`Node::measure`, like the dashboard's rows) and only the newest cards that
+//! fit are kept, oldest dropped. Four normal cards (one-line title, two-line
+//! body, an action row) fit the 604 px band the 620 px layer leaves; taller
+//! ones push the older cards out. There is always one card.
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
@@ -16,11 +23,16 @@ pub struct ToastScene {
     pub input: Vec<[i32; 4]>,
 }
 
-pub fn build(app: &AppState, _out_idx: usize) -> Option<ToastScene> {
+pub fn build(app: &AppState, out_idx: usize) -> Option<ToastScene> {
     let t = theme::t();
     let card_w = 364u32;
     let inner = card_w - 20;
+    // 8 px margin above and below the stack (the layer is 16 px taller).
+    let band_h = app.outs[out_idx].toast_size.1.saturating_sub(16);
+    let ctx = crate::ui::scene::Ctx { fonts: &app.fonts };
     let mut col = Column::new().gap(8).align(Align::Stretch);
+    let mut used = 0;
+    let mut shown = 0;
     for (i, tst) in app.model.toasts.iter().take(4).enumerate() {
         let icon = app.icons.get(&tst.icon, 28);
         let mut head = Row::new().gap(8);
@@ -104,9 +116,9 @@ pub fn build(app: &AppState, _out_idx: usize) -> Option<ToastScene> {
                     inner,
                     3,
                     &app.fonts,
-                    theme::TYPE_BODY_SMALL,
+                    theme::TYPE_BODY_MEDIUM,
                 ))
-                .size(theme::TYPE_BODY_SMALL)
+                .size(theme::TYPE_BODY_MEDIUM)
                 .family(Family::Sans)
                 .tracking(theme::TRACK_BODY)
                 .color(t.on_surface_variant),
@@ -138,19 +150,28 @@ pub fn build(app: &AppState, _out_idx: usize) -> Option<ToastScene> {
         } else {
             t.surface_container_high
         };
-        let card = Frame::new(body)
+        let card: crate::ui::scene::Node = Frame::new(body)
             .size(card_w, 0)
             .pad(10)
             .radius(theme::SHAPE_LG)
             .bg(bg)
-            .tag(Target::NotifDefault(i));
+            .tag(Target::NotifDefault(i))
+            .into();
+        // Keep the newest cards that fit; the first one is always shown.
+        let h = card.measure(&ctx).h;
+        let gap = if shown == 0 { 0 } else { 8 };
+        if shown > 0 && used + gap + h > band_h {
+            break;
+        }
+        used += gap + h;
+        shown += 1;
         col = col.child(card);
     }
 
     let root: crate::ui::scene::Node = col.into();
     let items = crate::ui::scene::layout(
         &root,
-        crate::ui::render::fb::Rect::new(8, 8, card_w, 524),
+        crate::ui::render::fb::Rect::new(8, 8, card_w, band_h),
         &app.fonts,
     );
     let mut hits = Vec::new();
