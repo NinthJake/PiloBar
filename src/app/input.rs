@@ -309,6 +309,11 @@ impl AppState {
 
     pub fn on_scroll(&mut self, value: f64) {
         if self.input.settings {
+            // The settings window's drawer scrolls with the wheel when the
+            // window is too short for every page.
+            if let Some(w) = self.settings_win.as_mut() {
+                w.on_scroll(value);
+            }
             return;
         }
         let up = value < 0.0;
