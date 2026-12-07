@@ -372,7 +372,14 @@ impl SettingsWindow {
             active |= self.switches[i].step(dt);
         }
         for (i, key) in SLIDER_KEYS.iter().enumerate() {
-            self.sliders[i].to(slider_frac(&st, *key));
+            let target = slider_frac(&st, *key);
+            // While the pointer drags this slider the thumb must sit under
+            // it, not spring after it; elsewhere it eases to the value.
+            if self.drag.is_some_and(|(k, _)| k == *key) {
+                self.sliders[i].set(target);
+            } else {
+                self.sliders[i].to(target);
+            }
             active |= self.sliders[i].step(dt);
         }
         if active {
@@ -404,9 +411,15 @@ impl SettingsWindow {
         self.nav_scroll = self.nav_scroll.min(max);
     }
 
-    /// The drawer scrolls by whole rows; only when the window is short.
+    /// The drawer scrolls by whole rows; only when the window is short, and
+    /// never while a drag is in flight or a dialog is up.
     pub fn on_scroll(&mut self, value: f64) {
-        if !self.open || self.display_drag.is_some() || self.layout_drag.is_some() {
+        if !self.open
+            || self.display_drag.is_some()
+            || self.layout_drag.is_some()
+            || self.drag.is_some()
+            || self.confirm_reset
+        {
             return;
         }
         let visible = self.nav_visible();
@@ -1212,7 +1225,11 @@ impl SettingsWindow {
         let visible = self.nav_visible();
         let max = CATEGORIES.len().saturating_sub(visible);
         let first = self.nav_scroll.min(max);
-        for (slot, i) in (first..first + visible).enumerate() {
+        // One row past the visible ones peeks in at a short height: the cue
+        // that there is more below, and a clickable way in. Scrolled to the
+        // bottom it simply runs out of categories.
+        let end = (first + visible + 1).min(CATEGORIES.len());
+        for (slot, i) in (first..end).enumerate() {
             let area = Rect::new(
                 8,
                 NAV_TOP + slot as u32 * NAV_ITEM_H,
@@ -1264,7 +1281,8 @@ impl SettingsWindow {
                 Family::Sans,
                 HAlign::Left,
             );
-            hits.push((area, Action::Category(i)));
+            let hit = Rect::intersect(area, Rect::new(0, 0, SIDEBAR, self.size.1));
+            hits.push((hit, Action::Category(i)));
         }
     }
 
@@ -2677,7 +2695,9 @@ impl SettingsWindow {
         if let Some(line) = drag_line {
             items.push(scene::Item::Rect {
                 rect: line,
-                style: scene::Style::default().bg(tk.primary).radius(1.0),
+                style: scene::Style::default()
+                    .bg(tk.primary)
+                    .radius(theme::SHAPE_FULL),
                 tag: None,
             });
         }
