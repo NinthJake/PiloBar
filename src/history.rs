@@ -24,6 +24,19 @@ pub fn push(history: &mut Vec<NotifHistory>, entry: NotifHistory) {
     history.truncate(CAP);
 }
 
+/// Drop the entry at `index` (absolute into `history`). A stale index — one
+/// from a frame before an entry was added or removed — does nothing.
+pub fn remove_at(history: &mut Vec<NotifHistory>, index: usize) {
+    if index < history.len() {
+        history.remove(index);
+    }
+}
+
+/// Empty the history. The caller saves afterwards.
+pub fn clear(history: &mut Vec<NotifHistory>) {
+    history.clear();
+}
+
 /// "now", "3m", "2h", "5d", "3w" for the history rows.
 pub fn relative_time(now: u64, at: u64) -> String {
     let secs = now.saturating_sub(at);
@@ -118,6 +131,69 @@ mod tests {
         assert_eq!(h.len(), CAP);
         assert_eq!(h[0].id, CAP as u32 + 25);
         assert_eq!(h[CAP - 1].id, 26);
+    }
+
+    #[test]
+    fn remove_at_drops_only_the_chosen_entry() {
+        let mut h: Vec<NotifHistory> = (1..=3).map(|i| n(i, &format!("n{i}"))).collect();
+        remove_at(&mut h, 1);
+        assert_eq!(h.iter().map(|x| x.id).collect::<Vec<_>>(), vec![1, 3]);
+        remove_at(&mut h, 0);
+        assert_eq!(h.iter().map(|x| x.id).collect::<Vec<_>>(), vec![3]);
+        remove_at(&mut h, 0);
+        assert!(h.is_empty(), "the last entry can be removed too");
+    }
+
+    #[test]
+    fn remove_at_ignores_a_stale_index() {
+        let mut h = vec![n(1, "one"), n(2, "two")];
+        remove_at(&mut h, 2);
+        remove_at(&mut h, 7);
+        remove_at(&mut h, usize::MAX);
+        assert_eq!(h.len(), 2, "a bad index must not touch the list");
+    }
+
+    #[test]
+    fn clear_empties_the_history() {
+        let mut h = vec![n(1, "one"), n(2, "two")];
+        clear(&mut h);
+        assert!(h.is_empty());
+        clear(&mut h);
+        assert!(h.is_empty(), "clearing twice is harmless");
+    }
+
+    /// A round trip through the real file path, with `XDG_STATE_HOME` pointed
+    /// at a throwaway directory so the user's history is never touched.
+    #[test]
+    fn clearing_persists_an_empty_history() {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pilo-history-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp state dir");
+        let old = std::env::var_os("XDG_STATE_HOME");
+        std::env::set_var("XDG_STATE_HOME", &dir);
+
+        let mut h = Vec::new();
+        push(&mut h, n(0, "one"));
+        push(&mut h, n(0, "two"));
+        save(&h);
+        let loaded = load();
+        assert_eq!(loaded.len(), 2, "the saved history loads back");
+        assert_eq!(loaded[0].summary, "two");
+
+        clear(&mut h);
+        save(&h);
+        assert!(load().is_empty(), "an emptied history loads back empty");
+        let text =
+            std::fs::read_to_string(dir.join("pilo/notifications.json")).expect("saved file");
+        assert_eq!(text.trim(), "[]");
+
+        match old {
+            Some(v) => std::env::set_var("XDG_STATE_HOME", v),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -320,7 +320,13 @@ impl AppState {
             self.ws_nav(if up { -1 } else { 1 });
             return;
         }
-        if self.input.hover == Some(Target::DashHistory) {
+        let history_hover = matches!(
+            self.input.hover,
+            Some(Target::DashHistory)
+                | Some(Target::DashHistoryRow(_))
+                | Some(Target::DashClearOne(_))
+        );
+        if history_hover {
             let n = self.model.dashboard.history.len();
             if n > 0 {
                 let rows = self.model.dashboard.history_rows.get().max(1);
@@ -474,6 +480,19 @@ impl AppState {
             rect.w as f32,
             rect.y as f32,
         )
+    }
+
+    /// A history entry that is still on screen as a toast is closed through the
+    /// normal path, so the sending app gets its `CloseNotification`. A toast
+    /// that already expired is simply not there: no second close.
+    fn close_history_toast(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        if let Some(pos) = self.model.toasts.iter().position(|t| t.id == id) {
+            crate::notifications::close(id);
+            self.model.toasts.remove(pos);
+        }
     }
 
     pub fn click(&mut self, target: Target, rect: Rect, button: u32) {
@@ -680,7 +699,39 @@ impl AppState {
                 // it landed on, on release.
                 services::brightness_set(&self.services, self.model.brightness.percent, true);
             }
-            Target::DashHistory => {}
+            Target::DashHistory | Target::DashHistoryRow(_) => {}
+            Target::DashClearAll => {
+                let ids: Vec<u32> = self
+                    .model
+                    .dashboard
+                    .history
+                    .iter()
+                    .map(|h| h.id)
+                    .filter(|id| *id != 0)
+                    .collect();
+                for id in ids {
+                    self.close_history_toast(id);
+                }
+                crate::history::clear(&mut self.model.dashboard.history);
+                self.model.dashboard.history_scroll = 0;
+                crate::history::save(&self.model.dashboard.history);
+                self.dirty_all();
+            }
+            Target::DashClearOne(i) => {
+                // `i` is absolute in the history, not the row drawn at
+                // `history_scroll`; the UI adds that offset.
+                if i < self.model.dashboard.history.len() {
+                    let id = self.model.dashboard.history[i].id;
+                    crate::history::remove_at(&mut self.model.dashboard.history, i);
+                    self.close_history_toast(id);
+                    let rows = self.model.dashboard.history_rows.get().max(1);
+                    let max = self.model.dashboard.history.len().saturating_sub(rows);
+                    self.model.dashboard.history_scroll =
+                        self.model.dashboard.history_scroll.min(max);
+                    crate::history::save(&self.model.dashboard.history);
+                    self.dirty_all();
+                }
+            }
             Target::DashWifiRow(i) => {
                 let Some(net) = self.model.net.networks.get(i).cloned() else {
                     return;

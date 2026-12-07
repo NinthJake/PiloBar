@@ -46,6 +46,11 @@ pub enum Target {
     DashBt,
     DashBright,
     DashHistory,
+    /// Hover of one history row (absolute index into the dashboard history).
+    DashHistoryRow(usize),
+    DashClearAll,
+    /// Clear one history entry (absolute index, not the row on screen).
+    DashClearOne(usize),
 
     DashWifiRow(usize),
     DashWifiRadio,

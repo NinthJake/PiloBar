@@ -16,7 +16,7 @@ use crate::model::{NotifHistory, Target};
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{
-    self, Align, Column, Corners, Frame, ImageNode, Item, Node, RectNode, Row, TextNode,
+    self, Align, Column, Corners, Frame, ImageNode, Item, Node, RectNode, Row, Stack, TextNode,
 };
 
 const PAD: u32 = 16;
@@ -78,7 +78,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
         .child(volume_row(app, inner))
         .child(mic_row(app, inner))
         .child(brightness_section(app, inner))
-        .child(header("Notifications"));
+        .child(notif_header(app));
 
     let fixed: Node = fixed.into();
     let fixed_h = fixed.measure(&ctx).h;
@@ -108,7 +108,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     let mut hist_items = scene::layout(&list, Rect::new(PAD, top, inner, list_h), &app.fonts);
     items.append(&mut hist_items);
     // The history viewport is the wheel target; a transparent rect on top of
-    // the rows keeps every entry inside it hoverable.
+    // the rows keeps every entry inside it hoverable. The per-row hits and
+    // their clear buttons are ranked after it below, because hit_at takes the
+    // last match.
     items.push(Item::Rect {
         rect: Rect::new(PAD, top, inner, list_h),
         style: Default::default(),
@@ -132,6 +134,15 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
             });
         }
     }
+    // The transparent viewport sits above the rows in `items`, so it would
+    // otherwise swallow every hit inside the list: a row and its × have to
+    // come after it. sort_by_key is stable, so the drawing order of the rest
+    // is untouched.
+    hits.sort_by_key(|h| match &h.target {
+        Target::DashHistoryRow(_) => 1,
+        Target::DashClearOne(_) => 2,
+        _ => 0,
+    });
     let visible_w = w.saturating_sub(x_off);
     let input = if visible_w == 0 {
         Vec::new()
@@ -147,15 +158,6 @@ fn header(text: &str) -> Node {
 
 fn head_row(app: &AppState, _inner: u32) -> Node {
     let mut row = Row::new().gap(8).child(header("Control"));
-    let n = app.model.dashboard.history.len();
-    if n > 0 {
-        row = row.child(
-            TextNode::new(format!("{n} notification{}", if n == 1 { "" } else { "s" }))
-                .size(config::FONT_MICRO)
-                .family(Family::Mono)
-                .color(scheme().muted),
-        );
-    }
     row = row.spacer().child(crate::panels::icon_button(
         glyph::CLOSE,
         Target::ClosePanel,
@@ -163,6 +165,48 @@ fn head_row(app: &AppState, _inner: u32) -> Node {
         app,
     ));
     row.into()
+}
+
+/// The Notifications header: the count and "Clear all" (only while there is
+/// something to clear).
+fn notif_header(app: &AppState) -> Node {
+    let s = scheme();
+    let n = app.model.dashboard.history.len();
+    let mut row = Row::new().gap(8).child(header("Notifications"));
+    if n > 0 {
+        row = row
+            .spacer()
+            .child(
+                TextNode::new(format!("{n} notification{}", if n == 1 { "" } else { "s" }))
+                    .size(config::FONT_MICRO)
+                    .family(Family::Mono)
+                    .color(s.muted),
+            )
+            .child(clear_all_button(app));
+    }
+    row.into()
+}
+
+/// A small text button; the history is a convenience copy, so clearing needs
+/// no confirmation dialog.
+fn clear_all_button(app: &AppState) -> Node {
+    let s = scheme();
+    let hov = app.input.hover.as_ref() == Some(&Target::DashClearAll);
+    Frame::new(
+        TextNode::new("Clear all")
+            .size(config::FONT_MICRO)
+            .family(Family::Sans)
+            .color(if hov { s.error } else { s.muted }),
+    )
+    .insets(crate::ui::scene::style::Insets::xh(8, 2))
+    .radius(6.0)
+    .bg(if hov {
+        alpha(s.error, 0.16)
+    } else {
+        [0, 0, 0, 0]
+    })
+    .tag(Target::DashClearAll)
+    .into()
 }
 
 fn status_text(text: String, color: config::Rgba) -> Node {
@@ -392,21 +436,28 @@ fn history_list(app: &AppState, inner: u32, rows: usize) -> Node {
         .history_scroll
         .min(hist.len().saturating_sub(rows));
     let now = crate::history::now_secs();
-    let mut col = Column::new().gap(6);
+    let mut col = Column::new().gap(NOTIF_GAP);
     if hist.is_empty() {
         return Column::new()
             .child(status_text("No notifications yet".into(), s.muted))
             .into();
     }
-    for h in hist.iter().skip(start).take(rows) {
-        col = col.child(history_row(app, inner, h, now));
+    for (idx, h) in hist.iter().enumerate().skip(start).take(rows) {
+        col = col.child(history_row(app, inner, h, now, idx));
     }
     col.into()
 }
 
-fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64) -> Node {
+fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: usize) -> Node {
     let s = scheme();
-    let text_w = inner.saturating_sub(28 + 8 + 12);
+    // The clear button keeps its own column so the row does not reflow when
+    // it appears: icon (26) + three gaps (8) + button (24), plus the frame's
+    // 6 px padding on both sides and a little slack.
+    let text_w = inner.saturating_sub(88);
+    let hovered = match app.input.hover.as_ref() {
+        Some(Target::DashHistoryRow(i)) | Some(Target::DashClearOne(i)) => *i == index,
+        _ => false,
+    };
     let icon = if h.icon.is_empty() {
         None
     } else {
@@ -489,13 +540,49 @@ fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64) -> Node {
             .color(s.muted),
         );
     }
-    left = left.child(column);
+    left = left
+        .child(column)
+        .spacer()
+        .child(clear_button(app, index, hovered));
     Frame::new(left)
         .size(inner, NOTIF_ROW_H)
         .pad(6)
         .radius(6.0)
-        .bg(alpha(s.line, 0.18))
+        .bg(if hovered {
+            alpha(s.line, 0.28)
+        } else {
+            alpha(s.line, 0.18)
+        })
+        .tag(Target::DashHistoryRow(index))
         .into()
+}
+
+/// The per-row ×: 24 px, round hover state, only drawn while the row is
+/// hovered. Its hit rect is always present (the row hit reports the hover), so
+/// moving into the corner reveals it.
+fn clear_button(app: &AppState, index: usize, shown: bool) -> Node {
+    let s = scheme();
+    let hov = app.input.hover.as_ref() == Some(&Target::DashClearOne(index));
+    let mut stack = Stack::new().child(
+        RectNode::new()
+            .size(24, 24)
+            .tag(Target::DashClearOne(index)),
+    );
+    if shown {
+        stack = stack
+            .child(RectNode::new().size(24, 24).radius(12.0).bg(if hov {
+                alpha(s.error, 0.22)
+            } else {
+                alpha(s.steel, 0.25)
+            }))
+            .child(
+                TextNode::new(glyph::CLOSE)
+                    .size(config::FONT_MICRO)
+                    .family(Family::Mono)
+                    .color(if hov { s.error } else { s.muted }),
+            );
+    }
+    stack.into()
 }
 
 fn hit_of(item: &Item) -> Option<(Rect, &Target)> {
