@@ -280,3 +280,51 @@ pub fn chip(label: &str, selected: bool, target: Target) -> Node {
     }
     f.into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::render::font::{FontSet, Painter};
+    use crate::ui::scene::{layout_at, Ctx, Item};
+
+    fn painter() -> Painter {
+        for p in crate::config::SANS_FONTS {
+            if let Ok(px) = Painter::new(p) {
+                return px;
+            }
+        }
+        panic!("no test font available");
+    }
+
+    /// A fixed-height builder (one that passes width 0 to `Frame::size`) must
+    /// still paint its whole measured width; width 0 means "from content".
+    #[test]
+    fn auto_width_builders_paint_their_full_width() {
+        let fonts = FontSet::new(painter(), painter());
+        let ctx = Ctx { fonts: &fonts };
+        let cases = [
+            (
+                button(Button::Filled, "Apply", Target::Settings, false),
+                40,
+                Target::Settings,
+            ),
+            (chip("Wi-Fi", true, Target::Network), 32, Target::Network),
+        ];
+        for (node, h, target) in cases {
+            let m = node.measure(&ctx);
+            assert_eq!(m.h, h);
+            assert!(m.w > 32, "the label gives the width: {m:?}");
+            let items = layout_at(&node, m.w, h, &fonts);
+            let bg = items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Rect {
+                        rect, tag: Some(t), ..
+                    } if *t == target => Some(*rect),
+                    _ => None,
+                })
+                .expect("the component's hit/background rect");
+            assert_eq!((bg.w, bg.h), (m.w, h), "background matches the label");
+        }
+    }
+}
