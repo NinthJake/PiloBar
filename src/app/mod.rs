@@ -1424,7 +1424,6 @@ impl AppState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The x of a `w`-wide panel card centred on the bar icon at `anchor`
 /// (output-local px), kept 8 px inside an `sw`-wide output. An icon near
 /// either edge clamps the card instead of letting it hang off the output.
@@ -1436,6 +1435,7 @@ fn panel_x(anchor: Option<f32>, sw: u32, w: u32) -> u32 {
     x.clamp(8, (sw as i32 - w as i32 - 8).max(8)) as u32
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_layer(
     comp: &WlCompositor,
     shell: &ZwlrLayerShellV1,

@@ -118,7 +118,9 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Sans)
                 .tracking(theme::TRACK_LABEL)
-                .color(t.on_surface_variant),
+                .color(t.on_surface_variant)
+                .width(inner)
+                .clip(),
             );
         }
 
