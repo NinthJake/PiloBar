@@ -98,7 +98,13 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
     } else {
         0
     };
-    let visible = if centered { 8 } else { 7 };
+    let mut visible = if centered { 8 } else { 7 };
+    // The confirm row's 40 px buttons are 10 px taller than the power row, and
+    // the centred launcher card's height is fixed: keep one result row back
+    // while a power confirmation is showing so Cancel/Yes stay inside it.
+    if centered && app.model.power_confirm.is_some() {
+        visible -= 1;
+    }
     let mut col = Column::new().gap(6).align(Align::Stretch).child(field);
     if results.is_empty() {
         col = col.child(
