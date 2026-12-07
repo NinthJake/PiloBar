@@ -291,6 +291,10 @@ pub struct DashboardState {
     /// How many rows the last dashboard layout fitted; the wheel uses it to
     /// stop the list at the last full page instead of scrolling into blank.
     pub history_rows: std::cell::Cell<usize>,
+    /// Scroll of the dashboard's section column (pixels) when it cannot fit;
+    /// the history keeps its own pinned viewport.
+    pub fixed_scroll: std::cell::Cell<u32>,
+    pub fixed_scroll_max: std::cell::Cell<u32>,
     /// SSID whose password field is open (not an index: the scan reorders
     /// the list) and what has been typed.
     pub wifi_edit: Option<String>,

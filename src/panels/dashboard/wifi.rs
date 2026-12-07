@@ -55,7 +55,7 @@ fn hint(text: &str) -> Node {
 pub fn build(app: &AppState, inner: u32) -> Node {
     let tk = theme::t();
     let n = &app.model.net;
-    let mut col = Column::new().gap(10).align(Align::Stretch);
+    let mut col = Column::new().gap(8).align(Align::Stretch);
 
     let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
     if n.powered {
@@ -213,9 +213,10 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             &app.fonts,
             theme::TYPE_BODY_MEDIUM,
         );
-        col = col.child(components::list_item(
+        col = col.child(super::dash_item(
             app,
             inner,
+            48,
             Some(leading),
             &title,
             &status,

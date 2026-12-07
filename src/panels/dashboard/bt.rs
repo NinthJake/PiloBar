@@ -75,7 +75,7 @@ fn device_row(app: &AppState, inner: u32, d: &BtDevice, target: Target) -> Node 
         &app.fonts,
         theme::TYPE_BODY_MEDIUM,
     );
-    components::list_item(app, inner, Some(leading), &title, &status, None, target)
+    super::dash_item(app, inner, 48, Some(leading), &title, &status, None, target)
 }
 
 fn scroll_hint(total: usize, scroll: usize, visible: usize, what: &str) -> Node {
@@ -94,7 +94,7 @@ fn scroll_hint(total: usize, scroll: usize, visible: usize, what: &str) -> Node 
 pub fn build(app: &AppState, inner: u32) -> Node {
     let tk = theme::t();
     let bt = &app.model.bt;
-    let mut col = Column::new().gap(10).align(Align::Stretch);
+    let mut col = Column::new().gap(8).align(Align::Stretch);
 
     if bt.available && bt.powered {
         let scan_label = if bt.scanning { "Stop scan" } else { "Scan" };

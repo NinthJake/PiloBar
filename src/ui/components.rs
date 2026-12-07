@@ -220,6 +220,23 @@ pub fn list_item_hovered(
     target: Target,
     hovered: bool,
 ) -> Node {
+    list_item_sized(
+        width, 52, leading, title, supporting, trailing, target, hovered,
+    )
+}
+
+/// [`list_item`] at an explicit height (the dashboard's dense 48 px rows).
+#[allow(clippy::too_many_arguments)]
+pub fn list_item_sized(
+    width: u32,
+    height: u32,
+    leading: Option<Node>,
+    title: &str,
+    supporting: &str,
+    trailing: Option<Node>,
+    target: Target,
+    hovered: bool,
+) -> Node {
     let t = theme::t();
     let mut text = Column::new().gap(1).child(
         TextNode::new(title)
@@ -245,7 +262,7 @@ pub fn list_item_hovered(
     }
     let mut f = Frame::new(row)
         .insets(Insets::xh(16, 0))
-        .size(width, 52)
+        .size(width, height)
         .radius(theme::SHAPE_SM)
         .tag(target);
     if hovered {

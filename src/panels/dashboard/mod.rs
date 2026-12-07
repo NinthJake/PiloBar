@@ -7,8 +7,11 @@
 //! Hyprland pushes tiled windows instead of them snapping at the end.
 //!
 //! Material 3: every section is a list group on `surface_container` at
-//! `SHAPE_LG` with a 52 px list-item header (status as its supporting line),
-//! the expanded body inset 16 px.
+//! `SHAPE_LG` with a 48 px list-item header (status as its supporting line).
+//! The "Control" header stays pinned; if the section column is taller than
+//! the space above the history, that column scrolls on its own (the scene has
+//! no viewport clip, so it is rendered offscreen and blitted) while the
+//! history keeps its own viewport.
 
 pub mod bt;
 pub mod wifi;
@@ -28,13 +31,13 @@ use crate::ui::scene::{
 use crate::ui::theme::{self, Layer};
 
 const PAD: u32 = 16;
-const GAP: u32 = 10;
-/// A group header is an M3 list item.
-const GROUP_HEAD_H: u32 = 52;
+const GAP: u32 = 8;
+/// A group header and every dashboard list row: M3's minimum touch target.
+const GROUP_HEAD_H: u32 = 48;
 /// The expanded body's horizontal inset.
-const BODY_PAD: u32 = 16;
-/// One notification row: an M3 list item.
-const NOTIF_ROW_H: u32 = 52;
+const BODY_PAD: u32 = 12;
+/// One notification row (an M3 list item).
+const NOTIF_ROW_H: u32 = 48;
 const NOTIF_GAP: u32 = 4;
 pub const MAX_NOTIF_ROWS: usize = 9;
 
@@ -42,10 +45,24 @@ fn history_height(rows: usize) -> u32 {
     rows as u32 * NOTIF_ROW_H + NOTIF_GAP * rows.saturating_sub(1) as u32
 }
 
+/// How the dashboard's section column is presented when it does not fit.
+#[derive(Clone, Copy, Debug)]
+pub struct DashScroll {
+    /// `items[1..fixed_end]` is the section column, in content coordinates.
+    pub fixed_end: usize,
+    /// Height of that column.
+    pub content_h: u32,
+    /// Current scroll in pixels.
+    pub scroll: u32,
+    /// Where the column is shown (the history keeps everything below).
+    pub viewport: Rect,
+}
+
 pub struct DashboardScene {
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
     pub input: Vec<[i32; 4]>,
+    pub scroll: Option<DashScroll>,
 }
 
 pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
@@ -62,27 +79,47 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     let wifi_open = app.model.dashboard.wifi_open;
     let bt_open = app.model.dashboard.bt_open;
 
-    let mut fixed = Column::new().gap(GAP).align(Align::Stretch);
-    fixed = fixed.child(head_row(app, inner));
-    fixed = fixed.child(wifi_group(app, inner, wifi_open));
-    fixed = fixed.child(bt_group(app, inner, bt_open));
-    fixed = fixed.child(volume_group(app, inner));
-    fixed = fixed.child(mic_group(app, inner));
-    fixed = fixed.child(brightness_group(app, inner));
+    // The "Control" row stays pinned; the sections below it scroll if needed.
+    let head = head_row(app, inner);
+    let head_h = head.measure(&ctx).h;
+    let viewport_top = PAD + head_h + GAP;
 
-    let fixed: Node = fixed.into();
-    let fixed_h = fixed.measure(&ctx).h;
-    let top = PAD + fixed_h + GAP;
-    // The history group adds its own header and bottom padding.
-    let available = h.saturating_sub(top + PAD + GROUP_HEAD_H + 12);
-    let rows =
-        (((available + NOTIF_GAP) / (NOTIF_ROW_H + NOTIF_GAP)) as usize).clamp(1, MAX_NOTIF_ROWS);
+    let mut sections = Column::new().gap(GAP).align(Align::Stretch);
+    sections = sections.child(wifi_group(app, inner, wifi_open));
+    sections = sections.child(bt_group(app, inner, bt_open));
+    sections = sections.child(volume_group(app, inner));
+    sections = sections.child(mic_group(app, inner));
+    sections = sections.child(brightness_group(app, inner));
+    let sections: Node = sections.into();
+    let sections_h = sections.measure(&ctx).h;
+
+    // The history group: one row minimum, the rest of the space when the
+    // section column fits.
+    // Header + the group body's top/bottom inset (4 + 10).
+    let notif_chrome = GROUP_HEAD_H + 14;
+    let natural_top = viewport_top + sections_h + GAP;
+    let natural_avail = h.saturating_sub(natural_top + PAD + notif_chrome);
+    let (rows, top) = if natural_avail >= NOTIF_ROW_H {
+        let rows = (((natural_avail + NOTIF_GAP) / (NOTIF_ROW_H + NOTIF_GAP)) as usize)
+            .clamp(1, MAX_NOTIF_ROWS);
+        (rows, natural_top)
+    } else {
+        // Pin one history row at the bottom and scroll the section column.
+        let notif_h = notif_chrome + NOTIF_ROW_H;
+        (1, h.saturating_sub(PAD + notif_h))
+    };
     let list_h = history_height(rows);
     app.model.dashboard.history_rows.set(rows);
 
-    let card: Node = Frame::new(fixed)
+    let viewport = Rect::new(0, viewport_top, w, top.saturating_sub(GAP + viewport_top));
+    let scroll_max = sections_h.saturating_sub(viewport.h);
+    let scroll = app.model.dashboard.fixed_scroll.get().min(scroll_max);
+    app.model.dashboard.fixed_scroll.set(scroll);
+    app.model.dashboard.fixed_scroll_max.set(scroll_max);
+    let scrolled = scroll_max > 0;
+
+    let card: Node = Frame::new(Node::Spacer)
         .size(w, h)
-        .pad(PAD)
         .corners(Corners {
             tl: theme::SHAPE_LG,
             bl: theme::SHAPE_LG,
@@ -95,11 +132,25 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
         .into();
     let mut items = scene::layout(&card, Rect::new(0, 0, w, h), &app.fonts);
 
-    // The notification history is its own group so it can take the space the
-    // other sections leave. The transparent wheel viewport goes into the item
-    // list *before* the rows: hits resolve last-match-first, so the row hits
-    // and their × must come after it, or the viewport would swallow them
-    // (T20's rule). It stays under them because it paints nothing.
+    // The section column lives in content coordinates when it scrolls; the
+    // renderer lifts it into the viewport from an offscreen buffer.
+    let sections_y = if scrolled { 0 } else { viewport_top };
+    let mut section_items = scene::layout(
+        &sections,
+        Rect::new(PAD, sections_y, inner, sections_h),
+        &app.fonts,
+    );
+    items.append(&mut section_items);
+    let fixed_end = items.len();
+
+    let mut head_items = scene::layout(&head, Rect::new(PAD, PAD, inner, head_h), &app.fonts);
+    items.append(&mut head_items);
+
+    // The notification history is its own pinned group. The wheel viewport
+    // goes in before the rows: hits resolve last-match-first, so the rows and
+    // their × come after it (T20's rule).
+    let notif = notifications_group(app, inner, rows);
+    let notif_h = notif.measure(&ctx).h;
     items.push(Item::Rect {
         rect: Rect::new(
             PAD + BODY_PAD,
@@ -110,10 +161,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
         style: Default::default(),
         tag: Some(Target::DashHistory),
     });
-    let notif = notifications_group(app, inner, rows);
-    let notif_h = notif.measure(&ctx).h;
-    let mut hist_items = scene::layout(&notif, Rect::new(PAD, top, inner, notif_h), &app.fonts);
-    items.append(&mut hist_items);
+    let mut notif_items = scene::layout(&notif, Rect::new(PAD, top, inner, notif_h), &app.fonts);
+    items.append(&mut notif_items);
 
     // BlueZ's pairing prompt is a dialog on the dashboard's own surface. The
     // scrim blocks the page below but answers nothing: only the two buttons
@@ -143,8 +192,34 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     }
 
     let mut hits = Vec::new();
-    for it in &items {
-        if let Some((rect, target)) = hit_of(it) {
+    for (idx, it) in items.iter().enumerate() {
+        let Some((rect, target)) = hit_of(it) else {
+            continue;
+        };
+        if scrolled && idx >= 1 && idx < fixed_end {
+            // Content coordinates -> the viewport, clipped to it.
+            let top_src = rect.y.max(scroll);
+            let bottom_src = rect.bottom().min(scroll + viewport.h);
+            if bottom_src <= top_src {
+                continue;
+            }
+            let r = Rect::intersect(
+                Rect::new(
+                    rect.x,
+                    viewport.y + (top_src - scroll),
+                    rect.w,
+                    bottom_src - top_src,
+                ),
+                viewport,
+            );
+            if r.w == 0 || r.h == 0 {
+                continue;
+            }
+            hits.push(Hit {
+                rect: r,
+                target: target.clone(),
+            });
+        } else {
             hits.push(Hit {
                 rect,
                 target: target.clone(),
@@ -157,7 +232,18 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     } else {
         vec![[x_off as i32, 0, visible_w as i32, h as i32]]
     };
-    Some(DashboardScene { items, hits, input })
+    let scroll = scrolled.then_some(DashScroll {
+        fixed_end,
+        content_h: sections_h,
+        scroll,
+        viewport,
+    });
+    Some(DashboardScene {
+        items,
+        hits,
+        input,
+        scroll,
+    })
 }
 
 fn header(text: &str) -> Node {
@@ -186,6 +272,24 @@ fn head_row(app: &AppState, _inner: u32) -> Node {
     row.into()
 }
 
+/// A dashboard list row at the dense height, with hover from the input.
+#[allow(clippy::too_many_arguments)]
+fn dash_item(
+    app: &AppState,
+    width: u32,
+    height: u32,
+    leading: Option<Node>,
+    title: &str,
+    supporting: &str,
+    trailing: Option<Node>,
+    target: Target,
+) -> Node {
+    let hovered = app.input.hover.as_ref() == Some(&target);
+    components::list_item_sized(
+        width, height, leading, title, supporting, trailing, target, hovered,
+    )
+}
+
 /// The group header an always-expanded section uses: the same list-item
 /// geometry, but with no hover/target because it does not open anything.
 fn plain_head(
@@ -209,7 +313,7 @@ fn plain_head(
             TextNode::new(crate::panels::elide(
                 Family::Sans,
                 supporting,
-                inner.saturating_sub(120),
+                inner.saturating_sub(100),
                 &app.fonts,
                 theme::TYPE_BODY_SMALL,
             ))
@@ -244,7 +348,7 @@ fn group(inner: u32, head: Node, body: Option<Node>) -> Node {
             l: BODY_PAD,
             r: BODY_PAD,
             t: 4,
-            b: 12,
+            b: 10,
         }));
     }
     Frame::new(col)
@@ -291,9 +395,10 @@ fn wifi_group(app: &AppState, inner: u32, open: bool) -> Node {
             Target::DashWifiRadio,
         ))
         .child(chevron(open));
-    let head = components::list_item(
+    let head = dash_item(
         app,
         inner,
+        GROUP_HEAD_H,
         Some(leading),
         "Wi-Fi",
         &wifi_status(app),
@@ -328,9 +433,10 @@ fn bt_group(app: &AppState, inner: u32, open: bool) -> Node {
             Target::DashBtRadio,
         ))
         .child(chevron(open));
-    let head = components::list_item(
+    let head = dash_item(
         app,
         inner,
+        GROUP_HEAD_H,
         Some(leading),
         "Bluetooth",
         &bt_status(app),
@@ -370,44 +476,57 @@ fn bt_status(app: &AppState) -> String {
     }
 }
 
-/// A slider row inside a group body: icon button, M3 slider, value label.
-fn slider_row(
+/// A one-row slider group: icon, label, M3 slider and value side by side.
+fn slider_group(
     app: &AppState,
-    body_w: u32,
+    inner: u32,
     icon: &str,
+    icon_color: config::Rgba,
     mute: Option<Target>,
     muted: bool,
+    title: &str,
     value: f32,
     drag: Target,
 ) -> Node {
     let tk = theme::t();
+    let content = inner.saturating_sub(BODY_PAD * 2);
     let pct = (value * 100.0).round().clamp(0.0, 100.0) as u32;
-    let mut row = Row::new().gap(10);
-    if let Some(mute) = mute {
+    let mut row = Row::new().gap(8);
+    let lead_w = if let Some(mute) = mute {
         row = row.child(components::icon_button(app, icon, mute, muted));
+        40
     } else {
         row = row.child(
             TextNode::new(icon)
                 .size(config::FONT_CAPTION)
                 .family(Family::Mono)
-                .color(if muted {
-                    tk.on_surface_variant
-                } else {
-                    tk.primary
-                })
+                .color(icon_color)
                 .width(24)
                 .halign(scene::HAlign::Center),
         );
-    }
-    let slider_w = body_w.saturating_sub(40 + 10 + 10 + 46).max(60);
-    row = row.child(components::slider(slider_w, value.clamp(0.0, 1.0), drag));
+        24
+    };
+    row = row.child(
+        TextNode::new(title)
+            .size(theme::TYPE_BODY_MEDIUM)
+            .tracking(theme::TRACK_BODY)
+            .color(tk.on_surface)
+            .width(84),
+    );
+    let track_w = content.saturating_sub(lead_w + 84 + 46 + 8 * 3).max(60);
+    row = row.child(components::slider(track_w, value.clamp(0.0, 1.0), drag));
     row = row.child(
         TextNode::new(format!("{pct}%"))
             .size(theme::TYPE_LABEL_SMALL)
             .family(Family::Mono)
             .color(tk.on_surface_variant),
     );
-    row.into()
+    Frame::new(row)
+        .insets(Insets::xh(BODY_PAD, 0))
+        .size(inner, GROUP_HEAD_H)
+        .radius(theme::SHAPE_LG)
+        .bg(tk.surface_container_base())
+        .into()
 }
 
 fn volume_group(app: &AppState, inner: u32) -> Node {
@@ -418,8 +537,7 @@ fn volume_group(app: &AppState, inner: u32) -> Node {
     } else {
         glyph::VOLUME
     };
-    let pct = (a.volume * 100.0).round().clamp(0.0, 100.0) as u32;
-    let head = plain_head(
+    slider_group(
         app,
         inner,
         icon,
@@ -428,24 +546,12 @@ fn volume_group(app: &AppState, inner: u32) -> Node {
         } else {
             tk.primary
         },
-        "Volume",
-        &if a.muted {
-            format!("Muted · {pct}%")
-        } else {
-            format!("{pct}%")
-        },
-        None,
-    );
-    let body = slider_row(
-        app,
-        inner.saturating_sub(BODY_PAD * 2),
-        icon,
         Some(Target::VolMute),
         a.muted,
+        if a.muted { "Volume (muted)" } else { "Volume" },
         a.volume,
         Target::VolSlider,
-    );
-    group(inner, head, Some(body))
+    )
 }
 
 fn mic_group(app: &AppState, inner: u32) -> Node {
@@ -468,8 +574,7 @@ fn mic_group(app: &AppState, inner: u32) -> Node {
     } else {
         glyph::MIC
     };
-    let pct = (a.mic_volume * 100.0).round().clamp(0.0, 100.0) as u32;
-    let head = plain_head(
+    slider_group(
         app,
         inner,
         icon,
@@ -478,24 +583,16 @@ fn mic_group(app: &AppState, inner: u32) -> Node {
         } else {
             tk.primary
         },
-        "Microphone",
-        &if a.mic_muted {
-            format!("Muted · {pct}%")
-        } else {
-            format!("{pct}%")
-        },
-        None,
-    );
-    let body = slider_row(
-        app,
-        inner.saturating_sub(BODY_PAD * 2),
-        icon,
         Some(Target::MicMute),
         a.mic_muted,
+        if a.mic_muted {
+            "Microphone (muted)"
+        } else {
+            "Microphone"
+        },
         a.mic_volume,
         Target::MicSlider,
-    );
-    group(inner, head, Some(body))
+    )
 }
 
 fn brightness_group(app: &AppState, inner: u32) -> Node {
@@ -518,30 +615,17 @@ fn brightness_group(app: &AppState, inner: u32) -> Node {
         );
         return group(inner, head, None);
     }
-    let label = if b.connector.is_empty() {
-        "Brightness".to_string()
-    } else {
-        b.connector.clone()
-    };
-    let head = plain_head(
+    slider_group(
         app,
         inner,
         glyph::MONITOR,
         tk.primary,
-        "Brightness",
-        &format!("{label} · {}%", b.percent),
-        None,
-    );
-    let body = slider_row(
-        app,
-        inner.saturating_sub(BODY_PAD * 2),
-        glyph::MONITOR,
         None,
         false,
+        "Brightness",
         b.percent as f32 / 100.0,
         Target::DashBright,
-    );
-    group(inner, head, Some(body))
+    )
 }
 
 fn notifications_group(app: &AppState, inner: u32, rows: usize) -> Node {
@@ -622,26 +706,27 @@ fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: us
     let supporting = crate::panels::elide(
         Family::Sans,
         &format!("{app_name} · {}", crate::history::relative_time(now, h.at)),
-        inner.saturating_sub(140),
+        inner.saturating_sub(120),
         &app.fonts,
         theme::TYPE_BODY_SMALL,
     );
     let title = crate::panels::elide(
         Family::Sans,
         &summary,
-        inner.saturating_sub(140),
+        inner.saturating_sub(120),
         &app.fonts,
         theme::TYPE_BODY_MEDIUM,
     );
     let trail = clear_button(app, index, hovered);
-    components::list_item(
-        app,
+    components::list_item_sized(
         inner,
+        NOTIF_ROW_H,
         Some(leading),
         &title,
         &supporting,
         Some(trail),
         Target::DashHistoryRow(index),
+        hovered,
     )
 }
 

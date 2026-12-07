@@ -110,6 +110,8 @@ pub struct AppState {
     pub wall_thumbs_pending: HashSet<PathBuf>,
     /// Continuous carousel position (selected index, eased for scrolling).
     pub wall_scroll: Tween,
+    /// Offscreen pixels for the dashboard's scrolled section column.
+    pub dash_off: Vec<u32>,
 }
 
 impl AppState {
@@ -168,6 +170,7 @@ impl AppState {
             wall_thumbs: HashMap::new(),
             wall_thumbs_pending: HashSet::new(),
             wall_scroll: Tween::new(0.0, 0.26),
+            dash_off: Vec::new(),
         }
     }
 
@@ -1134,6 +1137,7 @@ impl AppState {
             // Start the history at the newest entry and read the brightness
             // of the monitor this sidebar was invoked from.
             self.model.dashboard.history_scroll = 0;
+            self.model.dashboard.fixed_scroll.set(0);
             self.model.dashboard.wifi_scroll = 0;
             self.model.dashboard.bt_pair_scroll = 0;
             self.model.dashboard.bt_near_scroll = 0;

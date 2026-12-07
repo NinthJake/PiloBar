@@ -463,6 +463,50 @@ impl<'a> Buf<'a> {
         }
     }
 
+    /// Source-over copy of `src`'s `src_rect` (physical pixels) to
+    /// (`dst_x`, `dst_y`). Used by the dashboard to blit a scrolled section
+    /// column rendered into an offscreen buffer (the scene graph has no
+    /// viewport clip of its own).
+    pub fn blit_over(&mut self, dst_x: i32, dst_y: i32, src: &Buf, src_rect: Rect) {
+        if src_rect.w == 0 || src_rect.h == 0 {
+            return;
+        }
+        for row in 0..src_rect.h {
+            let dy = dst_y + row as i32;
+            if dy < self.y0 as i32 || dy as u32 >= self.h {
+                continue;
+            }
+            let sy = src_rect.y + row;
+            if sy >= src.h {
+                break;
+            }
+            for col in 0..src_rect.w {
+                let dx = dst_x + col as i32;
+                if dx < self.x0 as i32 || dx as u32 >= self.w {
+                    continue;
+                }
+                let sx = src_rect.x + col;
+                if sx >= src.w {
+                    break;
+                }
+                let sp = src.px[(sy * src.stride + sx) as usize];
+                let sa = sp >> 24;
+                if sa == 0 {
+                    continue;
+                }
+                let di = (dy as u32 * self.stride + dx as u32) as usize;
+                let dp = self.px[di];
+                let inv = 255 - sa;
+                let blend = |s: u32, d: u32| (s + (d * inv) / 255).min(255);
+                let a = blend(sa, dp >> 24);
+                let r = blend((sp >> 16) & 0xFF, (dp >> 16) & 0xFF);
+                let g = blend((sp >> 8) & 0xFF, (dp >> 8) & 0xFF);
+                let b = blend(sp & 0xFF, dp & 0xFF);
+                self.px[di] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
     /// Overwrite a rectangle with an opaque premultiplied color (clipped).
     pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, c: Premul) {
         let x1 = x.max(self.x0).min(self.w);
@@ -680,6 +724,28 @@ mod tests {
         let p = premul([200, 100, 50, 128]);
         assert_eq!(p >> 24, 128);
         assert_eq!((p >> 16) & 0xFF, 200 * 128 / 255);
+    }
+
+    #[test]
+    fn blit_over_copies_opaque_pixels_and_blends_alpha() {
+        let mut src = Framebuf::new(2, 2);
+        // Opaque red, and a half-alpha green (premultiplied, as drawn).
+        src.view().fill_rect(0, 0, 1, 1, premul([255, 0, 0, 255]));
+        src.view().fill_rect(1, 0, 1, 1, premul([0, 255, 0, 128]));
+        let mut dst = Framebuf::new(2, 2);
+        dst.view().fill(0xFF_00_00_FF); // opaque blue
+        {
+            let mut sb = src.view();
+            let sb = sb.unscaled();
+            dst.view().blit_over(0, 0, &sb, Rect::new(0, 0, 2, 1));
+        }
+        assert_eq!(dst.pixel(0, 0), 0xFF_FF_00_00, "opaque src wins");
+        let px = dst.pixel(1, 0);
+        assert_eq!(px >> 24, 0xFF, "alpha blends to opaque over opaque");
+        // 50% green over blue: g = 128, b = 127 (premultiplied math).
+        assert!(((px >> 8) & 0xFF) >= 127 && ((px >> 8) & 0xFF) <= 128);
+        assert!((px & 0xFF) <= 128);
+        assert_eq!(dst.pixel(0, 1), 0xFF_00_00_FF, "outside the source band");
     }
 
     #[test]
