@@ -73,18 +73,40 @@ pub fn button(kind: Button, label: &str, target: Target, hovered: bool) -> Node 
 
 /// A 40×40 icon button; `selected` paints it with the primary colour.
 pub fn icon_button(app: &AppState, glyph: &str, target: Target, selected: bool) -> Node {
+    let base = theme::t().on_surface_variant;
+    icon_button_colored(app, glyph, target, selected, base, 40)
+}
+
+/// The same button at another square size (the 32 px bar, a 24 px toast).
+pub fn icon_button_size(
+    app: &AppState,
+    glyph: &str,
+    target: Target,
+    selected: bool,
+    size: u32,
+) -> Node {
+    let base = theme::t().on_surface_variant;
+    icon_button_colored(app, glyph, target, selected, base, size)
+}
+
+/// An icon button whose glyph colour is `base` when not selected, so a status
+/// icon (the network one) can keep its error/on-surface tint.
+pub fn icon_button_colored(
+    app: &AppState,
+    glyph: &str,
+    target: Target,
+    selected: bool,
+    base: Rgba,
+    size: u32,
+) -> Node {
     let t = theme::t();
     let hov = app.input.hover.as_ref() == Some(&target);
-    let ink = if selected {
-        t.primary
-    } else {
-        t.on_surface_variant
-    };
-    let mut stack = Stack::new().child(RectNode::new().size(40, 40).tag(target));
+    let ink = if selected { t.primary } else { base };
+    let mut stack = Stack::new().child(RectNode::new().size(size, size).tag(target));
     if hov {
         stack = stack.child(
             RectNode::new()
-                .size(40, 40)
+                .size(size, size)
                 .radius(theme::SHAPE_FULL)
                 .bg(veil(ink, Layer::Hover)),
         );

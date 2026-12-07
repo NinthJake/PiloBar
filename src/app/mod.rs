@@ -596,7 +596,11 @@ impl AppState {
         );
 
         out.overlay.unmapped = true;
-        let (tw, th) = (380u32, 540u32);
+        // 620 leaves a 604 px stack band with 8 px margins: four normal toast
+        // cards (one-line title, two-line body, 40 px action row) need ~572 px.
+        // Taller cards are dropped, never clipped, so this is the sensible
+        // ceiling; bar margin 40 + 620 = 660 still fits a 1280x720 output.
+        let (tw, th) = (380u32, 620u32);
         out.toast_size = (tw, th);
         out.toasts = make_layer(
             &comp,
