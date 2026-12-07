@@ -1,12 +1,16 @@
 //! The app launcher: search field, results, keyboard selection.
 
 use crate::app::AppState;
-use crate::config::{self, alpha, glyph, scheme};
+use crate::config::{self, glyph};
 use crate::model::{LauncherHit, PowerAction, Target};
 use crate::panels::row;
+use crate::ui::components;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Align, Column, Frame, ImageNode, Node, RectNode, Row, Stack, TextNode};
+use crate::ui::theme::{self, Layer};
 
+/// An M3 text button, compact enough for the launcher's footer: transparent,
+/// primary ink (error for the destructive power action), state-layer hover.
 fn power_button(
     glyph_text: &str,
     label: &str,
@@ -14,74 +18,47 @@ fn power_button(
     app: &AppState,
     danger: bool,
 ) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let hov = app.input.hover.as_ref() == Some(&target);
-    let gw = app.fonts.measure(Family::Mono, glyph_text, config::FONT_CAPTION, 0.0);
-    let lw = app.fonts.measure(Family::Sans, label, config::FONT_MICRO, 0.0);
+    let gw = app
+        .fonts
+        .measure(Family::Mono, glyph_text, theme::TYPE_BODY_SMALL, 0.0);
+    let lw = app
+        .fonts
+        .measure(Family::Sans, label, theme::TYPE_LABEL_SMALL, 0.0);
     let w = gw + lw + 5 + 16;
-    Stack::new()
-        .child(RectNode::new().size(w, 30).tag(target))
-        .child(RectNode::new().size(w, 30).radius(6.0).bg(if hov {
-            alpha(if danger { s.error } else { s.steel }, 0.24)
-        } else {
-            alpha(s.line, 0.55)
-        }))
+    let ink = if danger { t.error } else { t.primary };
+    let mut stack = Stack::new().child(RectNode::new().size(w, 30).tag(target));
+    if hov {
+        stack = stack.child(
+            RectNode::new()
+                .size(w, 30)
+                .radius(theme::SHAPE_FULL)
+                .bg(config::alpha(ink, Layer::Hover.alpha())),
+        );
+    }
+    stack
         .child(
             Row::new()
                 .gap(5)
                 .child(
                     TextNode::new(glyph_text)
-                        .size(config::FONT_CAPTION)
+                        .size(theme::TYPE_BODY_SMALL)
                         .family(Family::Mono)
-                        .color(if hov && danger {
-                            s.error
-                        } else if hov {
-                            s.teal
-                        } else {
-                            s.muted
-                        }),
+                        .color(ink),
                 )
-                .child(TextNode::new(label).size(config::FONT_MICRO).family(Family::Sans).color(
-                    if hov && danger {
-                        s.error
-                    } else if hov {
-                        s.teal
-                    } else {
-                        s.fg
-                    },
-                )),
-        )
-        .into()
-}
-
-fn confirm_button(label: &str, target: Target, app: &AppState, danger: bool) -> Node {
-    let s = scheme();
-    let hov = app.input.hover.as_ref() == Some(&target);
-    let w = app.fonts.measure(Family::Sans, label, config::FONT_CAPTION, 0.0) + 20;
-    Stack::new()
-        .child(RectNode::new().size(w, 28).tag(target))
-        .child(RectNode::new().size(w, 28).radius(7.0).bg(if hov {
-            alpha(if danger { s.error } else { s.steel }, 0.24)
-        } else {
-            alpha(s.line, 0.6)
-        }))
-        .child(
-            TextNode::new(label)
-                .size(config::FONT_CAPTION)
-                .family(Family::Sans)
-                .color(if hov && danger {
-                    s.error
-                } else if hov {
-                    s.teal
-                } else {
-                    s.fg
-                }),
+                .child(
+                    TextNode::new(label)
+                        .size(theme::TYPE_LABEL_SMALL)
+                        .family(Family::Sans)
+                        .color(ink),
+                ),
         )
         .into()
 }
 
 pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let q = &app.model.launcher_query;
     let placeholder = q.is_empty();
     let shown = if placeholder {
@@ -90,31 +67,29 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
         q.clone()
     };
 
-    let field =
-        Frame::new(
-            Row::new()
-                .gap(8)
-                .child(
-                    TextNode::new(glyph::SEARCH)
-                        .size(config::FONT_SIZE)
-                        .family(Family::Mono)
-                        .color(if placeholder {
-                            s.muted
-                        } else {
-                            s.teal
-                        }),
-                )
-                .child(TextNode::new(shown).size(config::FONT_SIZE).family(Family::Sans).color(
-                    if placeholder {
-                        s.muted
+    let field = Frame::new(
+        Row::new()
+            .gap(8)
+            .child(
+                TextNode::new(glyph::SEARCH)
+                    .size(theme::TYPE_TITLE_MEDIUM)
+                    .family(Family::Mono)
+                    .color(t.on_surface_variant),
+            )
+            .child(
+                TextNode::new(shown)
+                    .size(theme::TYPE_TITLE_MEDIUM)
+                    .family(Family::Sans)
+                    .color(if placeholder {
+                        t.on_surface_variant
                     } else {
-                        s.fg
-                    },
-                )),
-        )
-        .size(inner, 40)
-        .radius(8.0)
-        .bg(alpha(s.line, 0.5));
+                        t.on_surface
+                    }),
+            ),
+    )
+    .size(inner, 56)
+    .radius(theme::SHAPE_FULL)
+    .bg(t.surface_container_high);
 
     let results = &app.model.launcher_results;
     let sel = app.model.launcher_sel.min(results.len().saturating_sub(1));
@@ -132,9 +107,9 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
             } else {
                 "No matches"
             })
-            .size(config::FONT_SMALL)
+            .size(theme::TYPE_BODY_MEDIUM)
             .family(Family::Sans)
-            .color(s.muted),
+            .color(t.on_surface_variant),
         );
     }
     for (rank, hit) in results.iter().enumerate().skip(start).take(visible) {
@@ -150,7 +125,9 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                     .or_else(|| app.icons.get(&a.name, 26));
                 let mut content = Row::new().gap(10);
                 match icon {
-                    Some(px) => content = content.child(ImageNode::new(px).size(26).radius(5.0)),
+                    Some(px) => {
+                        content = content.child(ImageNode::new(px).size(26).radius(theme::SHAPE_SM))
+                    }
                     None => {
                         let letter = a
                             .name
@@ -162,14 +139,14 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                         content = content.child(
                             Frame::new(
                                 TextNode::new(letter)
-                                    .size(config::FONT_SMALL)
+                                    .size(theme::TYPE_BODY_MEDIUM)
                                     .family(Family::Mono)
-                                    .color(s.fg)
+                                    .color(t.on_primary_container)
                                     .halign(crate::ui::scene::HAlign::Center),
                             )
                             .size(26, 26)
-                            .radius(5.0)
-                            .bg(alpha(s.steel, 0.22)),
+                            .radius(theme::SHAPE_SM)
+                            .bg(t.primary_container),
                         );
                     }
                 }
@@ -178,9 +155,13 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                         .gap(0)
                         .child(
                             TextNode::new(a.name.clone())
-                                .size(config::FONT_SIZE)
+                                .size(theme::TYPE_TITLE_MEDIUM)
                                 .family(Family::Sans)
-                                .color(if selected { s.teal } else { s.fg }),
+                                .color(if selected {
+                                    t.on_secondary_container
+                                } else {
+                                    t.on_surface
+                                }),
                         )
                         .child(
                             TextNode::new(crate::panels::elide(
@@ -188,11 +169,15 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                                 &a.comment,
                                 inner.saturating_sub(70),
                                 &app.fonts,
-                                config::FONT_MICRO,
+                                theme::TYPE_LABEL_SMALL,
                             ))
-                            .size(config::FONT_MICRO)
+                            .size(theme::TYPE_LABEL_SMALL)
                             .family(Family::Sans)
-                            .color(s.muted)
+                            .color(if selected {
+                                t.on_secondary_container
+                            } else {
+                                t.on_surface_variant
+                            })
                             .width(inner.saturating_sub(70)),
                         ),
                 );
@@ -219,18 +204,26 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                     .gap(10)
                     .child(
                         TextNode::new(glyph::FILE)
-                            .size(config::FONT_HEAD)
+                            .size(theme::TYPE_TITLE_LARGE)
                             .family(Family::Mono)
-                            .color(if selected { s.teal } else { s.muted }),
+                            .color(if selected {
+                                t.on_secondary_container
+                            } else {
+                                t.on_surface_variant
+                            }),
                     )
                     .child(
                         Column::new()
                             .gap(0)
                             .child(
                                 TextNode::new(name)
-                                    .size(config::FONT_SIZE)
+                                    .size(theme::TYPE_TITLE_MEDIUM)
                                     .family(Family::Sans)
-                                    .color(if selected { s.teal } else { s.fg }),
+                                    .color(if selected {
+                                        t.on_secondary_container
+                                    } else {
+                                        t.on_surface
+                                    }),
                             )
                             .child(
                                 TextNode::new(crate::panels::elide(
@@ -238,11 +231,15 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                                     &parent,
                                     inner.saturating_sub(50),
                                     &app.fonts,
-                                    config::FONT_MICRO,
+                                    theme::TYPE_LABEL_SMALL,
                                 ))
-                                .size(config::FONT_MICRO)
+                                .size(theme::TYPE_LABEL_SMALL)
                                 .family(Family::Mono)
-                                .color(s.muted)
+                                .color(if selected {
+                                    t.on_secondary_container
+                                } else {
+                                    t.on_surface_variant
+                                })
                                 .width(inner.saturating_sub(50)),
                             ),
                     );
@@ -265,24 +262,37 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
     };
     col = col.child(
         TextNode::new(hint)
-            .size(config::FONT_MICRO)
+            .size(theme::TYPE_LABEL_SMALL)
             .family(Family::Sans)
-            .color(s.muted),
+            .tracking(theme::TRACK_LABEL)
+            .color(t.on_surface_variant),
     );
-    col = col.child(RectNode::new().size(inner, 1).bg(alpha(s.line, 0.7)));
+    col = col.child(RectNode::new().size(inner, 1).bg(t.outline_variant));
 
     let footer = if let Some(action) = app.model.power_confirm {
+        let cancel = components::button(
+            components::Button::Text,
+            "Cancel",
+            Target::PowerCancel,
+            app.input.hover.as_ref() == Some(&Target::PowerCancel),
+        );
+        let yes = components::button(
+            components::Button::Tonal,
+            "Yes",
+            Target::PowerConfirm,
+            app.input.hover.as_ref() == Some(&Target::PowerConfirm),
+        );
         Row::new()
             .gap(8)
             .child(
                 TextNode::new(format!("Confirm {}?", action.label()))
-                    .size(config::FONT_SMALL)
+                    .size(theme::TYPE_BODY_MEDIUM)
                     .family(Family::Sans)
-                    .color(s.fg),
+                    .color(t.on_surface),
             )
             .spacer()
-            .child(confirm_button("Cancel", Target::PowerCancel, app, false))
-            .child(confirm_button("Yes", Target::PowerConfirm, app, true))
+            .child(cancel)
+            .child(yes)
     } else {
         Row::new()
             .gap(4)
