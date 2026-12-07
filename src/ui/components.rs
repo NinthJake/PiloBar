@@ -205,8 +205,22 @@ pub fn list_item(
     trailing: Option<Node>,
     target: Target,
 ) -> Node {
+    let hovered = app.input.hover.as_ref() == Some(&target);
+    list_item_hovered(width, leading, title, supporting, trailing, target, hovered)
+}
+
+/// [`list_item`] with the interaction state passed in, for a window that
+/// tracks its own hover (the settings toplevel) instead of `app.input.hover`.
+pub fn list_item_hovered(
+    width: u32,
+    leading: Option<Node>,
+    title: &str,
+    supporting: &str,
+    trailing: Option<Node>,
+    target: Target,
+    hovered: bool,
+) -> Node {
     let t = theme::t();
-    let hov = app.input.hover.as_ref() == Some(&target);
     let mut text = Column::new().gap(1).child(
         TextNode::new(title)
             .size(theme::TYPE_BODY_MEDIUM)
@@ -234,7 +248,7 @@ pub fn list_item(
         .size(width, 52)
         .radius(theme::SHAPE_SM)
         .tag(target);
-    if hov {
+    if hovered {
         f = f.bg(theme::state(t.on_surface, Layer::Hover, t.surface));
     }
     f.into()

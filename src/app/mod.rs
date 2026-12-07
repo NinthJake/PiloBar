@@ -781,6 +781,7 @@ impl AppState {
             || self.panel_t.is_active()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
+            || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
     }
 
     /// A surface is waiting for a frame callback or has a pending change.
@@ -844,6 +845,9 @@ impl AppState {
         self.flare.step(dt);
         self.panel_t.step(dt);
         self.step_wallpaper_anim(dt);
+        if let Some(w) = self.settings_win.as_mut() {
+            w.step(dt);
+        }
         if self.wall_scroll.step(dt) {
             if let Some(o) = self.outs.get_mut(self.model.panel_out) {
                 o.overlay.change = Change::Full;

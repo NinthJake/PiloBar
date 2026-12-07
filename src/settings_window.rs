@@ -16,20 +16,40 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use crate::app::surface::Surf;
 use crate::app::AppState;
 use crate::app::Change;
-use crate::config::{self, alpha, glyph, scheme, Widget};
+use crate::config::{self, glyph, Widget};
+use crate::model::Target;
 use crate::services::compositor::Monitor;
 use crate::settings::{self, Section};
+use crate::ui::anim::Anim;
+use crate::ui::components::{self, Button};
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::{Family, FontSet};
-use crate::ui::scene::{self, HAlign, Node, TextNode, VAlign};
+use crate::ui::scene::{self, Ctx, HAlign, Node, TextNode, VAlign};
+use crate::ui::theme::{self, Layer, Motion};
 
 /// Surface id used for buffers/frame callbacks of the settings toplevel.
 pub const SID: u32 = 0xFFFF_FF00;
 
 const SIDEBAR: u32 = 224;
+/// One settings row inside a group card.
 const ROW_H: u32 = 46;
-/// Rows of the Layout page: y of the first one, its height and the pitch.
-const WIDGET_ROWS_Y: u32 = 86;
+/// The M3 drawer: headline, search bar, then 56 px list items.
+const SEARCH_Y: u32 = 34;
+const SEARCH_H: u32 = 56;
+const NAV_TOP: u32 = SEARCH_Y + SEARCH_H + 4;
+const NAV_ITEM_H: u32 = 56;
+const NAV_BOTTOM: u32 = 6;
+/// Group cards: 16 px padding, a title line and an optional supporting line.
+const CARD_PAD: u32 = 16;
+const CARD_TITLE_H: u32 = 20;
+const CARD_SUPPORT_H: u32 = 18;
+const CARD_ROW_GAP: u32 = 6;
+const CARD_BOTTOM: u32 = 10;
+const CARD_GAP: u32 = 12;
+/// The first card of a page: below the page heading.
+const PAGE_TOP: u32 = 56;
+/// The Layout page's first widget row (inside its column card).
+const LAYOUT_ROWS_Y: u32 = PAGE_TOP + CARD_PAD + CARD_TITLE_H + 8;
 const WIDGET_ROW_H: u32 = 24;
 const WIDGET_ROW_STRIDE: u32 = 26;
 
@@ -51,6 +71,56 @@ pub enum SliderKey {
     Opacity,
     Rounding,
     AutoHideDelay,
+}
+
+const TOGGLE_KEYS: [ToggleKey; 9] = [
+    ToggleKey::AttachEdges,
+    ToggleKey::AutoHide,
+    ToggleKey::OverWindows,
+    ToggleKey::Clock24,
+    ToggleKey::ShortDay,
+    ToggleKey::WeekNumbers,
+    ToggleKey::Holidays,
+    ToggleKey::HolidayFooter,
+    ToggleKey::FileSearch,
+];
+
+const SLIDER_KEYS: [SliderKey; 3] = [
+    SliderKey::Opacity,
+    SliderKey::Rounding,
+    SliderKey::AutoHideDelay,
+];
+
+fn toggle_index(key: ToggleKey) -> usize {
+    TOGGLE_KEYS.iter().position(|k| *k == key).unwrap_or(0)
+}
+
+fn slider_index(key: SliderKey) -> usize {
+    SLIDER_KEYS.iter().position(|k| *k == key).unwrap_or(0)
+}
+
+fn toggle_on(st: &settings::Settings, key: ToggleKey) -> bool {
+    match key {
+        ToggleKey::AttachEdges => st.attach_edges,
+        ToggleKey::AutoHide => st.auto_hide,
+        ToggleKey::OverWindows => st.over_windows,
+        ToggleKey::Clock24 => st.clock_24h,
+        ToggleKey::ShortDay => st.clock_short_day,
+        ToggleKey::WeekNumbers => st.week_numbers,
+        ToggleKey::Holidays => st.calendar_holidays,
+        ToggleKey::HolidayFooter => st.holiday_footer,
+        ToggleKey::FileSearch => st.file_search,
+    }
+}
+
+fn slider_frac(st: &settings::Settings, key: SliderKey) -> f32 {
+    match key {
+        SliderKey::Opacity => ((st.opacity - 0.3) / 0.7).clamp(0.0, 1.0),
+        SliderKey::Rounding => (st.rounding / 24.0).clamp(0.0, 1.0),
+        SliderKey::AutoHideDelay => {
+            ((st.auto_hide_delay_ms as f32 - 100.0) / 1900.0).clamp(0.0, 1.0)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +157,10 @@ pub enum Action {
     ResetCancel,
     SearchFocus,
     GoTo(usize),
+    /// A dialog surface: swallows the click so it does not reach the scrim.
+    None,
+    /// A click on a dialog's scrim: dismisses it.
+    Scrim,
     Close,
 }
 
@@ -123,6 +197,12 @@ pub struct SettingsWindow {
     drag: Option<(SliderKey, Rect)>,
     display_drag: Option<DisplayDrag>,
     layout_drag: Option<LayoutDrag>,
+    /// Animated switch handles and slider thumbs (M3 motion), advanced from
+    /// `step()` so the window repaints while they move.
+    switches: [Anim; 9],
+    sliders: [Anim; 3],
+    /// First visible row of the page drawer when the window is too short.
+    nav_scroll: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -242,6 +322,9 @@ impl SettingsWindow {
             drag: None,
             display_drag: None,
             layout_drag: None,
+            switches: [theme::spring(Motion::Standard); 9],
+            sliders: [theme::spring(Motion::Standard); 3],
+            nav_scroll: 0,
         }
     }
 
@@ -256,6 +339,15 @@ impl SettingsWindow {
         if self.power_profile.is_empty() {
             self.refresh_power();
         }
+        // Opening must not animate every switch from 0.
+        let st = settings::with(|s| s.clone());
+        for (i, key) in TOGGLE_KEYS.iter().enumerate() {
+            self.switches[i].set(if toggle_on(&st, *key) { 1.0 } else { 0.0 });
+        }
+        for (i, key) in SLIDER_KEYS.iter().enumerate() {
+            self.sliders[i].set(slider_frac(&st, *key));
+        }
+        self.ensure_nav_visible(self.category);
         self.surf.unmapped = false;
         if self.surf.conf_px.is_none() {
             if let Some(s) = &self.surf.surface {
@@ -263,6 +355,66 @@ impl SettingsWindow {
             }
             self.surf.change = Change::Nothing;
         } else {
+            self.surf.change = Change::Full;
+        }
+    }
+
+    /// Advance the switch and slider springs. Returns whether anything is
+    /// still moving; the caller marks the window dirty from there.
+    pub fn step(&mut self, dt: f32) {
+        if !self.open {
+            return;
+        }
+        let st = settings::with(|s| s.clone());
+        let mut active = false;
+        for (i, key) in TOGGLE_KEYS.iter().enumerate() {
+            self.switches[i].to(if toggle_on(&st, *key) { 1.0 } else { 0.0 });
+            active |= self.switches[i].step(dt);
+        }
+        for (i, key) in SLIDER_KEYS.iter().enumerate() {
+            self.sliders[i].to(slider_frac(&st, *key));
+            active |= self.sliders[i].step(dt);
+        }
+        if active {
+            self.surf.change = Change::Full;
+        }
+    }
+
+    pub fn anim_active(&self) -> bool {
+        self.open
+            && (self.switches.iter().any(|a| a.is_active())
+                || self.sliders.iter().any(|a| a.is_active()))
+    }
+
+    /// Rows of the page drawer that fit at the current height.
+    fn nav_visible(&self) -> usize {
+        let h = self.size.1.saturating_sub(NAV_TOP + NAV_BOTTOM);
+        ((h / NAV_ITEM_H) as usize).clamp(1, CATEGORIES.len())
+    }
+
+    /// Keep the selected page inside the drawer when it is scrollable.
+    fn ensure_nav_visible(&mut self, category: usize) {
+        let visible = self.nav_visible();
+        let max = CATEGORIES.len().saturating_sub(visible);
+        if category < self.nav_scroll {
+            self.nav_scroll = category;
+        } else if category >= self.nav_scroll + visible {
+            self.nav_scroll = category + 1 - visible;
+        }
+        self.nav_scroll = self.nav_scroll.min(max);
+    }
+
+    /// The drawer scrolls by whole rows; only when the window is short.
+    pub fn on_scroll(&mut self, value: f64) {
+        if !self.open || self.display_drag.is_some() || self.layout_drag.is_some() {
+            return;
+        }
+        let visible = self.nav_visible();
+        let max = CATEGORIES.len().saturating_sub(visible);
+        let step = if value < 0.0 { -1 } else { 1 };
+        let next = (self.nav_scroll as i32 + step).clamp(0, max as i32) as usize;
+        if next != self.nav_scroll {
+            self.nav_scroll = next;
             self.surf.change = Change::Full;
         }
     }
@@ -285,6 +437,10 @@ impl SettingsWindow {
         self.size = (w, h);
         self.xdg.set_window_geometry(0, 0, w as i32, h as i32);
         self.surf.resized(w, h);
+        let visible = self.nav_visible();
+        self.nav_scroll = self
+            .nav_scroll
+            .min(CATEGORIES.len().saturating_sub(visible));
         if !self.open {
             self.surf.change = Change::Nothing;
         }
@@ -380,7 +536,7 @@ impl SettingsWindow {
                 }
             }
             if d.moved {
-                d.target = layout_target_at(y, settings::layout(d.section).len());
+                d.target = layout_target_at(y, LAYOUT_ROWS_Y, settings::layout(d.section).len());
             }
             self.layout_drag = Some(d);
             self.surf.change = Change::Full;
@@ -740,6 +896,7 @@ impl SettingsWindow {
         match action {
             Action::Category(i) => {
                 self.category = i.min(CATEGORIES.len() - 1);
+                self.ensure_nav_visible(self.category);
                 self.search.clear();
                 self.search_focus = false;
                 self.surf.change = Change::Full;
@@ -870,6 +1027,7 @@ impl SettingsWindow {
             }
             Action::ResetPrompt => {
                 self.category = 8;
+                self.ensure_nav_visible(self.category);
                 self.confirm_reset = true;
                 self.surf.change = Change::Full;
                 return;
@@ -897,8 +1055,15 @@ impl SettingsWindow {
             }
             Action::GoTo(i) => {
                 self.category = i.min(CATEGORIES.len() - 1);
+                self.ensure_nav_visible(self.category);
                 self.search.clear();
                 self.search_focus = false;
+                self.surf.change = Change::Full;
+                return;
+            }
+            Action::None => return,
+            Action::Scrim => {
+                self.confirm_reset = false;
                 self.surf.change = Change::Full;
                 return;
             }
@@ -920,43 +1085,60 @@ impl SettingsWindow {
     // ------------------------------------------------------------ scene --
 
     fn view(&self, app: &AppState) -> (Vec<scene::Item>, Vec<(Rect, Action)>) {
-        let s = scheme();
+        let tk = theme::t();
         let fonts = &app.fonts;
         let (w, h) = self.size;
         let mut items = Vec::new();
         let mut hits = Vec::new();
         items.push(scene::Item::Rect {
             rect: Rect::new(0, 0, w, h),
-            style: scene::Style::default().bg(s.bg),
+            style: scene::Style::default().bg(tk.surface),
             tag: None,
         });
+        // The page drawer: M3 surface-container-low, a hairline in
+        // outline-variant, and the headline/search/list inside it.
         items.push(scene::Item::Rect {
             rect: Rect::new(0, 0, SIDEBAR, h),
-            style: scene::Style::default().bg(alpha(s.line, 0.35)),
+            style: scene::Style::default().bg(tk.surface_container_low),
             tag: None,
         });
         items.push(scene::Item::Rect {
             rect: Rect::new(SIDEBAR, 0, 1, h),
-            style: scene::Style::default().bg(alpha(s.line, 0.8)),
+            style: scene::Style::default().bg(tk.outline_variant),
             tag: None,
         });
 
-        text(
+        text_t(
             &mut items,
             fonts,
             "Pilo Settings",
-            Rect::new(16, 16, SIDEBAR - 32, 28),
-            config::FONT_TITLE,
-            s.fg,
+            Rect::new(16, 10, SIDEBAR - 32, 20),
+            theme::TYPE_TITLE_LARGE,
+            theme::TRACK_TITLE,
+            tk.on_surface,
             Family::Sans,
             HAlign::Left,
         );
-        let field = Rect::new(12, 48, SIDEBAR - 24, 30);
+
+        // M3 search bar: 56 px, full shape, surface-container-high.
+        let field = Rect::new(12, SEARCH_Y, SIDEBAR - 24, SEARCH_H);
         items.push(scene::Item::Rect {
             rect: field,
-            style: scene::Style::default().bg(alpha(s.line, 0.55)).radius(7.0),
+            style: scene::Style::default()
+                .bg(tk.surface_container_high)
+                .radius(theme::SHAPE_FULL),
             tag: None,
         });
+        text(
+            &mut items,
+            fonts,
+            glyph::SEARCH,
+            Rect::new(field.x + 16, field.y, 20, field.h),
+            config::FONT_SIZE,
+            tk.on_surface_variant,
+            Family::Mono,
+            HAlign::Center,
+        );
         let field_text = if self.search.is_empty() {
             "Search settings…".to_string()
         } else if self.search_focus {
@@ -964,16 +1146,17 @@ impl SettingsWindow {
         } else {
             self.search.clone()
         };
-        text(
+        text_t(
             &mut items,
             fonts,
             &field_text,
-            Rect::new(field.x + 10, field.y, field.w - 20, field.h),
-            config::FONT_MICRO,
+            Rect::new(field.x + 44, field.y, field.w.saturating_sub(60), field.h),
+            theme::TYPE_BODY_MEDIUM,
+            theme::TRACK_BODY,
             if self.search.is_empty() {
-                s.muted
+                tk.on_surface_variant
             } else {
-                s.fg
+                tk.on_surface
             },
             Family::Sans,
             HAlign::Left,
@@ -981,128 +1164,22 @@ impl SettingsWindow {
         hits.push((field, Action::SearchFocus));
 
         if self.search.is_empty() {
-            for (i, (label, g)) in CATEGORIES.iter().enumerate() {
-                let area = Rect::new(12, 90 + i as u32 * 36, SIDEBAR - 24, 32);
-                let selected = self.category == i;
-                let hovered = self.hover == Some(Action::Category(i));
-                let bg = if selected {
-                    alpha(s.teal, 0.88)
-                } else if hovered {
-                    alpha(s.steel, 0.22)
-                } else {
-                    [0, 0, 0, 0]
-                };
-                items.push(scene::Item::Rect {
-                    rect: area,
-                    style: scene::Style::default().bg(bg).radius(7.0),
-                    tag: None,
-                });
-                text(
-                    &mut items,
-                    fonts,
-                    g,
-                    Rect::new(area.x + 10, area.y, 16, area.h),
-                    config::FONT_SIZE,
-                    if selected { s.bg } else { s.muted },
-                    Family::Mono,
-                    HAlign::Center,
-                );
-                text(
-                    &mut items,
-                    fonts,
-                    label,
-                    Rect::new(area.x + 34, area.y, area.w - 40, area.h),
-                    config::FONT_SMALL,
-                    if selected { s.bg } else { s.fg },
-                    Family::Sans,
-                    HAlign::Left,
-                );
-                hits.push((area, Action::Category(i)));
-            }
+            self.drawer(app, &mut items, &mut hits);
         } else {
-            let results = search_results(&self.search);
-            if results.is_empty() {
-                text(
-                    &mut items,
-                    fonts,
-                    "No matches",
-                    Rect::new(22, 98, SIDEBAR - 44, 24),
-                    config::FONT_MICRO,
-                    s.muted,
-                    Family::Sans,
-                    HAlign::Left,
-                );
-            }
-            for (i, (label, cat)) in results.iter().take(10).enumerate() {
-                let area = Rect::new(12, 90 + i as u32 * 32, SIDEBAR - 24, 30);
-                let hovered = self.hover == Some(Action::GoTo(*cat));
-                items.push(scene::Item::Rect {
-                    rect: area,
-                    style: scene::Style::default()
-                        .bg(if hovered {
-                            alpha(s.steel, 0.22)
-                        } else {
-                            [0, 0, 0, 0]
-                        })
-                        .radius(6.0),
-                    tag: None,
-                });
-                let cat_name = CATEGORIES[*cat].0;
-                let cat_w = fonts
-                    .measure(Family::Sans, cat_name, config::FONT_MICRO, 0.0)
-                    .min(area.w.saturating_sub(60));
-                let cat_x = area.x + area.w.saturating_sub(8 + cat_w);
-                let label_w = cat_x.saturating_sub(area.x + 18);
-                text(
-                    &mut items,
-                    fonts,
-                    &crate::panels::elide(
-                        Family::Sans,
-                        label,
-                        label_w,
-                        fonts,
-                        config::FONT_MICRO,
-                    ),
-                    Rect::new(area.x + 10, area.y, label_w, area.h),
-                    config::FONT_MICRO,
-                    if hovered { s.teal } else { s.fg },
-                    Family::Sans,
-                    HAlign::Left,
-                );
-                text(
-                    &mut items,
-                    fonts,
-                    cat_name,
-                    Rect::new(cat_x, area.y, cat_w, area.h),
-                    config::FONT_MICRO,
-                    s.muted,
-                    Family::Sans,
-                    HAlign::Right,
-                );
-                hits.push((area, Action::GoTo(*cat)));
-            }
+            self.search_list(app, &mut items, &mut hits);
         }
-        text(
-            &mut items,
-            fonts,
-            "Esc closes",
-            Rect::new(16, h.saturating_sub(28), SIDEBAR - 32, 16),
-            config::FONT_MICRO,
-            s.muted,
-            Family::Sans,
-            HAlign::Left,
-        );
 
         let x = SIDEBAR + 24;
         let right = w.saturating_sub(24);
         let title = CATEGORIES[self.category.min(CATEGORIES.len() - 1)].0;
-        text(
+        text_t(
             &mut items,
             fonts,
             title,
-            Rect::new(x, 16, right.saturating_sub(x), 28),
-            config::FONT_TITLE,
-            s.fg,
+            Rect::new(x, 14, right.saturating_sub(x), 30),
+            theme::TYPE_HEADLINE_SMALL,
+            theme::TRACK_TITLE,
+            tk.on_surface,
             Family::Sans,
             HAlign::Left,
         );
@@ -1119,7 +1196,129 @@ impl SettingsWindow {
             8 => self.page_advanced(app, &mut items, &mut hits, x, right),
             _ => self.page_about(app, &mut items, &mut hits, x, right),
         }
+        // Dialogs sit on a scrim, after every page hit, so their buttons win
+        // the reverse hit search.
+        if self.confirm_reset {
+            self.reset_dialog(app, &mut items, &mut hits);
+        }
         (items, hits)
+    }
+
+    /// The page list: 56 px M3 drawer items with a full-shape secondary
+    /// container behind the selected one.
+    fn drawer(&self, app: &AppState, items: &mut Vec<scene::Item>, hits: &mut Vec<(Rect, Action)>) {
+        let tk = theme::t();
+        let fonts = &app.fonts;
+        let visible = self.nav_visible();
+        let max = CATEGORIES.len().saturating_sub(visible);
+        let first = self.nav_scroll.min(max);
+        for (slot, i) in (first..first + visible).enumerate() {
+            let area = Rect::new(
+                8,
+                NAV_TOP + slot as u32 * NAV_ITEM_H,
+                SIDEBAR - 16,
+                NAV_ITEM_H,
+            );
+            let selected = self.category == i;
+            let hovered = self.hover == Some(Action::Category(i));
+            let (label, g) = CATEGORIES[i];
+            if selected || hovered {
+                let bg = if selected {
+                    tk.secondary_container
+                } else {
+                    theme::state(tk.on_surface, Layer::Hover, tk.surface_container_low)
+                };
+                items.push(scene::Item::Rect {
+                    rect: area,
+                    style: scene::Style::default().bg(bg).radius(theme::SHAPE_FULL),
+                    tag: None,
+                });
+            }
+            let ink = if selected {
+                tk.on_secondary_container
+            } else {
+                tk.on_surface_variant
+            };
+            text(
+                items,
+                fonts,
+                g,
+                Rect::new(area.x + 16, area.y, 24, area.h),
+                config::FONT_SIZE,
+                ink,
+                Family::Mono,
+                HAlign::Center,
+            );
+            text_t(
+                items,
+                fonts,
+                label,
+                Rect::new(area.x + 52, area.y, area.w.saturating_sub(60), area.h),
+                theme::TYPE_BODY_MEDIUM,
+                theme::TRACK_LABEL,
+                if selected {
+                    tk.on_secondary_container
+                } else {
+                    tk.on_surface
+                },
+                Family::Sans,
+                HAlign::Left,
+            );
+            hits.push((area, Action::Category(i)));
+        }
+    }
+
+    /// Search hits, drawn with the same M3 list item as the drawer.
+    fn search_list(
+        &self,
+        app: &AppState,
+        items: &mut Vec<scene::Item>,
+        hits: &mut Vec<(Rect, Action)>,
+    ) {
+        let tk = theme::t();
+        let fonts = &app.fonts;
+        let results = search_results(&self.search);
+        let h = self.size.1.saturating_sub(NAV_TOP + NAV_BOTTOM);
+        let fits = (h / 52) as usize;
+        if results.is_empty() {
+            text(
+                items,
+                fonts,
+                "No matches",
+                Rect::new(24, NAV_TOP + 12, SIDEBAR - 48, 20),
+                theme::TYPE_BODY_SMALL,
+                tk.on_surface_variant,
+                Family::Sans,
+                HAlign::Left,
+            );
+        }
+        for (slot, (label, cat)) in results.iter().take(fits).enumerate() {
+            let area = Rect::new(8, NAV_TOP + slot as u32 * 52, SIDEBAR - 16, 52);
+            let hovered = self.hover == Some(Action::GoTo(*cat));
+            let lead: Node = TextNode::new(CATEGORIES[*cat].1)
+                .size(config::FONT_SIZE)
+                .family(Family::Mono)
+                .color(tk.on_surface_variant)
+                .into();
+            let label = crate::panels::elide(
+                Family::Sans,
+                label,
+                area.w.saturating_sub(68),
+                fonts,
+                theme::TYPE_BODY_MEDIUM,
+            );
+            let node = components::list_item_hovered(
+                area.w,
+                Some(lead),
+                &label,
+                CATEGORIES[*cat].0,
+                None,
+                Target::Settings,
+                hovered,
+            );
+            items.extend(scene::layout(&node, area, fonts));
+            hits.push((area, Action::GoTo(*cat)));
+        }
     }
 
     fn refresh_power(&mut self) {
@@ -1144,15 +1343,26 @@ impl SettingsWindow {
         right: u32,
     ) {
         let fonts = &app.fonts;
+        let tk = theme::t();
         let st = settings::with(|s| s.clone());
-        let mut y = 60;
-        self.label(items, fonts, x, y, "Result order");
-        self.segmented(
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            PAGE_TOP,
+            "Launcher",
+            "How app and file results are ordered and searched.",
+            2,
+            58,
+        );
+        self.row_label(items, fonts, &g, 0, "Result order");
+        self.chips(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            0,
             &[
                 ("Name", st.launcher_sort == "name"),
                 ("Recent", st.launcher_sort == "recent"),
@@ -1160,22 +1370,19 @@ impl SettingsWindow {
             ],
             Action::LauncherSort,
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "File search");
-        self.toggle(
+        self.row_label(items, fonts, &g, 1, "File search");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            1,
+            ToggleKey::FileSearch,
             st.file_search,
             Action::Toggle(ToggleKey::FileSearch),
         );
-        y += ROW_H;
-
-        let hint_w = right.saturating_sub(x);
-        text(
+        let hint_w = right.saturating_sub(x + CARD_PAD * 2);
+        text_t(
             items,
             fonts,
             &crate::panels::wrap(
@@ -1183,11 +1390,12 @@ impl SettingsWindow {
                 hint_w,
                 3,
                 fonts,
-                config::FONT_MICRO,
+                theme::TYPE_BODY_SMALL,
             ),
-            Rect::new(x, y, hint_w, 54),
-            config::FONT_MICRO,
-            scheme().muted,
+            Rect::new(x + CARD_PAD, g.rows_end + 2, hint_w, 52),
+            theme::TYPE_BODY_SMALL,
+            theme::TRACK_BODY,
+            tk.on_surface_variant,
             Family::Sans,
             HAlign::Left,
         );
@@ -1202,8 +1410,18 @@ impl SettingsWindow {
         right: u32,
     ) {
         let fonts = &app.fonts;
-        let y = 60;
-        self.label(items, fonts, x, y, "Power profile");
+        let tk = theme::t();
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            PAGE_TOP,
+            "Power",
+            "Reads and writes power-profiles-daemon; the selected profile is the real state.",
+            1,
+            if self.power_profile.is_empty() { 26 } else { 0 },
+        );
         let mut opts: Vec<(&str, bool)> = vec![
             ("Battery", self.power_profile == "power-saver"),
             ("Balanced", self.power_profile == "balanced"),
@@ -1211,21 +1429,26 @@ impl SettingsWindow {
         if self.power_performance {
             opts.push(("Performance", self.power_profile == "performance"));
         }
-        self.segmented(items, hits, fonts, right, y, &opts, Action::PowerProfile);
-        text(
-            items,
-            fonts,
-            if self.power_profile.is_empty() {
-                "powerprofilesctl is not available."
-            } else {
-                "Reads and writes power-profiles-daemon; the selected profile is the real state."
-            },
-            Rect::new(x, y + ROW_H, right.saturating_sub(x), 40),
-            config::FONT_MICRO,
-            scheme().muted,
-            Family::Sans,
-            HAlign::Left,
-        );
+        self.row_label(items, fonts, &g, 0, "Power profile");
+        self.chips(items, hits, fonts, &g, 0, &opts, Action::PowerProfile);
+        if self.power_profile.is_empty() {
+            text_t(
+                items,
+                fonts,
+                "powerprofilesctl is not available.",
+                Rect::new(
+                    x + CARD_PAD,
+                    g.rows_end + 2,
+                    right.saturating_sub(x + CARD_PAD * 2),
+                    22,
+                ),
+                theme::TYPE_BODY_SMALL,
+                theme::TRACK_BODY,
+                tk.on_surface_variant,
+                Family::Sans,
+                HAlign::Left,
+            );
+        }
     }
 
     fn page_displays(
@@ -1237,26 +1460,27 @@ impl SettingsWindow {
         right: u32,
     ) {
         let fonts = &app.fonts;
-        let s = scheme();
+        let tk = theme::t();
         let cw = right.saturating_sub(x);
         self.action_button(
             items,
             hits,
             fonts,
-            Rect::new(right.saturating_sub(110), 16, 110, 28),
+            Rect::new(right.saturating_sub(110), 12, 110, 40),
             "Identify",
             Action::Identify,
             false,
         );
         let monitors = &app.model.comp.monitors;
         if monitors.is_empty() {
-            text(
+            text_t(
                 items,
                 fonts,
                 "No monitors reported by the compositor.",
-                Rect::new(x, 60, cw, 24),
-                config::FONT_CAPTION,
-                s.muted,
+                Rect::new(x, PAGE_TOP, cw, 24),
+                theme::TYPE_BODY_MEDIUM,
+                theme::TRACK_BODY,
+                tk.on_surface_variant,
                 Family::Sans,
                 HAlign::Left,
             );
@@ -1268,9 +1492,9 @@ impl SettingsWindow {
             items.push(scene::Item::Rect {
                 rect: map.area,
                 style: scene::Style::default()
-                    .bg(alpha(s.line, 0.14))
-                    .radius(8.0)
-                    .border(1.0, alpha(s.line, 0.55)),
+                    .bg(tk.surface_container_low)
+                    .radius(theme::SHAPE_LG)
+                    .border(1.0, tk.outline_variant),
                 tag: None,
             });
             // When neighbours make room the layout can grow past the canvas,
@@ -1304,14 +1528,14 @@ impl SettingsWindow {
                     style: scene::Style::default()
                         // Opaque while dragged so the labels of monitors it
                         // passes over do not show through it.
-                        .bg(if selected { s.line } else { alpha(s.line, 0.4) })
-                        .radius(4.0)
+                        .bg(tk.surface_container_high)
+                        .radius(theme::SHAPE_SM)
                         .border(
                             if selected { 2.0 } else { 1.0 },
                             if selected || hovered {
-                                s.teal
+                                tk.primary
                             } else {
-                                s.muted
+                                tk.outline_variant
                             },
                         ),
                     tag: None,
@@ -1331,8 +1555,8 @@ impl SettingsWindow {
                     fonts,
                     &format!("{}  {}", i + 1, m.name),
                     Rect::new(r.x + 4, top, inner, 14),
-                    config::FONT_MICRO,
-                    if selected { s.teal } else { s.fg },
+                    theme::TYPE_LABEL_SMALL,
+                    if selected { tk.primary } else { tk.on_surface },
                     Family::Sans,
                     HAlign::Center,
                 );
@@ -1343,8 +1567,8 @@ impl SettingsWindow {
                         fonts,
                         &format!("{}×{}", m.w, m.h),
                         Rect::new(r.x + 4, ty, inner, 13),
-                        config::FONT_MICRO,
-                        s.muted,
+                        theme::TYPE_LABEL_SMALL,
+                        tk.on_surface_variant,
                         Family::Mono,
                         HAlign::Center,
                     );
@@ -1357,8 +1581,8 @@ impl SettingsWindow {
                         fonts,
                         &format!("{dx},{dy}"),
                         Rect::new(r.x + 4, ty, inner, 13),
-                        config::FONT_MICRO,
-                        s.teal,
+                        theme::TYPE_LABEL_SMALL,
+                        tk.primary,
                         Family::Mono,
                         HAlign::Center,
                     );
@@ -1372,18 +1596,19 @@ impl SettingsWindow {
             } else {
                 "Drag a monitor; edges and centres snap. Release to apply."
             };
-            text(
+            text_t(
                 items,
                 fonts,
                 hint,
                 Rect::new(
-                    view.area.x + 6,
-                    view.area.bottom() + 4,
-                    view.area.w.saturating_sub(12),
+                    view.area.x + 12,
+                    view.area.bottom() + 6,
+                    view.area.w.saturating_sub(24),
                     14,
                 ),
-                config::FONT_MICRO,
-                s.muted,
+                theme::TYPE_BODY_SMALL,
+                theme::TRACK_BODY,
+                tk.on_surface_variant,
                 Family::Sans,
                 HAlign::Left,
             );
@@ -1393,22 +1618,26 @@ impl SettingsWindow {
             items.push(scene::Item::Rect {
                 rect: area,
                 style: scene::Style::default()
-                    .bg(alpha(s.line, if m.disabled { 0.16 } else { 0.28 }))
-                    .radius(8.0)
-                    .border(1.0, alpha(s.line, 0.6)),
+                    .bg(if m.disabled {
+                        tk.surface_dim
+                    } else {
+                        tk.surface_container_low
+                    })
+                    .radius(theme::SHAPE_LG),
                 tag: None,
             });
             let dim = if m.disabled {
-                s.muted
+                tk.on_surface_variant
             } else {
-                s.fg
+                tk.on_surface
             };
-            text(
+            text_t(
                 items,
                 fonts,
                 &m.name,
-                Rect::new(area.x + 14, area.y + 10, 150, 20),
-                config::FONT_SMALL,
+                Rect::new(area.x + 16, area.y + 12, 220, 20),
+                theme::TYPE_TITLE_MEDIUM,
+                theme::TRACK_TITLE,
                 dim,
                 Family::Sans,
                 HAlign::Left,
@@ -1429,29 +1658,33 @@ impl SettingsWindow {
                     fmt_hz(m.refresh),
                     fmt_scale(m.scale)
                 ),
-                Rect::new(area.x + 14, area.y + 32, cw.saturating_sub(190), 18),
-                config::FONT_MICRO,
-                s.muted,
+                Rect::new(area.x + 16, area.y + 34, cw.saturating_sub(200), 18),
+                theme::TYPE_LABEL_SMALL,
+                tk.on_surface_variant,
                 Family::Mono,
                 HAlign::Left,
             );
-            self.toggle(
-                items,
-                hits,
-                fonts,
-                area.right().saturating_sub(76),
-                area.y + 8,
-                !m.disabled,
-                Action::DisplayToggle(i),
+            // Display switches are read back from the compositor, so they
+            // snap rather than spring.
+            let on = !m.disabled;
+            let sa = Rect::new(
+                area.right().saturating_sub(CARD_PAD + 52),
+                area.y + 10,
+                52,
+                32,
             );
+            let node = components::switch_(on, if on { 1.0 } else { 0.0 }, Target::Settings);
+            items.extend(scene::layout(&node, sa, fonts));
+            hits.push((sa, Action::DisplayToggle(i)));
             if m.disabled {
-                text(
+                text_t(
                     items,
                     fonts,
                     "Disabled",
-                    Rect::new(area.x + 14, area.y + 58, 120, 26),
-                    config::FONT_CAPTION,
-                    s.error,
+                    Rect::new(area.x + 16, area.y + 62, 120, 26),
+                    theme::TYPE_BODY_MEDIUM,
+                    theme::TRACK_BODY,
+                    tk.error,
                     Family::Sans,
                     HAlign::Left,
                 );
@@ -1461,7 +1694,7 @@ impl SettingsWindow {
                     items,
                     hits,
                     fonts,
-                    Rect::new(area.x + 14, area.y + 58, 220, 30),
+                    Rect::new(area.x + 16, area.y + 58, 220, 40),
                     &res,
                     Action::DisplayResolution(i),
                     false,
@@ -1470,7 +1703,7 @@ impl SettingsWindow {
                     items,
                     hits,
                     fonts,
-                    Rect::new(area.x + 244, area.y + 58, 92, 30),
+                    Rect::new(area.x + 246, area.y + 58, 92, 40),
                     &format!("{}×", fmt_scale(m.scale)),
                     Action::DisplayScale(i),
                     false,
@@ -1479,14 +1712,14 @@ impl SettingsWindow {
                     items,
                     hits,
                     fonts,
-                    Rect::new(area.x + 346, area.y + 58, 92, 30),
+                    Rect::new(area.x + 348, area.y + 58, 92, 40),
                     "Reset",
                     Action::DisplayReset(i),
                     false,
                 );
             }
         }
-        text(
+        text_t(
             items,
             fonts,
             &crate::panels::wrap(
@@ -1494,11 +1727,12 @@ impl SettingsWindow {
                 cw,
                 2,
                 fonts,
-                config::FONT_MICRO,
+                theme::TYPE_BODY_SMALL,
             ),
             Rect::new(x, 260 + monitors.len() as u32 * 112 + 6, cw, 36),
-            config::FONT_MICRO,
-            s.muted,
+            theme::TYPE_BODY_SMALL,
+            theme::TRACK_BODY,
+            tk.on_surface_variant,
             Family::Sans,
             HAlign::Left,
         );
@@ -1513,16 +1747,27 @@ impl SettingsWindow {
         right: u32,
     ) {
         let fonts = &app.fonts;
-        let s = scheme();
+        let tk = theme::t();
         let st = settings::with(|s| s.clone());
-        let mut y = 60;
-        self.label(items, fonts, x, y, "Motion");
-        self.segmented(
+        let mut y = PAGE_TOP;
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Motion",
+            "The same choice as the Motion page.",
+            1,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Animations");
+        self.chips(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            0,
             &[
                 ("Lively", st.motion == "lively"),
                 ("Subtle", st.motion == "subtle"),
@@ -1530,14 +1775,24 @@ impl SettingsWindow {
             ],
             Action::Motion,
         );
-        y += ROW_H;
 
-        self.label(items, fonts, x, y, "Settings file");
-        // Stop short of the Open/Folder buttons on the right.
-        let path_x = x + 180;
-        let path_w = right
-            .saturating_sub(170)
-            .saturating_sub(8)
+        y = g.next();
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Settings file",
+            "Applied live and saved atomically.",
+            1,
+            0,
+        );
+        let row = g.row(0);
+        let path_x = g.x + CARD_PAD + 140;
+        let path_w = g
+            .right
+            .saturating_sub(CARD_PAD + 220)
             .saturating_sub(path_x);
         text(
             items,
@@ -1547,11 +1802,11 @@ impl SettingsWindow {
                 &settings::path().display().to_string(),
                 path_w,
                 fonts,
-                config::FONT_MICRO,
+                theme::TYPE_LABEL_SMALL,
             ),
-            Rect::new(path_x, y, path_w, ROW_H),
-            config::FONT_MICRO,
-            s.muted,
+            Rect::new(path_x, row.y, path_w, ROW_H),
+            theme::TYPE_LABEL_SMALL,
+            tk.on_surface_variant,
             Family::Mono,
             HAlign::Left,
         );
@@ -1559,7 +1814,7 @@ impl SettingsWindow {
             items,
             hits,
             fonts,
-            Rect::new(right - 170, y + 8, 80, 28),
+            Rect::new(g.right - CARD_PAD - 176, row.y + 3, 82, 40),
             "Open",
             Action::OpenSettings,
             false,
@@ -1568,19 +1823,30 @@ impl SettingsWindow {
             items,
             hits,
             fonts,
-            Rect::new(right - 82, y + 8, 82, 28),
+            Rect::new(g.right - CARD_PAD - 88, row.y + 3, 88, 40),
             "Folder",
             Action::OpenSettingsFolder,
             false,
         );
-        y += ROW_H;
 
-        self.label(items, fonts, x, y, "Backup");
+        y = g.next();
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Backup",
+            "A copy of settings.json next to the file; Restore rewrites the live settings.",
+            1,
+            0,
+        );
+        let row = g.row(0);
         self.action_button(
             items,
             hits,
             fonts,
-            Rect::new(right - 170, y + 8, 80, 28),
+            Rect::new(g.right - CARD_PAD - 176, row.y + 3, 82, 40),
             "Backup",
             Action::Backup,
             false,
@@ -1589,64 +1855,49 @@ impl SettingsWindow {
             items,
             hits,
             fonts,
-            Rect::new(right - 82, y + 8, 82, 28),
+            Rect::new(g.right - CARD_PAD - 88, row.y + 3, 88, 40),
             "Restore",
             Action::Restore,
             true,
         );
-        y += ROW_H;
 
-        self.label(items, fonts, x, y, "Reset");
-        if self.confirm_reset {
-            self.action_button(
-                items,
-                hits,
-                fonts,
-                Rect::new(right - 170, y + 8, 80, 28),
-                "Cancel",
-                Action::ResetCancel,
-                false,
-            );
-            self.action_button(
-                items,
-                hits,
-                fonts,
-                Rect::new(right - 82, y + 8, 82, 28),
-                "Reset",
-                Action::ResetConfirm,
-                true,
-            );
-            text(
-                items,
-                fonts,
-                "Reset every setting to its default?",
-                Rect::new(x + 180, y, right.saturating_sub(x + 360), ROW_H),
-                config::FONT_CAPTION,
-                s.error,
-                Family::Sans,
-                HAlign::Left,
-            );
-        } else {
-            self.action_button(
-                items,
-                hits,
-                fonts,
-                Rect::new(right - 150, y + 8, 150, 28),
-                "Reset defaults",
-                Action::ResetPrompt,
-                true,
-            );
-        }
-        y += ROW_H;
+        y = g.next();
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Reset",
+            "Every setting goes back to its default after a confirmation.",
+            1,
+            0,
+        );
+        let row = g.row(0);
+        self.action_button(
+            items,
+            hits,
+            fonts,
+            Rect::new(g.right - CARD_PAD - 150, row.y + 3, 150, 40),
+            "Reset defaults",
+            Action::ResetPrompt,
+            true,
+        );
 
         if !self.notice.is_empty() {
-            text(
+            text_t(
                 items,
                 fonts,
                 &self.notice,
-                Rect::new(x, y + 8, right.saturating_sub(x), 20),
-                config::FONT_MICRO,
-                s.teal,
+                Rect::new(
+                    x + CARD_PAD,
+                    g.bottom + 8,
+                    right.saturating_sub(x + CARD_PAD * 2),
+                    20,
+                ),
+                theme::TYPE_BODY_SMALL,
+                theme::TRACK_BODY,
+                tk.primary,
                 Family::Sans,
                 HAlign::Left,
             );
@@ -1768,14 +2019,25 @@ impl SettingsWindow {
     ) {
         let fonts = &app.fonts;
         let s = settings::with(|s| s.clone());
-        let mut y = 60;
-        self.label(items, fonts, x, y, "Chrome");
-        self.segmented(
+        let mut y = PAGE_TOP;
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Chrome",
+            "The bar's silhouette along the screen edge.",
+            3,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Chrome");
+        self.chips(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            0,
             &[
                 ("Flush", s.chrome == "flush"),
                 ("Centered", s.chrome == "centered"),
@@ -1783,15 +2045,13 @@ impl SettingsWindow {
             ],
             Action::Chrome,
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Shape");
-        self.segmented(
+        self.row_label(items, fonts, &g, 1, "Shape");
+        self.chips(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            1,
             &[
                 ("Rounded", s.shape == "rounded"),
                 ("S-curve", s.shape == "s-curve"),
@@ -1799,90 +2059,89 @@ impl SettingsWindow {
             ],
             Action::Shape,
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Edge");
-        self.segmented(
+        self.row_label(items, fonts, &g, 2, "Edge");
+        self.chips(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            2,
             &[("Top", s.edge == "top"), ("Bottom", s.edge == "bottom")],
             Action::Edge,
         );
-        y += ROW_H;
 
-        self.label(items, fonts, x, y, "Opacity");
-        self.slider(
+        y = g.next();
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Bar surface",
+            "Opacity, rounding, edge attachment and auto-hide.",
+            6,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Opacity");
+        self.slider_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            0,
             SliderKey::Opacity,
-            ((s.opacity - 0.3) / 0.7).clamp(0.0, 1.0),
             &format!("{:.0}%", s.opacity * 100.0),
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Rounding");
-        self.slider(
+        self.row_label(items, fonts, &g, 1, "Rounding");
+        self.slider_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            1,
             SliderKey::Rounding,
-            (s.rounding / 24.0).clamp(0.0, 1.0),
             &format!("{:.0} px", s.rounding),
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Attach to screen edges");
-        self.toggle(
+        self.row_label(items, fonts, &g, 2, "Attach to screen edges");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            2,
+            ToggleKey::AttachEdges,
             s.attach_edges,
             Action::Toggle(ToggleKey::AttachEdges),
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Auto-hide");
-        self.toggle(
+        self.row_label(items, fonts, &g, 3, "Auto-hide");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            3,
+            ToggleKey::AutoHide,
             s.auto_hide,
             Action::Toggle(ToggleKey::AutoHide),
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Auto-hide delay");
-        self.slider(
+        self.row_label(items, fonts, &g, 4, "Auto-hide delay");
+        self.slider_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            4,
             SliderKey::AutoHideDelay,
-            ((s.auto_hide_delay_ms as f32 - 100.0) / 1900.0).clamp(0.0, 1.0),
             &format!("{} ms", s.auto_hide_delay_ms),
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Float over windows");
-        self.toggle(
+        self.row_label(items, fonts, &g, 5, "Float over windows");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            5,
+            ToggleKey::OverWindows,
             s.over_windows,
             Action::Toggle(ToggleKey::OverWindows),
         );
@@ -1896,48 +2155,85 @@ impl SettingsWindow {
         x: u32,
         right: u32,
     ) {
+        let tk = theme::t();
         let cw = right.saturating_sub(x);
         let card_w = (cw.saturating_sub(24)) / 3;
         let card_h = 86;
-        for (i, t) in config::THEMES.iter().enumerate() {
+        text_t(
+            items,
+            &app.fonts,
+            "Palette",
+            Rect::new(x, PAGE_TOP - 2, cw, 24),
+            theme::TYPE_TITLE_MEDIUM,
+            theme::TRACK_TITLE,
+            tk.on_surface,
+            Family::Sans,
+            HAlign::Left,
+        );
+        for (i, theme) in config::THEMES.iter().enumerate() {
             let col = (i % 3) as u32;
             let row = (i / 3) as u32;
             let area = Rect::new(
                 x + col * (card_w + 12),
-                60 + row * (card_h + 12),
+                PAGE_TOP + 26 + row * (card_h + 12),
                 card_w,
                 card_h,
             );
-            let selected = settings::theme() == t.id;
+            let selected = settings::theme() == theme.id;
             let hovered = self.hover == Some(Action::Theme(i));
+            // The card previews its own theme, through the same M3 roles.
+            let preview = theme::of(theme);
+            let border = if selected {
+                (2.0, preview.primary)
+            } else if hovered {
+                (1.0, preview.primary)
+            } else {
+                (1.0, preview.outline_variant)
+            };
             items.push(scene::Item::Rect {
                 rect: area,
-                style: scene::Style::default().bg(t.bg).radius(8.0).border(
-                    if selected { 2.0 } else { 1.0 },
-                    if selected {
-                        t.teal
-                    } else if hovered {
-                        alpha(t.teal, 0.55)
-                    } else {
-                        alpha(t.line, 0.9)
-                    },
-                ),
+                style: scene::Style::default()
+                    .bg(preview.surface)
+                    .radius(theme::SHAPE_LG)
+                    .border(border.0, border.1),
                 tag: None,
             });
-            text(
+            if hovered && !selected {
+                items.push(scene::Item::Rect {
+                    rect: area,
+                    style: scene::Style::default()
+                        .bg(theme::state(
+                            preview.on_surface,
+                            Layer::Hover,
+                            preview.surface,
+                        ))
+                        .radius(theme::SHAPE_LG),
+                    tag: None,
+                });
+            }
+            text_t(
                 items,
                 &app.fonts,
-                t.name,
-                Rect::new(area.x + 12, area.y + 8, card_w.saturating_sub(24), 20),
-                config::FONT_CAPTION,
-                t.fg,
+                theme.name,
+                Rect::new(area.x + 14, area.y + 10, card_w.saturating_sub(28), 20),
+                theme::TYPE_TITLE_MEDIUM,
+                theme::TRACK_TITLE,
+                preview.on_surface,
                 Family::Sans,
                 HAlign::Left,
             );
-            for (j, c) in [t.teal, t.steel, t.error, t.warning].iter().enumerate() {
+            for (j, c) in [
+                preview.primary,
+                preview.secondary,
+                preview.error,
+                preview.tertiary,
+            ]
+            .iter()
+            .enumerate()
+            {
                 items.push(scene::Item::Rect {
-                    rect: Rect::new(area.x + 12 + j as u32 * 24, area.y + 44, 18, 18),
-                    style: scene::Style::default().bg(*c).radius(4.0),
+                    rect: Rect::new(area.x + 14 + j as u32 * 24, area.y + 48, 18, 18),
+                    style: scene::Style::default().bg(*c).radius(theme::SHAPE_SM),
                     tag: None,
                 });
             }
@@ -1946,9 +2242,9 @@ impl SettingsWindow {
                     items,
                     &app.fonts,
                     glyph::CHECK,
-                    Rect::new(area.right().saturating_sub(28), area.y + 8, 16, 16),
+                    Rect::new(area.right().saturating_sub(30), area.y + 10, 18, 18),
                     config::FONT_CAPTION,
-                    t.teal,
+                    preview.primary,
                     Family::Mono,
                     HAlign::Center,
                 );
@@ -1967,26 +2263,36 @@ impl SettingsWindow {
     ) {
         let fonts = &app.fonts;
         let s = settings::with(|s| s.clone());
-        let mut y = 60;
-        self.label(items, fonts, x, y, "24-hour clock");
-        self.toggle(
+        let mut y = PAGE_TOP;
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Clock",
+            "What the bar's clock shows.",
+            3,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "24-hour clock");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            0,
+            ToggleKey::Clock24,
             s.clock_24h,
             Action::Toggle(ToggleKey::Clock24),
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Bar shows");
-        self.segmented(
+        self.row_label(items, fonts, &g, 1, "Bar shows");
+        self.chips(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            1,
             &[
                 ("Time", s.clock_show == "time"),
                 ("Date", s.clock_show == "datetime"),
@@ -1995,66 +2301,73 @@ impl SettingsWindow {
             ],
             Action::ClockShow,
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Short weekday");
-        self.toggle(
+        self.row_label(items, fonts, &g, 2, "Short weekday");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            2,
+            ToggleKey::ShortDay,
             s.clock_short_day,
             Action::Toggle(ToggleKey::ShortDay),
         );
-        y += ROW_H;
 
-        self.label(items, fonts, x, y, "Week starts Monday");
-        self.segmented(
+        y = g.next();
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Calendar",
+            "Week layout and Swedish holidays in the calendar panel.",
+            4,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Week starts Monday");
+        self.chips(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            0,
             &[
                 ("Mon", s.week_starts_monday),
                 ("Sun", !s.week_starts_monday),
             ],
             Action::WeekStart,
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Week numbers");
-        self.toggle(
+        self.row_label(items, fonts, &g, 1, "Week numbers");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            1,
+            ToggleKey::WeekNumbers,
             s.week_numbers,
             Action::Toggle(ToggleKey::WeekNumbers),
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Swedish holidays");
-        self.toggle(
+        self.row_label(items, fonts, &g, 2, "Swedish holidays");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            2,
+            ToggleKey::Holidays,
             s.calendar_holidays,
             Action::Toggle(ToggleKey::Holidays),
         );
-        y += ROW_H;
-
-        self.label(items, fonts, x, y, "Holiday name in footer");
-        self.toggle(
+        self.row_label(items, fonts, &g, 3, "Holiday name in footer");
+        self.switch_row(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            3,
+            ToggleKey::HolidayFooter,
             s.holiday_footer,
             Action::Toggle(ToggleKey::HolidayFooter),
         );
@@ -2070,30 +2383,30 @@ impl SettingsWindow {
     ) {
         let fonts = &app.fonts;
         let s = settings::with(|s| s.clone());
-        let y = 60;
-        self.label(items, fonts, x, y, "Motion");
-        self.segmented(
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            PAGE_TOP,
+            "Motion",
+            "Subtle keeps the shape of every animation at 60% of its time; Off snaps.",
+            1,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Motion");
+        self.chips(
             items,
             hits,
             fonts,
-            right,
-            y,
+            &g,
+            0,
             &[
                 ("Lively", s.motion == "lively"),
                 ("Subtle", s.motion == "subtle"),
                 ("Off", s.motion == "off"),
             ],
             Action::Motion,
-        );
-        text(
-            items,
-            fonts,
-            "Subtle keeps the shape of every animation at 60% of its time; Off snaps.",
-            Rect::new(x, y + ROW_H, right.saturating_sub(x), 40),
-            config::FONT_MICRO,
-            scheme().muted,
-            Family::Sans,
-            HAlign::Left,
         );
     }
 
@@ -2106,41 +2419,74 @@ impl SettingsWindow {
         right: u32,
     ) {
         let fonts = &app.fonts;
-        let s = scheme();
+        let tk = theme::t();
         let cw = right.saturating_sub(x);
         let col_w = (cw.saturating_sub(24)) / 3;
+        let row_w = col_w.saturating_sub(CARD_PAD * 2);
+
+        // All three columns share one card height so the page reads as a row.
+        let mut sections: Vec<(Section, Vec<Widget>, Vec<Widget>)> = Vec::new();
+        let mut tallest = 0;
+        for section in Section::ALL.iter().copied() {
+            let active = settings::layout(section);
+            let inactive: Vec<Widget> = Widget::ALL
+                .iter()
+                .copied()
+                .filter(|w| !active.contains(w))
+                .collect();
+            let add = if inactive.is_empty() {
+                0
+            } else {
+                6 + 18 + inactive.len() as u32 * 24 + 6
+            };
+            let h = (LAYOUT_ROWS_Y - PAGE_TOP)
+                + active.len() as u32 * WIDGET_ROW_STRIDE
+                + add
+                + CARD_BOTTOM;
+            tallest = tallest.max(h);
+            sections.push((section, active, inactive));
+        }
+
         let mut drag_line: Option<Rect> = None;
-        for (i, section) in Section::ALL.iter().enumerate() {
+        for (i, (section, active, inactive)) in sections.iter().enumerate() {
             let cx = x + i as u32 * (col_w + 12);
-            text(
+            items.push(scene::Item::Rect {
+                rect: Rect::new(cx, PAGE_TOP, col_w, tallest),
+                style: scene::Style::default()
+                    .bg(tk.surface_container_low)
+                    .radius(theme::SHAPE_LG),
+                tag: None,
+            });
+            text_t(
                 items,
                 fonts,
                 section.label(),
-                Rect::new(cx, 60, col_w, 20),
-                config::FONT_CAPTION,
-                s.fg,
+                Rect::new(cx + CARD_PAD, PAGE_TOP + CARD_PAD - 2, row_w, CARD_TITLE_H),
+                theme::TYPE_TITLE_MEDIUM,
+                theme::TRACK_TITLE,
+                tk.on_surface,
                 Family::Sans,
                 HAlign::Left,
             );
-            let active = settings::layout(*section);
-            let mut y = WIDGET_ROWS_Y;
+            let rx = cx + CARD_PAD;
+            let mut y = LAYOUT_ROWS_Y;
             for (pos, w) in active.iter().enumerate() {
-                let area = Rect::new(cx, y, col_w, WIDGET_ROW_H);
+                let area = Rect::new(rx, y, row_w, WIDGET_ROW_H);
                 let hovered = self.hover == Some(Action::DragWidget(*section, *w));
                 let held = self
                     .layout_drag
                     .as_ref()
                     .is_some_and(|d| d.moved && d.section == *section && d.widget == *w);
                 let bg = if held {
-                    alpha(s.line, 0.1)
+                    tk.surface_container
                 } else if hovered {
-                    alpha(s.line, 0.34)
+                    theme::state(tk.on_surface, Layer::Hover, tk.surface_container)
                 } else {
-                    alpha(s.line, 0.2)
+                    tk.surface_container_high
                 };
                 items.push(scene::Item::Rect {
                     rect: area,
-                    style: scene::Style::default().bg(bg).radius(5.0),
+                    style: scene::Style::default().bg(bg).radius(theme::SHAPE_SM),
                     tag: None,
                 });
                 text(
@@ -2148,22 +2494,27 @@ impl SettingsWindow {
                     fonts,
                     "≡",
                     Rect::new(area.x + 3, area.y, 14, area.h),
-                    config::FONT_MICRO,
-                    if hovered {
-                        alpha(s.teal, 0.85)
+                    theme::TYPE_LABEL_SMALL,
+                    if hovered || held {
+                        tk.primary
                     } else {
-                        alpha(s.muted, 0.55)
+                        tk.on_surface_variant
                     },
                     Family::Mono,
                     HAlign::Center,
                 );
-                text(
+                text_t(
                     items,
                     fonts,
                     w.label(),
                     Rect::new(area.x + 20, area.y, area.w.saturating_sub(80), area.h),
-                    config::FONT_MICRO,
-                    alpha(s.fg, if held { 0.45 } else { 1.0 }),
+                    theme::TYPE_BODY_SMALL,
+                    theme::TRACK_BODY,
+                    if held {
+                        tk.on_surface_variant
+                    } else {
+                        tk.on_surface
+                    },
                     Family::Sans,
                     HAlign::Left,
                 );
@@ -2194,15 +2545,15 @@ impl SettingsWindow {
                         fonts,
                         g,
                         r,
-                        config::FONT_MICRO,
+                        theme::TYPE_LABEL_SMALL,
                         if hov && a == Action::RemoveWidget(*section, *w) {
-                            s.error
+                            tk.error
                         } else if hov {
-                            s.teal
+                            tk.primary
                         } else if dim {
-                            alpha(s.muted, 0.35)
+                            tk.outline
                         } else {
-                            s.muted
+                            tk.on_surface_variant
                         },
                         Family::Mono,
                         HAlign::Center,
@@ -2221,54 +2572,59 @@ impl SettingsWindow {
                             } else {
                                 d.target
                             };
-                            let ly = WIDGET_ROWS_Y + gap as u32 * WIDGET_ROW_STRIDE;
-                            drag_line = Some(Rect::new(cx, ly.saturating_sub(1), col_w, 2));
+                            let ly = LAYOUT_ROWS_Y + gap as u32 * WIDGET_ROW_STRIDE;
+                            drag_line = Some(Rect::new(rx, ly.saturating_sub(1), row_w, 2));
                         }
                     }
                 }
             }
-            let inactive: Vec<Widget> = Widget::ALL
-                .iter()
-                .copied()
-                .filter(|w| !active.contains(w))
-                .collect();
             if !inactive.is_empty() {
-                y += 6;
-                text(
+                y += 10;
+                text_t(
                     items,
                     fonts,
                     "Add",
-                    Rect::new(cx, y, col_w, 16),
-                    config::FONT_MICRO,
-                    s.muted,
+                    Rect::new(rx, y, row_w, 16),
+                    theme::TYPE_LABEL_SMALL,
+                    theme::TRACK_LABEL,
+                    tk.on_surface_variant,
                     Family::Sans,
                     HAlign::Left,
                 );
                 y += 18;
                 for w in inactive {
-                    let area = Rect::new(cx, y, col_w, 24);
-                    let hov = self.hover == Some(Action::AddWidget(*section, w));
+                    let area = Rect::new(rx, y, row_w, 24);
+                    let hov = self.hover == Some(Action::AddWidget(*section, *w));
                     text(
                         items,
                         fonts,
                         glyph::PLUS,
                         Rect::new(area.x + 4, area.y, 14, area.h),
-                        config::FONT_MICRO,
-                        if hov { s.teal } else { s.muted },
+                        theme::TYPE_LABEL_SMALL,
+                        if hov {
+                            tk.primary
+                        } else {
+                            tk.on_surface_variant
+                        },
                         Family::Mono,
                         HAlign::Center,
                     );
-                    text(
+                    text_t(
                         items,
                         fonts,
                         w.label(),
                         Rect::new(area.x + 24, area.y, area.w.saturating_sub(24), area.h),
-                        config::FONT_MICRO,
-                        if hov { s.teal } else { s.muted },
+                        theme::TYPE_BODY_SMALL,
+                        theme::TRACK_BODY,
+                        if hov {
+                            tk.primary
+                        } else {
+                            tk.on_surface_variant
+                        },
                         Family::Sans,
                         HAlign::Left,
                     );
-                    hits.push((area, Action::AddWidget(*section, w)));
+                    hits.push((area, Action::AddWidget(*section, *w)));
                     y += 24;
                 }
             }
@@ -2278,20 +2634,20 @@ impl SettingsWindow {
         if let Some(d) = self.layout_drag.as_ref() {
             if d.moved {
                 if let Some(col) = Section::ALL.iter().position(|s| *s == d.section) {
-                    let gcx = x + col as u32 * (col_w + 12);
+                    let gcx = x + col as u32 * (col_w + 12) + CARD_PAD;
                     let n = settings::layout(d.section).len().max(1) as u32;
-                    let first = WIDGET_ROWS_Y as f32;
+                    let first = LAYOUT_ROWS_Y as f32;
                     let last =
                         first + (n - 1) as f32 * WIDGET_ROW_STRIDE as f32 + WIDGET_ROW_H as f32;
                     let gy = (d.pos.1 - WIDGET_ROW_H as f32 / 2.0)
                         .clamp(first, last - WIDGET_ROW_H as f32)
                         .round() as u32;
                     items.push(scene::Item::Rect {
-                        rect: Rect::new(gcx, gy, col_w, WIDGET_ROW_H),
+                        rect: Rect::new(gcx, gy, row_w, WIDGET_ROW_H),
                         style: scene::Style::default()
-                            .bg(alpha(s.bg, 0.94))
-                            .radius(5.0)
-                            .border(1.0, alpha(s.teal, 0.85)),
+                            .bg(tk.surface_container_high)
+                            .radius(theme::SHAPE_SM)
+                            .border(1.0, tk.primary),
                         tag: None,
                     });
                     text(
@@ -2299,18 +2655,19 @@ impl SettingsWindow {
                         fonts,
                         "≡",
                         Rect::new(gcx + 3, gy, 14, WIDGET_ROW_H),
-                        config::FONT_MICRO,
-                        alpha(s.teal, 0.7),
+                        theme::TYPE_LABEL_SMALL,
+                        tk.primary,
                         Family::Mono,
                         HAlign::Center,
                     );
-                    text(
+                    text_t(
                         items,
                         fonts,
                         d.widget.label(),
-                        Rect::new(gcx + 20, gy, col_w.saturating_sub(80), WIDGET_ROW_H),
-                        config::FONT_MICRO,
-                        s.teal,
+                        Rect::new(gcx + 20, gy, row_w.saturating_sub(80), WIDGET_ROW_H),
+                        theme::TYPE_BODY_SMALL,
+                        theme::TRACK_BODY,
+                        tk.primary,
                         Family::Sans,
                         HAlign::Left,
                     );
@@ -2320,17 +2677,18 @@ impl SettingsWindow {
         if let Some(line) = drag_line {
             items.push(scene::Item::Rect {
                 rect: line,
-                style: scene::Style::default().bg(s.teal).radius(1.0),
+                style: scene::Style::default().bg(tk.primary).radius(1.0),
                 tag: None,
             });
         }
-        text(
+        text_t(
             items,
             fonts,
             "Drag a row to reorder, or use the arrows; × removes, + adds. The bar updates live.",
-            Rect::new(x, WIDGET_ROWS_Y + 8 * WIDGET_ROW_STRIDE + 52, cw, 20),
-            config::FONT_MICRO,
-            s.muted,
+            Rect::new(x, PAGE_TOP + tallest + 10, cw, 20),
+            theme::TYPE_BODY_SMALL,
+            theme::TRACK_BODY,
+            tk.on_surface_variant,
             Family::Sans,
             HAlign::Left,
         );
@@ -2345,24 +2703,27 @@ impl SettingsWindow {
         right: u32,
     ) {
         let fonts = &app.fonts;
-        let s = scheme();
-        text(
+        let tk = theme::t();
+        let cw = right.saturating_sub(x);
+        text_t(
             items,
             fonts,
             "Pilo 0.1.0 · Rust",
-            Rect::new(x, 60, right.saturating_sub(x), 24),
-            config::FONT_HEAD,
-            s.fg,
+            Rect::new(x, PAGE_TOP - 2, cw, 26),
+            theme::TYPE_TITLE_LARGE,
+            theme::TRACK_TITLE,
+            tk.on_surface,
             Family::Sans,
             HAlign::Left,
         );
-        text(
+        text_t(
             items,
             fonts,
             "Settings are applied live and saved atomically.",
-            Rect::new(x, 96, right.saturating_sub(x), 20),
-            config::FONT_CAPTION,
-            s.muted,
+            Rect::new(x, PAGE_TOP + 28, cw, 20),
+            theme::TYPE_BODY_MEDIUM,
+            theme::TRACK_BODY,
+            tk.on_surface_variant,
             Family::Sans,
             HAlign::Left,
         );
@@ -2370,27 +2731,29 @@ impl SettingsWindow {
             items,
             fonts,
             "~/.local/state/pilo/settings.json",
-            Rect::new(x, 122, right.saturating_sub(x), 20),
-            config::FONT_MICRO,
-            s.fg,
+            Rect::new(x, PAGE_TOP + 52, cw, 20),
+            theme::TYPE_LABEL_SMALL,
+            tk.on_surface,
             Family::Mono,
             HAlign::Left,
         );
-        text(
+        text_t(
             items,
             fonts,
             "config.rs holds the defaults; this file overrides them.",
-            Rect::new(x, 148, right.saturating_sub(x), 20),
-            config::FONT_MICRO,
-            s.muted,
+            Rect::new(x, PAGE_TOP + 74, cw, 20),
+            theme::TYPE_BODY_SMALL,
+            theme::TRACK_BODY,
+            tk.on_surface_variant,
             Family::Sans,
             HAlign::Left,
         );
+        let by = PAGE_TOP + 112;
         self.action_button(
             items,
             hits,
             fonts,
-            rect(x, 196, 150, 30),
+            rect(x, by, 150, 40),
             "Reset defaults",
             Action::ResetPrompt,
             true,
@@ -2399,7 +2762,7 @@ impl SettingsWindow {
             items,
             hits,
             fonts,
-            rect(x + 162, 196, 110, 30),
+            rect(x + 162, by, 110, 40),
             "Close",
             Action::Close,
             false,
@@ -2408,150 +2771,194 @@ impl SettingsWindow {
 
     // --------------------------------------------------------- controls --
 
-    fn label(&self, items: &mut Vec<scene::Item>, fonts: &FontSet, x: u32, y: u32, label: &str) {
-        text(
+    /// One M3 group card: 16 px padding, a title and an optional supporting
+    /// line, then `rows` settings rows. Returns where the rows start.
+    #[allow(clippy::too_many_arguments)]
+    fn group(
+        &self,
+        items: &mut Vec<scene::Item>,
+        fonts: &FontSet,
+        x: u32,
+        right: u32,
+        y: u32,
+        title: &str,
+        support: &str,
+        rows: usize,
+        extra: u32,
+    ) -> Group {
+        let tk = theme::t();
+        let w = right.saturating_sub(x);
+        let head = CARD_PAD
+            + CARD_TITLE_H
+            + if support.is_empty() {
+                0
+            } else {
+                CARD_SUPPORT_H
+            }
+            + CARD_ROW_GAP;
+        let rows_h = rows as u32 * ROW_H;
+        let height = head + rows_h + extra + CARD_BOTTOM;
+        items.push(scene::Item::Rect {
+            rect: Rect::new(x, y, w, height),
+            style: scene::Style::default()
+                .bg(tk.surface_container_low)
+                .radius(theme::SHAPE_LG),
+            tag: None,
+        });
+        let text_w = w.saturating_sub(CARD_PAD * 2);
+        text_t(
+            items,
+            fonts,
+            title,
+            Rect::new(x + CARD_PAD, y + CARD_PAD - 2, text_w, CARD_TITLE_H),
+            theme::TYPE_TITLE_MEDIUM,
+            theme::TRACK_TITLE,
+            tk.on_surface,
+            Family::Sans,
+            HAlign::Left,
+        );
+        if !support.is_empty() {
+            text_t(
+                items,
+                fonts,
+                support,
+                Rect::new(
+                    x + CARD_PAD,
+                    y + CARD_PAD + CARD_TITLE_H - 2,
+                    text_w,
+                    CARD_SUPPORT_H,
+                ),
+                theme::TYPE_BODY_SMALL,
+                theme::TRACK_BODY,
+                tk.on_surface_variant,
+                Family::Sans,
+                HAlign::Left,
+            );
+        }
+        Group {
+            x,
+            right,
+            first: y + head,
+            rows_end: y + head + rows_h,
+            bottom: y + height,
+        }
+    }
+
+    fn row_label(
+        &self,
+        items: &mut Vec<scene::Item>,
+        fonts: &FontSet,
+        g: &Group,
+        row: usize,
+        label: &str,
+    ) {
+        text_t(
             items,
             fonts,
             label,
-            Rect::new(x, y, 300, ROW_H),
-            config::FONT_SMALL,
-            scheme().fg,
+            Rect::new(g.x + CARD_PAD, g.row(row).y, 300, ROW_H),
+            theme::TYPE_BODY_MEDIUM,
+            theme::TRACK_BODY,
+            theme::t().on_surface,
             Family::Sans,
             HAlign::Left,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn segmented(
+    /// A row of M3 chips, right-aligned in the row's control area.
+    fn chips(
         &self,
         items: &mut Vec<scene::Item>,
         hits: &mut Vec<(Rect, Action)>,
         fonts: &FontSet,
-        right: u32,
-        y: u32,
+        g: &Group,
+        row: usize,
         opts: &[(&str, bool)],
         make: impl Fn(usize) -> Action,
     ) {
         let widths: Vec<u32> = opts
             .iter()
-            .map(|(l, _)| fonts.measure(Family::Sans, l, 10.5, 0.0) + 18)
+            .map(|(label, _)| {
+                fonts.measure(
+                    Family::Sans,
+                    label,
+                    theme::TYPE_BODY_MEDIUM,
+                    theme::TRACK_LABEL,
+                ) + 24
+            })
             .collect();
-        let total: u32 = widths.iter().sum::<u32>() + 4 * (opts.len() as u32 - 1);
-        let mut px = right.saturating_sub(total);
-        let py = y + (ROW_H - 26) / 2;
+        let gap = 8;
+        let total: u32 = widths.iter().sum::<u32>() + gap * opts.len().saturating_sub(1) as u32;
+        let r = g.row(row);
+        let mut px = g.right.saturating_sub(CARD_PAD).saturating_sub(total);
+        let py = r.y + (ROW_H - 32) / 2;
         for (i, ((label, selected), w)) in opts.iter().zip(widths.iter()).enumerate() {
-            let area = Rect::new(px, py, *w, 26);
+            let area = Rect::new(px, py, *w, 32);
             let action = make(i);
-            let hovered = self.hover == Some(action);
-            let bg = if *selected {
-                alpha(scheme().teal, 0.9)
-            } else if hovered {
-                alpha(scheme().steel, 0.22)
-            } else {
-                alpha(scheme().line, 0.55)
-            };
-            items.push(scene::Item::Rect {
-                rect: area,
-                style: scene::Style::default().bg(bg).radius(6.0),
-                tag: None,
-            });
-            text(
-                items,
-                fonts,
-                label,
-                area,
-                config::FONT_MICRO,
-                if *selected {
-                    scheme().bg
-                } else if hovered {
-                    scheme().teal
-                } else {
-                    scheme().fg
-                },
-                Family::Sans,
-                HAlign::Center,
-            );
+            let node = components::chip(label, *selected, Target::Settings);
+            items.extend(scene::layout(&node, area, fonts));
             hits.push((area, action));
-            px += w + 4;
+            px += *w + gap;
         }
     }
 
-    fn toggle(
+    fn switch_row(
         &self,
         items: &mut Vec<scene::Item>,
         hits: &mut Vec<(Rect, Action)>,
         fonts: &FontSet,
-        right: u32,
-        y: u32,
+        g: &Group,
+        row: usize,
+        key: ToggleKey,
         on: bool,
         action: Action,
     ) {
-        let s = scheme();
-        let area = Rect::new(right.saturating_sub(40), y + (ROW_H - 22) / 2, 40, 22);
-        items.push(scene::Item::Rect {
-            rect: area,
-            style: scene::Style::default()
-                .bg(if on { s.teal } else { alpha(s.line, 0.8) })
-                .radius(11.0),
-            tag: None,
-        });
-        items.push(scene::Item::Rect {
-            rect: Rect::new(area.x + if on { 22 } else { 2 }, area.y + 3, 16, 16),
-            style: scene::Style::default()
-                .bg(if on { s.bg } else { s.muted })
-                .radius(8.0),
-            tag: None,
-        });
-        let _ = fonts;
-        hits.push((Rect::new(area.x - 4, area.y - 4, 48, 30), action));
+        let r = g.row(row);
+        let area = Rect::new(
+            g.right.saturating_sub(CARD_PAD + 52),
+            r.y + (ROW_H - 32) / 2,
+            52,
+            32,
+        );
+        let handle = self.switches[toggle_index(key)].value();
+        let node = components::switch_(on, handle, Target::Settings);
+        items.extend(scene::layout(&node, area, fonts));
+        hits.push((area, action));
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn slider(
+    fn slider_row(
         &self,
         items: &mut Vec<scene::Item>,
         hits: &mut Vec<(Rect, Action)>,
         fonts: &FontSet,
-        right: u32,
-        y: u32,
+        g: &Group,
+        row: usize,
         key: SliderKey,
-        value: f32,
-        label: &str,
+        value_label: &str,
     ) {
-        let s = scheme();
-        let track_w = 180;
-        let area = Rect::new(right.saturating_sub(track_w), y + ROW_H / 2 - 4, track_w, 8);
+        let tk = theme::t();
+        let r = g.row(row);
+        let track = Rect::new(
+            g.right.saturating_sub(CARD_PAD + 180),
+            r.y + (ROW_H - 20) / 2,
+            180,
+            20,
+        );
         text(
             items,
             fonts,
-            label,
-            Rect::new(area.x.saturating_sub(60), y, 52, ROW_H),
-            config::FONT_MICRO,
-            s.fg,
+            value_label,
+            Rect::new(track.x.saturating_sub(76), r.y, 68, ROW_H),
+            theme::TYPE_LABEL_SMALL,
+            tk.on_surface_variant,
             Family::Mono,
             HAlign::Right,
         );
-        items.push(scene::Item::Rect {
-            rect: area,
-            style: scene::Style::default().bg(alpha(s.line, 0.85)).radius(4.0),
-            tag: None,
-        });
-        let fill = (track_w as f32 * value.clamp(0.0, 1.0)).round() as u32;
-        items.push(scene::Item::Rect {
-            rect: Rect::new(area.x, area.y, fill.max(1), area.h),
-            style: scene::Style::default().bg(s.teal).radius(4.0),
-            tag: None,
-        });
-        let knob_x = area.x + fill.saturating_sub(6).min(track_w.saturating_sub(12));
-        items.push(scene::Item::Rect {
-            rect: Rect::new(knob_x, area.y.saturating_sub(2), 12, 12),
-            style: scene::Style::default().bg(s.teal).radius(6.0),
-            tag: None,
-        });
-        hits.push((
-            Rect::new(area.x.saturating_sub(8), y, track_w + 16, ROW_H),
-            Action::Slider(key),
-        ));
+        let frac = self.sliders[slider_index(key)].value();
+        let node = components::slider(180, frac, Target::Settings);
+        items.extend(scene::layout(&node, track, fonts));
+        hits.push((Rect::new(track.x, r.y, 180, ROW_H), Action::Slider(key)));
     }
 
     fn action_button(
@@ -2564,36 +2971,145 @@ impl SettingsWindow {
         action: Action,
         danger: bool,
     ) {
-        let s = scheme();
         let hovered = self.hover == Some(action);
+        let kind = if danger {
+            Button::Tonal
+        } else {
+            Button::Outlined
+        };
+        self.place_button(items, hits, fonts, area, label, kind, hovered, action);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_button(
+        &self,
+        items: &mut Vec<scene::Item>,
+        hits: &mut Vec<(Rect, Action)>,
+        fonts: &FontSet,
+        area: Rect,
+        label: &str,
+        kind: Button,
+        hovered: bool,
+        action: Action,
+    ) {
+        let node = components::button(kind, label, Target::Settings, hovered);
+        let ctx = Ctx { fonts };
+        let m = node.measure(&ctx);
+        let w = m.w.min(area.w.max(1));
+        let h = 40.min(area.h.max(1)).max(28);
+        let r = Rect::new(
+            area.x + (area.w.saturating_sub(w)) / 2,
+            area.y + area.h / 2 - h / 2,
+            w,
+            h,
+        );
+        items.extend(scene::layout(&node, r, fonts));
+        hits.push((r, action));
+    }
+
+    /// The reset confirmation: an M3 dialog on a scrim, replacing the inline
+    /// row the window used to draw.
+    fn reset_dialog(
+        &self,
+        app: &AppState,
+        items: &mut Vec<scene::Item>,
+        hits: &mut Vec<(Rect, Action)>,
+    ) {
+        let tk = theme::t();
+        let fonts = &app.fonts;
+        let (w, h) = self.size;
+        items.extend(scene::layout(
+            &components::scrim(Target::Settings),
+            Rect::new(0, 0, w, h),
+            fonts,
+        ));
+        hits.push((Rect::new(0, 0, w, h), Action::Scrim));
+
+        let dw = 420.min(w.saturating_sub(48));
+        let dh = 188;
+        let dx = (w.saturating_sub(dw)) / 2;
+        let dy = (h.saturating_sub(dh)) / 2;
         items.push(scene::Item::Rect {
-            rect: area,
+            rect: Rect::new(dx, dy, dw, dh),
             style: scene::Style::default()
-                .bg(if hovered {
-                    alpha(if danger { s.error } else { s.teal }, 0.22)
-                } else {
-                    alpha(s.line, 0.6)
-                })
-                .radius(7.0),
+                .bg(tk.surface_container_high)
+                .radius(theme::SHAPE_XL),
             tag: None,
         });
-        text(
+        // The card swallows clicks; only the scrim (outside) dismisses.
+        hits.push((Rect::new(dx, dy, dw, dh), Action::None));
+        let inner = dw.saturating_sub(48);
+        text_t(
             items,
             fonts,
-            label,
-            area,
-            config::FONT_CAPTION,
-            if hovered && danger {
-                s.error
-            } else if hovered {
-                s.teal
-            } else {
-                s.fg
-            },
+            "Reset settings?",
+            Rect::new(dx + 24, dy + 20, inner, 26),
+            theme::TYPE_HEADLINE_SMALL,
+            theme::TRACK_TITLE,
+            tk.on_surface,
             Family::Sans,
-            HAlign::Center,
+            HAlign::Left,
         );
-        hits.push((area, action));
+        text_t(
+            items,
+            fonts,
+            "Every setting goes back to its default. This cannot be undone.",
+            Rect::new(dx + 24, dy + 54, inner, 40),
+            theme::TYPE_BODY_MEDIUM,
+            theme::TRACK_BODY,
+            tk.on_surface_variant,
+            Family::Sans,
+            HAlign::Left,
+        );
+        let by = dy + dh - 64;
+        let cancel = self.hover == Some(Action::ResetCancel);
+        self.place_button(
+            items,
+            hits,
+            fonts,
+            Rect::new(dx + dw.saturating_sub(240), by, 100, 40),
+            "Cancel",
+            Button::Text,
+            cancel,
+            Action::ResetCancel,
+        );
+        let reset = self.hover == Some(Action::ResetConfirm);
+        self.place_button(
+            items,
+            hits,
+            fonts,
+            Rect::new(dx + dw.saturating_sub(140), by, 116, 40),
+            "Reset",
+            Button::Filled,
+            reset,
+            Action::ResetConfirm,
+        );
+    }
+}
+
+/// A group card's row area; `row(i)` is the i-th settings row in it.
+#[derive(Clone, Copy)]
+struct Group {
+    x: u32,
+    right: u32,
+    first: u32,
+    rows_end: u32,
+    bottom: u32,
+}
+
+impl Group {
+    fn row(&self, i: usize) -> Rect {
+        Rect::new(
+            self.x,
+            self.first + i as u32 * ROW_H,
+            self.right.saturating_sub(self.x),
+            ROW_H,
+        )
+    }
+
+    /// Where the next card starts.
+    fn next(&self) -> u32 {
+        self.bottom + CARD_GAP
     }
 }
 
@@ -2611,9 +3127,26 @@ fn text(
     family: Family,
     align: HAlign,
 ) {
+    text_t(items, fonts, value, area, size, 0.0, color, family, align);
+}
+
+/// M3 type roles carry tracking; the plain `text` helper is body text at 0.
+#[allow(clippy::too_many_arguments)]
+fn text_t(
+    items: &mut Vec<scene::Item>,
+    fonts: &FontSet,
+    value: &str,
+    area: Rect,
+    size: f32,
+    tracking: f32,
+    color: config::Rgba,
+    family: Family,
+    align: HAlign,
+) {
     let node: Node = TextNode::new(value)
         .size(size)
         .family(family)
+        .tracking(tracking)
         .color(color)
         .halign(align)
         .valign(VAlign::Center)
@@ -2622,12 +3155,12 @@ fn text(
 }
 
 /// The row a held Layout widget would land on: the one whose centre is nearest
-/// to `y` in a column of `len` rows.
-fn layout_target_at(y: f32, len: usize) -> usize {
+/// to `y` in a column of `len` rows starting at `first`.
+fn layout_target_at(y: f32, first: u32, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
-    let centre = WIDGET_ROWS_Y as f32 + WIDGET_ROW_H as f32 / 2.0;
+    let centre = first as f32 + WIDGET_ROW_H as f32 / 2.0;
     let idx = ((y - centre) / WIDGET_ROW_STRIDE as f32).round();
     idx.clamp(0.0, (len - 1) as f32) as usize
 }
@@ -2888,13 +3421,15 @@ mod tests {
 
     #[test]
     fn layout_drag_targets_the_nearest_row() {
-        assert_eq!(layout_target_at(0.0, 5), 0);
-        assert_eq!(layout_target_at(98.0, 5), 0);
-        assert_eq!(layout_target_at(124.0, 5), 1);
-        assert_eq!(layout_target_at(202.0, 5), 4);
-        assert_eq!(layout_target_at(10_000.0, 5), 4);
-        assert_eq!(layout_target_at(98.0, 1), 0);
-        assert_eq!(layout_target_at(98.0, 0), 0);
+        // The nearest row, with the rows starting inside the column cards.
+        assert_eq!(layout_target_at(0.0, LAYOUT_ROWS_Y, 5), 0);
+        let cy = |i: u32| LAYOUT_ROWS_Y as f32 + i as f32 * WIDGET_ROW_STRIDE as f32;
+        assert_eq!(layout_target_at(cy(0), LAYOUT_ROWS_Y, 5), 0);
+        assert_eq!(layout_target_at(cy(1), LAYOUT_ROWS_Y, 5), 1);
+        assert_eq!(layout_target_at(cy(4), LAYOUT_ROWS_Y, 5), 4);
+        assert_eq!(layout_target_at(10_000.0, LAYOUT_ROWS_Y, 5), 4);
+        assert_eq!(layout_target_at(cy(3), LAYOUT_ROWS_Y, 1), 0);
+        assert_eq!(layout_target_at(cy(3), LAYOUT_ROWS_Y, 0), 0);
     }
 }
 
