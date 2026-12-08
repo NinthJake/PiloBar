@@ -378,6 +378,23 @@ impl AppState {
             }
             _ => {}
         }
+        // Anything else in the dashboard scrolls its section column when the
+        // column is taller than the space above the pinned history.
+        if self.model.panel == Some(Panel::Dashboard)
+            && self.input.active.is_some_and(|(_, k)| k == Kind::Dashboard)
+        {
+            let max = self.model.dashboard.fixed_scroll_max.get();
+            if max > 0 {
+                let cur = self.model.dashboard.fixed_scroll.get() as i32;
+                let step = if up { -40 } else { 40 };
+                self.model
+                    .dashboard
+                    .fixed_scroll
+                    .set((cur + step).clamp(0, max as i32) as u32);
+                self.dirty_all();
+            }
+            return;
+        }
         match self.input.hover.clone() {
             Some(Target::Sound) => {
                 let step = if up { 0.05 } else { -0.05 };

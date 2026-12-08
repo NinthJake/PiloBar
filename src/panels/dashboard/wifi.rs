@@ -2,43 +2,17 @@
 //!
 //! The service layer already polls `iwctl station ... get-networks` while the
 //! dashboard is open; this file is only the list, the inline passphrase field,
-//! the radio/scan/disconnect actions and the connect state.
+//! the scan/disconnect actions and the connect state. Material 3: list items
+//! with a trailing connect action, and a filled text field for the passphrase.
 
 use crate::app::AppState;
-use crate::config::{self, alpha, glyph, scheme};
+use crate::config::{self, glyph};
 use crate::model::{NetState, Target};
+use crate::ui::components::{self, Button};
 use crate::ui::render::font::Family;
-use crate::ui::scene::{Align, Column, Frame, HAlign, Node, Row, Stack, TextNode};
-
-fn pill(label: &str, target: Target, app: &AppState, active: bool) -> Node {
-    let s = scheme();
-    let hov = app.input.hover.as_ref() == Some(&target);
-    let w = app
-        .fonts
-        .measure(Family::Sans, label, config::FONT_CAPTION, 0.0)
-        + 14;
-    Stack::new()
-        .child(crate::ui::scene::RectNode::new().size(w, 24).tag(target))
-        .child(
-            crate::ui::scene::RectNode::new()
-                .size(w, 24)
-                .radius(6.0)
-                .bg(if active {
-                    alpha(s.teal, 0.2)
-                } else if hov {
-                    alpha(s.steel, 0.22)
-                } else {
-                    alpha(s.line, 0.55)
-                }),
-        )
-        .child(
-            TextNode::new(label)
-                .size(config::FONT_CAPTION)
-                .family(Family::Sans)
-                .color(if active || hov { s.teal } else { s.fg }),
-        )
-        .into()
-}
+use crate::ui::scene::style::Insets;
+use crate::ui::scene::{Align, Column, Corners, Frame, Node, Row, TextNode};
+use crate::ui::theme;
 
 /// What tapping a network row does. A secured network BlueZ does not know
 /// opens the passphrase field; known/open ones connect straight away.
@@ -67,33 +41,43 @@ fn masked(pass: &str) -> String {
     }
 }
 
-/// The expanded Wi-Fi body (below the header row).
+fn hint(text: &str) -> Node {
+    let tk = theme::t();
+    TextNode::new(text)
+        .size(theme::TYPE_BODY_SMALL)
+        .tracking(theme::TRACK_BODY)
+        .family(Family::Sans)
+        .color(tk.on_surface_variant)
+        .into()
+}
+
+/// The expanded Wi-Fi body (below the header row). `inner` is the body width.
 pub fn build(app: &AppState, inner: u32) -> Node {
-    let s = scheme();
+    let tk = theme::t();
     let n = &app.model.net;
     let mut col = Column::new().gap(8).align(Align::Stretch);
 
-    let mut actions = Row::new().gap(6);
-    actions = actions.child(pill(
-        if n.powered { "Radio on" } else { "Radio off" },
-        Target::DashWifiRadio,
-        app,
-        n.powered,
-    ));
+    let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
     if n.powered {
-        actions = actions
-            .child(pill("Scan", Target::DashNetRefresh, app, false))
-            .child(pill("Disconnect", Target::DashNetDisconnect, app, false));
+        let mut actions = Row::new().gap(8).child(components::button(
+            Button::Text,
+            "Scan",
+            Target::DashNetRefresh,
+            hov(&Target::DashNetRefresh),
+        ));
+        if n.connected {
+            actions = actions.child(components::button(
+                Button::Text,
+                "Disconnect",
+                Target::DashNetDisconnect,
+                hov(&Target::DashNetDisconnect),
+            ));
+        }
+        col = col.child(actions);
     }
-    col = col.child(actions);
 
     if !n.powered {
-        col = col.child(
-            TextNode::new("Wi-Fi is off")
-                .size(config::FONT_SMALL)
-                .family(Family::Sans)
-                .color(s.muted),
-        );
+        col = col.child(hint("Wi-Fi is off"));
         return col.into();
     }
 
@@ -105,27 +89,39 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             let field = Frame::new(
                 Row::new().gap(6).child(
                     TextNode::new(masked(&app.model.dashboard.wifi_pass))
-                        .size(config::FONT_SMALL)
+                        .size(theme::TYPE_BODY_MEDIUM)
                         .family(Family::Mono)
-                        .color(if empty { s.muted } else { s.fg }),
+                        .color(if empty {
+                            tk.on_surface_variant
+                        } else {
+                            tk.on_surface
+                        }),
                 ),
             )
-            .size(inner, 30)
-            .radius(6.0)
-            .bg(alpha(s.line, 0.55))
-            .border(1.0, alpha(s.teal, 0.55));
+            .size(inner, 44)
+            .insets(Insets::xh(12, 0))
+            // M3 filled text field: rounded top corners, square bottom.
+            .corners(Corners {
+                tl: theme::SHAPE_XS,
+                tr: theme::SHAPE_XS,
+                bl: 0.0,
+                br: 0.0,
+            })
+            .bg(tk.surface_container_highest)
+            .border(1.0, tk.primary);
             col = col.child(
                 Column::new()
-                    .gap(4)
+                    .gap(6)
                     .align(Align::Stretch)
-                    .child(crate::panels::header(&format!("Password · {}", net.ssid)))
-                    .child(field)
                     .child(
-                        TextNode::new("Enter connects · Esc cancels")
-                            .size(config::FONT_MICRO)
+                        TextNode::new(format!("Password · {}", net.ssid))
+                            .size(theme::TYPE_LABEL_SMALL)
+                            .tracking(theme::TRACK_LABEL)
                             .family(Family::Sans)
-                            .color(s.muted),
-                    ),
+                            .color(tk.on_surface_variant),
+                    )
+                    .child(field)
+                    .child(hint("Enter connects · Esc cancels")),
             );
         }
     }
@@ -134,9 +130,10 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     if n.conn.phase == crate::model::TaskPhase::Running && !n.conn.target.is_empty() {
         col = col.child(
             TextNode::new(format!("Connecting to {}…", n.conn.target))
-                .size(config::FONT_MICRO)
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
                 .family(Family::Sans)
-                .color(s.teal),
+                .color(tk.secondary),
         );
     } else if n.conn.phase == crate::model::TaskPhase::Failed && !n.conn.error.is_empty() {
         col = col.child(
@@ -145,27 +142,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 &n.conn.error,
                 inner,
                 &app.fonts,
-                config::FONT_MICRO,
+                theme::TYPE_BODY_SMALL,
             ))
-            .size(config::FONT_MICRO)
+            .size(theme::TYPE_BODY_SMALL)
+            .tracking(theme::TRACK_BODY)
             .family(Family::Sans)
-            .color(s.error),
+            .color(tk.error),
         );
-    }
-
-    if n.networks.is_empty() {
-        let text = if n.busy {
-            "Scanning…"
-        } else {
-            "No networks in range"
-        };
-        col = col.child(
-            TextNode::new(text)
-                .size(config::FONT_SMALL)
-                .family(Family::Sans)
-                .color(s.muted),
-        );
-        return col.into();
     }
 
     let all: Vec<(usize, &crate::model::Net)> = n
@@ -174,70 +157,71 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         .enumerate()
         .filter(|(_, net)| !net.ssid.is_empty())
         .collect();
+    if all.is_empty() {
+        col = col.child(hint(if n.busy {
+            "Scanning…"
+        } else {
+            "No networks in range"
+        }));
+        return col.into();
+    }
     let total = all.len();
     let scroll = app.model.dashboard.wifi_scroll.min(total.saturating_sub(5));
     for (i, net) in all.into_iter().skip(scroll).take(5) {
         let connecting = n.conn.running_for(&net.ssid);
         let status = if net.connected {
-            "connected".to_string()
+            format!("Connected · {}%", net.signal)
         } else if connecting {
-            "connecting…".to_string()
+            "Connecting…".to_string()
+        } else if net.secured && !net.known {
+            format!("Secured · {}%", net.signal)
         } else if net.signal > 0 {
             format!("{}%", net.signal)
         } else {
             String::new()
         };
-        let color = if net.connected {
-            s.teal
-        } else if connecting {
-            s.teal
-        } else {
-            s.fg
-        };
-        let content = Row::new()
-            .gap(8)
-            .child(
-                TextNode::new(if net.secured {
-                    glyph::LOCK
-                } else {
-                    glyph::WIFI
-                })
+        let leading: Node = TextNode::new(glyph::WIFI)
+            .size(config::FONT_SIZE)
+            .family(Family::Mono)
+            .color(if net.connected {
+                tk.primary
+            } else {
+                tk.on_surface_variant
+            })
+            .into();
+        let trail: Node = if net.connected {
+            TextNode::new(glyph::CHECK)
                 .size(config::FONT_CAPTION)
                 .family(Family::Mono)
-                .color(if net.connected { s.teal } else { s.muted }),
+                .color(tk.primary)
+                .into()
+        } else if net.secured && !net.known {
+            // The lock opens the passphrase field.
+            components::icon_button(app, glyph::LOCK, Target::DashWifiRow(i), false)
+        } else {
+            components::button(
+                Button::Tonal,
+                "Connect",
+                Target::DashWifiRow(i),
+                hov(&Target::DashWifiRow(i)),
             )
-            .child(
-                TextNode::new(crate::panels::elide(
-                    Family::Sans,
-                    &net.ssid,
-                    inner.saturating_sub(120),
-                    &app.fonts,
-                    config::FONT_SMALL,
-                ))
-                .size(config::FONT_SMALL)
-                .family(Family::Sans)
-                .color(color),
-            )
-            .spacer()
-            .child(
-                TextNode::new(status)
-                    .size(config::FONT_MICRO)
-                    .family(Family::Mono)
-                    .color(if net.connected || connecting {
-                        s.teal
-                    } else {
-                        s.muted
-                    })
-                    .width(86)
-                    .halign(HAlign::Right),
-            );
-        col = col.child(crate::panels::row(
-            content,
-            inner,
-            32,
-            net.connected,
-            Some(Target::DashWifiRow(i)),
+        };
+        let title = crate::panels::elide(
+            Family::Sans,
+            &net.ssid,
+            inner.saturating_sub(160),
+            &app.fonts,
+            theme::TYPE_BODY_MEDIUM,
+        );
+        col = col.child(super::dash_item(
             app,
+            inner,
+            48,
+            Some(leading),
+            &title,
+            &status,
+            Some(trail),
+            Target::DashWifiRow(i),
         ));
     }
 
@@ -251,22 +235,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         } else {
             format!("{} above · scroll the list", scroll)
         };
-        col = col.child(
-            TextNode::new(text)
-                .size(config::FONT_MICRO)
-                .family(Family::Sans)
-                .color(s.muted),
-        );
-    }
-
-    // Radio-off hint at the bottom keeps the list's meaning clear.
-    if !n.powered {
-        col = col.child(
-            TextNode::new("Turn the radio on to connect")
-                .size(config::FONT_MICRO)
-                .family(Family::Sans)
-                .color(s.muted),
-        );
+        col = col.child(hint(&text));
     }
     col.into()
 }

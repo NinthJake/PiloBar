@@ -8,12 +8,14 @@ use std::sync::Arc;
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
-use crate::config::{self, alpha, glyph, scheme, Rgba};
+use crate::config::{self, Rgba};
 use crate::model::Target;
 use crate::panels::PanelScene;
+use crate::ui::components::{self, Button};
 use crate::ui::render::fb::Rect;
-use crate::ui::render::font::{Family, FontSet};
-use crate::ui::scene::{self, Frame, HAlign, Item, Node, RectNode, Row, Stack, TextNode, VAlign};
+use crate::ui::render::font::Family;
+use crate::ui::scene::{self, HAlign, Item, Node, Row, TextNode, VAlign};
+use crate::ui::theme;
 
 fn file_name(path: &Path) -> String {
     path.file_name()
@@ -102,31 +104,6 @@ fn put_text(
     items.extend(scene::layout(&node, area, &app.fonts));
 }
 
-fn chip(app: &AppState, label: &str, target: Target, active: bool) -> Stack {
-    let s = scheme();
-    let hov = app.input.hover == Some(target.clone());
-    let w = app.fonts.measure(Family::Sans, label, config::FONT_MICRO, 0.0) + 22;
-    Stack::new()
-        .child(RectNode::new().size(w, 30).tag(target))
-        .child(
-            Frame::new(
-                TextNode::new(label)
-                    .size(config::FONT_MICRO)
-                    .family(Family::Sans)
-                    .color(if active || hov { s.teal } else { s.fg }),
-            )
-            .size(w, 30)
-            .radius(7.0)
-            .bg(if active {
-                alpha(s.teal, 0.14)
-            } else if hov {
-                alpha(s.steel, 0.2)
-            } else {
-                alpha(s.line, 0.6)
-            }),
-        )
-}
-
 fn tagged(item: &Item) -> Option<(Rect, &Target)> {
     match item {
         Item::Rect {
@@ -148,7 +125,7 @@ fn tagged(item: &Item) -> Option<(Rect, &Target)> {
 pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let out = app.outs.get(out_idx)?;
     let (sw, sh) = (out.screen_w.max(640), out.screen_h.max(480));
-    let s = scheme();
+    let tk = theme::t();
     let card_w = (sw as f32 * 0.80).round() as u32;
     let card_h = (sh as f32 * 0.80).round() as u32;
     let card = Rect::new(
@@ -171,9 +148,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     items.push(Item::Rect {
         rect: card,
         style: scene::Style::default()
-            .bg(alpha(s.bg, 0.98))
-            .radius(24.0)
-            .border(1.5, alpha(s.line, 0.95)),
+            .bg(config::alpha(tk.surface_container_low, 0.98))
+            .radius(theme::SHAPE_XL)
+            .border(1.0, tk.outline_variant),
         tag: Some(Target::PanelBody),
     });
 
@@ -184,8 +161,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             app,
             "No wallpapers in this folder",
             Rect::new(inner.x, card.y + card.h / 2, inner.w, 30),
-            config::FONT_HEAD,
-            s.muted,
+            theme::TYPE_TITLE_MEDIUM,
+            tk.on_surface_variant,
             Family::Sans,
             HAlign::Center,
         );
@@ -212,8 +189,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         "WALLPAPERS",
         Rect::new(inner.x, card.y + 26, inner.w.saturating_sub(180), 30),
-        config::FONT_TITLE,
-        s.fg,
+        theme::TYPE_TITLE_LARGE,
+        tk.on_surface,
         Family::Sans,
         HAlign::Left,
     );
@@ -222,8 +199,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         &format!("{} / {count}", sel + 1),
         Rect::new(inner.right().saturating_sub(180), card.y + 26, 180, 30),
-        config::FONT_CAPTION,
-        s.muted,
+        theme::TYPE_LABEL_SMALL,
+        tk.on_surface_variant,
         Family::Mono,
         HAlign::Right,
     );
@@ -233,13 +210,13 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         &fit(
             &current_name,
             inner.w.saturating_sub(360),
-            config::FONT_CAPTION,
+            theme::TYPE_LABEL_SMALL,
             Family::Mono,
             app,
         ),
         Rect::new(inner.x, card.y + 54, inner.w.saturating_sub(360), 20),
-        config::FONT_CAPTION,
-        s.muted,
+        theme::TYPE_LABEL_SMALL,
+        tk.on_surface_variant,
         Family::Mono,
         HAlign::Left,
     );
@@ -248,8 +225,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         "Scroll or ← → to browse · Enter to apply · Esc to close",
         Rect::new(inner.x, card.y + 54, inner.w, 20),
-        config::FONT_MICRO,
-        s.muted,
+        theme::TYPE_LABEL_SMALL,
+        tk.on_surface_variant,
         Family::Sans,
         HAlign::Right,
     );
@@ -308,8 +285,10 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             continue;
         }
         let border = if a < 0.5 { 6.0 } else { 4.0 };
-        let white = [255, 255, 255, (opacity * 235.0) as u8];
-        // White parallelogram frame behind the picture.
+        // The parallelogram frame is the theme's ink at the old white alpha;
+        // pure white would blind a light-accent theme.
+        let frame = config::alpha(tk.on_surface, opacity * 235.0 / 255.0);
+        // Frame behind the picture.
         let (bx, by) = (x as f32, y as f32);
         let (bw, bh) = (w as f32, h as f32);
         let (sk, b) = (skew as f32, border);
@@ -320,7 +299,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                 (bx + sk + bw + b, by - b),
                 (bx + sk - b, by - b),
             ]),
-            color: white,
+            color: frame,
             tag: None,
         });
         let clip = Rect::intersect(bbox, card);
@@ -360,8 +339,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             app,
         ),
         Rect::new(card.x + pad, name_y, card.w.saturating_sub(pad * 2), 22),
-        config::FONT_SIZE,
-        s.fg,
+        theme::TYPE_TITLE_MEDIUM,
+        tk.on_surface,
         Family::Sans,
         HAlign::Center,
     );
@@ -377,28 +356,58 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     } else {
         "Shuffle · off"
     };
+    let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
     let row = Row::new()
         .gap(8)
-        .child(chip(app, auto, Target::WallAuto, app.wall.auto))
-        .child(chip(
-            app,
+        .child(components::button(
+            if app.wall.auto {
+                Button::Tonal
+            } else {
+                Button::Text
+            },
+            auto,
+            Target::WallAuto,
+            hov(&Target::WallAuto),
+        ))
+        .child(components::button(
+            Button::Text,
             &format!("Interval · {} min", app.wall.minutes),
             Target::WallInterval,
-            false,
+            hov(&Target::WallInterval),
         ))
-        .child(chip(app, shuffle, Target::WallShuffle, app.wall.shuffle))
+        .child(components::button(
+            if app.wall.shuffle {
+                Button::Tonal
+            } else {
+                Button::Text
+            },
+            shuffle,
+            Target::WallShuffle,
+            hov(&Target::WallShuffle),
+        ))
         .spacer()
-        .child(
-            TextNode::new("Wheel or arrows move the carousel")
-                .size(config::FONT_MICRO)
+        .child({
+            let label_w = |text: &str| {
+                app.fonts
+                    .measure(Family::Sans, text, theme::TYPE_TITLE_MEDIUM, 0.0)
+                    + 32
+            };
+            let buttons = label_w(auto)
+                + label_w(&format!("Interval · {} min", app.wall.minutes))
+                + label_w(shuffle)
+                + 16;
+            let text = "Wheel or arrows move the carousel";
+            let avail = card.w.saturating_sub(pad * 2 + buttons);
+            TextNode::new(fit(text, avail, theme::TYPE_LABEL_SMALL, Family::Sans, app))
+                .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Sans)
-                .color(s.muted),
-        );
+                .color(tk.on_surface_variant)
+        });
     let footer_y = card.bottom().saturating_sub(64);
     let row: Node = row.into();
     items.extend(scene::layout(
         &row,
-        Rect::new(card.x + pad, footer_y, card.w.saturating_sub(pad * 2), 30),
+        Rect::new(card.x + pad, footer_y, card.w.saturating_sub(pad * 2), 40),
         &app.fonts,
     ));
 
