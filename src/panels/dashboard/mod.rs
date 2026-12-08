@@ -1,24 +1,25 @@
-//! The control dashboard: a right-edge sidebar with Wi-Fi/Bluetooth status,
-//! volume, microphone, monitor brightness and the notification history.
+//! The control dashboard: a right-edge sidebar with Wi-Fi/Bluetooth split
+//! buttons, brightness/volume/microphone sliders and the notification history.
 //!
 //! It is built on its own layer surface (`Kind::Dashboard`), not the shared
 //! panel overlay: the sidebar is the same width every frame, its content
 //! slides in from the right, and its exclusive zone steps with the slide so
 //! Hyprland pushes tiled windows instead of them snapping at the end.
 //!
-//! Material 3: every section is a list group on `surface_container` at
-//! `SHAPE_LG` with a 48 px list-item header (status as its supporting line).
-//! The "Control" header stays pinned; if the section column is taller than
-//! the space above the history, that column scrolls on its own (the scene has
-//! no viewport clip, so it is rendered offscreen and blitted) while the
-//! history keeps its own viewport.
+//! Material 3: the two radios are split buttons on one line (leading toggles
+//! the radio, trailing expands), the sliders keep their icon inside the track
+//! and every section on a `SHAPE_LG` surface. The surface is joined to the
+//! bar: it starts exactly at the bar's edge and uses the bar's own fill at the
+//! bar's opacity. The "Control" header and the split buttons stay pinned; the
+//! column below them scrolls (offscreen + blit, the scene has no clip) when it
+//! cannot fit above the pinned history.
 
 pub mod bt;
 pub mod wifi;
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
-use crate::config::{self, glyph};
+use crate::config::{self, glyph, Edge};
 use crate::model::{NotifHistory, Target};
 use crate::ui::components::{self, Button};
 use crate::ui::render::fb::Rect;
@@ -32,10 +33,14 @@ use crate::ui::theme::{self, Layer};
 
 const PAD: u32 = 16;
 const GAP: u32 = 8;
+/// The split-button row.
+const SPLIT_H: u32 = 40;
 /// A group header and every dashboard list row: M3's minimum touch target.
 const GROUP_HEAD_H: u32 = 48;
 /// The expanded body's horizontal inset.
 const BODY_PAD: u32 = 12;
+/// The sliders' one-row group.
+const SLIDER_ROW_H: u32 = 48;
 /// One notification row (an M3 list item).
 const NOTIF_ROW_H: u32 = 48;
 const NOTIF_GAP: u32 = 4;
@@ -74,22 +79,32 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     let inner = w.saturating_sub(PAD * 2);
     let tk = theme::t();
     let ctx = scene::Ctx { fonts: &app.fonts };
+    let edge = crate::settings::edge();
 
-    // Which headers are expanded.
-    let wifi_open = app.model.dashboard.wifi_open;
-    let bt_open = app.model.dashboard.bt_open;
-
-    // The "Control" row stays pinned; the sections below it scroll if needed.
+    // The "Control" row and the split buttons stay pinned; the column below
+    // them scrolls if needed.
     let head = head_row(app, inner);
     let head_h = head.measure(&ctx).h;
-    let viewport_top = PAD + head_h + GAP;
+    let split = split_row(app, inner);
+    let viewport_top = PAD + head_h + GAP + SPLIT_H + GAP;
 
     let mut sections = Column::new().gap(GAP).align(Align::Stretch);
-    sections = sections.child(wifi_group(app, inner, wifi_open));
-    sections = sections.child(bt_group(app, inner, bt_open));
-    sections = sections.child(volume_group(app, inner));
-    sections = sections.child(mic_group(app, inner));
-    sections = sections.child(brightness_group(app, inner));
+    if app.model.dashboard.wifi_open {
+        sections = sections.child(body_group(
+            inner,
+            wifi::build(app, inner.saturating_sub(BODY_PAD * 2)),
+        ));
+    }
+    if app.model.dashboard.bt_open {
+        sections = sections.child(body_group(
+            inner,
+            bt::build(app, inner.saturating_sub(BODY_PAD * 2)),
+        ));
+    }
+    sections = sections
+        .child(brightness_group(app, inner))
+        .child(volume_group(app, inner))
+        .child(mic_group(app, inner));
     let sections: Node = sections.into();
     let sections_h = sections.measure(&ctx).h;
 
@@ -118,16 +133,24 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     app.model.dashboard.fixed_scroll_max.set(scroll_max);
     let scrolled = scroll_max > 0;
 
+    // Joined to the bar: only the corners away from the bar are rounded, and
+    // the fill is the bar's own so the join has no seam.
+    let (tl, bl) = match edge {
+        Edge::Top => (0.0, theme::SHAPE_LG),
+        Edge::Bottom => (theme::SHAPE_LG, 0.0),
+    };
     let card: Node = Frame::new(Node::Spacer)
         .size(w, h)
         .corners(Corners {
-            tl: theme::SHAPE_LG,
-            bl: theme::SHAPE_LG,
+            tl,
+            bl,
             tr: 0.0,
             br: 0.0,
         })
-        .bg(config::alpha(tk.surface_container_low, 0.97))
-        .border(1.0, config::alpha(tk.outline_variant, 0.9))
+        .bg(config::alpha(
+            tk.surface_container_base(),
+            crate::settings::opacity().clamp(0.0, 1.0),
+        ))
         .tag(Target::PanelBody)
         .into();
     let mut items = scene::layout(&card, Rect::new(0, 0, w, h), &app.fonts);
@@ -145,6 +168,12 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
 
     let mut head_items = scene::layout(&head, Rect::new(PAD, PAD, inner, head_h), &app.fonts);
     items.append(&mut head_items);
+    let mut split_items = scene::layout(
+        &split,
+        Rect::new(PAD, PAD + head_h + GAP, inner, SPLIT_H),
+        &app.fonts,
+    );
+    items.append(&mut split_items);
 
     // The notification history is its own pinned group. The wheel viewport
     // goes in before the rows: hits resolve last-match-first, so the rows and
@@ -272,6 +301,163 @@ fn head_row(app: &AppState, _inner: u32) -> Node {
     row.into()
 }
 
+/// The two radio split buttons on one line.
+fn split_row(app: &AppState, inner: u32) -> Node {
+    let bw = inner.saturating_sub(GAP) / 2;
+    Row::new()
+        .gap(GAP)
+        .child(wifi_button(app, bw))
+        .child(bt_button(app, bw))
+        .into()
+}
+
+fn wifi_button(app: &AppState, width: u32) -> Node {
+    let n = &app.model.net;
+    // The label is the current value: the SSID in use, else the radio's name.
+    let label = if n.connected && !n.wired && !n.ssid.is_empty() {
+        n.ssid.clone()
+    } else {
+        "Wi-Fi".to_string()
+    };
+    components::split_button(
+        app,
+        glyph::WIFI,
+        &label,
+        n.powered,
+        app.dash_open[0].value(),
+        Target::DashWifiRadio,
+        Target::DashWifi,
+        width,
+    )
+}
+
+fn bt_button(app: &AppState, width: u32) -> Node {
+    let bt = &app.model.bt;
+    let label = bt
+        .devices
+        .iter()
+        .find(|d| d.connected)
+        .map(|d| {
+            if d.name.is_empty() {
+                d.address.clone()
+            } else {
+                d.name.clone()
+            }
+        })
+        .unwrap_or_else(|| "Bluetooth".to_string());
+    components::split_button(
+        app,
+        glyph::BLUETOOTH,
+        &label,
+        bt.powered,
+        app.dash_open[1].value(),
+        Target::DashBtRadio,
+        Target::DashBt,
+        width,
+    )
+}
+
+/// An expanded Wi-Fi/Bluetooth body on its own group surface.
+fn body_group(inner: u32, body: Node) -> Node {
+    Frame::new(body)
+        .insets(Insets {
+            l: BODY_PAD,
+            r: BODY_PAD,
+            t: 6,
+            b: 10,
+        })
+        .size(inner, 0)
+        .radius(theme::SHAPE_LG)
+        .bg(theme::t().surface_container_high)
+        .into()
+}
+
+/// A one-row slider group: the icon lives inside the track's leading inset.
+fn slider_group(inner: u32, body: Node) -> Node {
+    Frame::new(body)
+        .insets(Insets::xh(BODY_PAD, 0))
+        .size(inner, SLIDER_ROW_H)
+        .radius(theme::SHAPE_LG)
+        .bg(theme::t().surface_container_high)
+        .into()
+}
+
+fn brightness_group(app: &AppState, inner: u32) -> Node {
+    let tk = theme::t();
+    let b = &app.model.brightness;
+    if !b.available {
+        let hint = if b.hint.is_empty() {
+            "Brightness control is not available".to_string()
+        } else {
+            b.hint.clone()
+        };
+        let head = plain_head(
+            app,
+            inner,
+            glyph::MONITOR,
+            tk.on_surface_variant,
+            "Brightness",
+            &hint,
+            None,
+        );
+        return group(inner, head, None);
+    }
+    let body = components::slider_inset(
+        app,
+        inner.saturating_sub(BODY_PAD * 2),
+        glyph::MONITOR,
+        glyph::MONITOR,
+        false,
+        b.percent as f32 / 100.0,
+        Target::DashBright,
+        None,
+    );
+    slider_group(inner, body)
+}
+
+fn volume_group(app: &AppState, inner: u32) -> Node {
+    let a = &app.model.audio;
+    let body = components::slider_inset(
+        app,
+        inner.saturating_sub(BODY_PAD * 2),
+        glyph::VOLUME,
+        glyph::VOLUME_MUTE,
+        a.muted,
+        a.volume,
+        Target::VolSlider,
+        Some(Target::VolMute),
+    );
+    slider_group(inner, body)
+}
+
+fn mic_group(app: &AppState, inner: u32) -> Node {
+    let tk = theme::t();
+    let a = &app.model.audio;
+    if !a.mic_available {
+        let head = plain_head(
+            app,
+            inner,
+            glyph::MIC,
+            tk.on_surface_variant,
+            "Microphone",
+            "No microphone (PipeWire/pactl)",
+            None,
+        );
+        return group(inner, head, None);
+    }
+    let body = components::slider_inset(
+        app,
+        inner.saturating_sub(BODY_PAD * 2),
+        glyph::MIC,
+        glyph::VOLUME_MUTE,
+        a.mic_muted,
+        a.mic_volume,
+        Target::MicSlider,
+        Some(Target::MicMute),
+    );
+    slider_group(inner, body)
+}
+
 /// A dashboard list row at the dense height, with hover from the input.
 #[allow(clippy::too_many_arguments)]
 fn dash_item(
@@ -354,278 +540,8 @@ fn group(inner: u32, head: Node, body: Option<Node>) -> Node {
     Frame::new(col)
         .size(inner, 0)
         .radius(theme::SHAPE_LG)
-        .bg(theme::t().surface_container_base())
+        .bg(theme::t().surface_container_high)
         .into()
-}
-
-fn switch_handle(app: &AppState, wifi: bool) -> f32 {
-    let i = usize::from(!wifi);
-    app.dash_switch[i].value()
-}
-
-fn chevron(open: bool) -> Node {
-    TextNode::new(if open {
-        glyph::CHEVRON_UP
-    } else {
-        glyph::CHEVRON_DOWN
-    })
-    .size(config::FONT_CAPTION)
-    .family(Family::Mono)
-    .color(theme::t().on_surface_variant)
-    .into()
-}
-
-fn wifi_group(app: &AppState, inner: u32, open: bool) -> Node {
-    let tk = theme::t();
-    let n = &app.model.net;
-    let leading: Node = TextNode::new(glyph::WIFI)
-        .size(config::FONT_SIZE)
-        .family(Family::Mono)
-        .color(if n.connected {
-            tk.primary
-        } else {
-            tk.on_surface_variant
-        })
-        .into();
-    let trail = Row::new()
-        .gap(8)
-        .child(components::switch_(
-            n.powered,
-            switch_handle(app, true),
-            Target::DashWifiRadio,
-        ))
-        .child(chevron(open));
-    let head = dash_item(
-        app,
-        inner,
-        GROUP_HEAD_H,
-        Some(leading),
-        "Wi-Fi",
-        &wifi_status(app),
-        Some(trail.into()),
-        Target::DashWifi,
-    );
-    let body = if open {
-        Some(wifi::build(app, inner.saturating_sub(BODY_PAD * 2)))
-    } else {
-        None
-    };
-    group(inner, head, body)
-}
-
-fn bt_group(app: &AppState, inner: u32, open: bool) -> Node {
-    let tk = theme::t();
-    let bt = &app.model.bt;
-    let leading: Node = TextNode::new(glyph::BLUETOOTH)
-        .size(config::FONT_SIZE)
-        .family(Family::Mono)
-        .color(if bt.powered {
-            tk.primary
-        } else {
-            tk.on_surface_variant
-        })
-        .into();
-    let trail = Row::new()
-        .gap(8)
-        .child(components::switch_(
-            bt.powered,
-            switch_handle(app, false),
-            Target::DashBtRadio,
-        ))
-        .child(chevron(open));
-    let head = dash_item(
-        app,
-        inner,
-        GROUP_HEAD_H,
-        Some(leading),
-        "Bluetooth",
-        &bt_status(app),
-        Some(trail.into()),
-        Target::DashBt,
-    );
-    let body = if open {
-        Some(bt::build(app, inner.saturating_sub(BODY_PAD * 2)))
-    } else {
-        None
-    };
-    group(inner, head, body)
-}
-
-fn wifi_status(app: &AppState) -> String {
-    let n = &app.model.net;
-    if !n.powered {
-        "Off".into()
-    } else if n.connected && !n.wired && !n.ssid.is_empty() {
-        format!("{} · {}%", n.ssid, n.signal)
-    } else if n.connected && n.wired {
-        "Wired".into()
-    } else {
-        "Disconnected".into()
-    }
-}
-
-fn bt_status(app: &AppState) -> String {
-    let bt = &app.model.bt;
-    if !bt.available {
-        "Not available".into()
-    } else if !bt.powered {
-        "Off".into()
-    } else {
-        let connected = bt.devices.iter().filter(|d| d.connected).count();
-        format!("On · {connected} connected")
-    }
-}
-
-/// A one-row slider group: icon, label, M3 slider and value side by side.
-fn slider_group(
-    app: &AppState,
-    inner: u32,
-    icon: &str,
-    icon_color: config::Rgba,
-    mute: Option<Target>,
-    muted: bool,
-    title: &str,
-    value: f32,
-    drag: Target,
-) -> Node {
-    let tk = theme::t();
-    let content = inner.saturating_sub(BODY_PAD * 2);
-    let pct = (value * 100.0).round().clamp(0.0, 100.0) as u32;
-    let mut row = Row::new().gap(8);
-    let lead_w = if let Some(mute) = mute {
-        row = row.child(components::icon_button(app, icon, mute, muted));
-        40
-    } else {
-        row = row.child(
-            TextNode::new(icon)
-                .size(config::FONT_CAPTION)
-                .family(Family::Mono)
-                .color(icon_color)
-                .width(24)
-                .halign(scene::HAlign::Center),
-        );
-        24
-    };
-    row = row.child(
-        TextNode::new(title)
-            .size(theme::TYPE_BODY_MEDIUM)
-            .tracking(theme::TRACK_BODY)
-            .color(tk.on_surface)
-            .width(84),
-    );
-    let track_w = content.saturating_sub(lead_w + 84 + 46 + 8 * 3).max(60);
-    row = row.child(components::slider(track_w, value.clamp(0.0, 1.0), drag));
-    row = row.child(
-        TextNode::new(format!("{pct}%"))
-            .size(theme::TYPE_LABEL_SMALL)
-            .family(Family::Mono)
-            .color(tk.on_surface_variant),
-    );
-    Frame::new(row)
-        .insets(Insets::xh(BODY_PAD, 0))
-        .size(inner, GROUP_HEAD_H)
-        .radius(theme::SHAPE_LG)
-        .bg(tk.surface_container_base())
-        .into()
-}
-
-fn volume_group(app: &AppState, inner: u32) -> Node {
-    let tk = theme::t();
-    let a = &app.model.audio;
-    let icon = if a.muted || a.volume <= 0.001 {
-        glyph::VOLUME_MUTE
-    } else {
-        glyph::VOLUME
-    };
-    slider_group(
-        app,
-        inner,
-        icon,
-        if a.muted {
-            tk.on_surface_variant
-        } else {
-            tk.primary
-        },
-        Some(Target::VolMute),
-        a.muted,
-        if a.muted { "Volume (muted)" } else { "Volume" },
-        a.volume,
-        Target::VolSlider,
-    )
-}
-
-fn mic_group(app: &AppState, inner: u32) -> Node {
-    let tk = theme::t();
-    let a = &app.model.audio;
-    if !a.mic_available {
-        let head = plain_head(
-            app,
-            inner,
-            glyph::MIC,
-            tk.on_surface_variant,
-            "Microphone",
-            "No microphone (PipeWire/pactl)",
-            None,
-        );
-        return group(inner, head, None);
-    }
-    let icon = if a.mic_muted {
-        glyph::VOLUME_MUTE
-    } else {
-        glyph::MIC
-    };
-    slider_group(
-        app,
-        inner,
-        icon,
-        if a.mic_muted {
-            tk.on_surface_variant
-        } else {
-            tk.primary
-        },
-        Some(Target::MicMute),
-        a.mic_muted,
-        if a.mic_muted {
-            "Microphone (muted)"
-        } else {
-            "Microphone"
-        },
-        a.mic_volume,
-        Target::MicSlider,
-    )
-}
-
-fn brightness_group(app: &AppState, inner: u32) -> Node {
-    let tk = theme::t();
-    let b = &app.model.brightness;
-    if !b.available {
-        let hint = if b.hint.is_empty() {
-            "Brightness control is not available".to_string()
-        } else {
-            b.hint.clone()
-        };
-        let head = plain_head(
-            app,
-            inner,
-            glyph::MONITOR,
-            tk.on_surface_variant,
-            "Brightness",
-            &hint,
-            None,
-        );
-        return group(inner, head, None);
-    }
-    slider_group(
-        app,
-        inner,
-        glyph::MONITOR,
-        tk.primary,
-        None,
-        false,
-        "Brightness",
-        b.percent as f32 / 100.0,
-        Target::DashBright,
-    )
 }
 
 fn notifications_group(app: &AppState, inner: u32, rows: usize) -> Node {

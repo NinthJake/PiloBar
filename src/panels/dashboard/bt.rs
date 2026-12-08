@@ -96,6 +96,19 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     let bt = &app.model.bt;
     let mut col = Column::new().gap(8).align(Align::Stretch);
 
+    // The split button carries the value; the body opens with the status.
+    let paired = bt.devices.iter().filter(|d| d.paired).count();
+    let status = if !bt.available {
+        "Not available".to_string()
+    } else if !bt.powered {
+        "Off".to_string()
+    } else if bt.scanning {
+        format!("{paired} paired · scanning")
+    } else {
+        format!("{paired} paired")
+    };
+    col = col.child(hint(&status));
+
     if bt.available && bt.powered {
         let scan_label = if bt.scanning { "Stop scan" } else { "Scan" };
         let mut actions = Row::new().gap(8).child(components::button(
