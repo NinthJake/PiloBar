@@ -92,6 +92,9 @@ pub struct AppState {
     pub flare: Tween,
     pub panel_t: Tween,
     pub panel_closing: bool,
+    /// `pilo bar close` met an open dashboard: the bar follows once the
+    /// sidebar has closed, so the join is never left without its bar.
+    pub hide_after_panel: bool,
     /// The dashboard's split-button chevrons (0 closed, 1 open).
     pub dash_open: [Anim; 2],
 
@@ -155,6 +158,7 @@ impl AppState {
             flare: Tween::eased(1.0, config::DUR_REVEAL, Ease::OutBack),
             panel_t: Tween::eased(1.0, config::DUR_MED, Ease::OutBack),
             panel_closing: false,
+            hide_after_panel: false,
             dash_open: [Anim::spring(0.0, 260.0, 1.0); 2],
             toast_out: 0,
             identify_until: None,
@@ -927,10 +931,19 @@ impl AppState {
         }
 
         if self.panel_closing && !self.panel_t.is_active() {
+            let was_dashboard = self.model.panel == Some(Panel::Dashboard);
             self.model.panel = None;
             self.panel_closing = false;
             self.apply_dashboard_zone();
             self.dirty_all();
+            if self.hide_after_panel {
+                self.hide_after_panel = false;
+                self.hide_bar_now();
+            } else if was_dashboard {
+                // The bar is on its own again: resume auto-hide on the normal
+                // delay instead of waiting for the pointer to leave it.
+                self.schedule_hide();
+            }
         }
 
         // A connect that never resolves must not leave the row spinning: the
@@ -1036,6 +1049,7 @@ impl AppState {
     }
 
     pub fn reveal(&mut self) {
+        self.hide_after_panel = false;
         if !self.hidden {
             return;
         }
@@ -1045,6 +1059,33 @@ impl AppState {
         self.flare.set_ease(Ease::OutBack);
         self.flare.to(1.0);
         self.hide_at = None;
+        self.apply_zones();
+        self.dirty_all();
+    }
+
+    /// IPC `pilo bar close`/`bar toggle`. The bar and the dashboard are one
+    /// unit: if the dashboard is open it closes first and the bar follows once
+    /// the sidebar is gone, so the join is never shown without its bar.
+    pub fn hide_bar(&mut self) {
+        if !crate::settings::auto_hide() {
+            return;
+        }
+        if self.model.panel == Some(Panel::Dashboard) {
+            self.close_panel();
+            if self.model.panel.is_none() {
+                self.hide_bar_now();
+            } else {
+                self.hide_after_panel = true;
+            }
+            return;
+        }
+        self.hide_bar_now();
+    }
+
+    fn hide_bar_now(&mut self) {
+        self.hidden = true;
+        self.slide.to(1.0);
+        self.flare.to(0.0);
         self.apply_zones();
         self.dirty_all();
     }
@@ -1073,6 +1114,7 @@ impl AppState {
         self.model.panel_out = out_idx;
         self.model.panel_anchor = anchor;
         self.panel_closing = false;
+        self.hide_after_panel = false;
         if config::motion_on() {
             // Every open plays the enter animation, even when replacing an
             // already-open panel.
@@ -1095,9 +1137,25 @@ impl AppState {
         } else {
             self.panel_t.set(1.0);
         }
+        let was_hidden = self.hidden;
         self.hidden = false;
-        self.slide.to(0.0);
-        self.flare.to(1.0);
+        if panel == Panel::Dashboard {
+            // The sidebar is joined to the bar: it must never appear beside a
+            // bar that is still sliding in, so the reveal is a snap and the
+            // bar's strip is reserved again at once.
+            self.slide.set(0.0);
+            self.flare.set(1.0);
+            if was_hidden {
+                self.apply_zones();
+                // A snap has no tween to dirty the bars frame by frame.
+                for out in &mut self.outs {
+                    out.bar.change = Change::Full;
+                }
+            }
+        } else {
+            self.slide.to(0.0);
+            self.flare.to(1.0);
+        }
         self.hide_at = None;
         if let Some(out) = self.outs.get_mut(out_idx) {
             out.anchor = anchor;
@@ -1205,6 +1263,10 @@ impl AppState {
             self.panel_closing = false;
             self.apply_dashboard_zone();
             self.dirty_all();
+            if self.hide_after_panel {
+                self.hide_after_panel = false;
+                self.hide_bar_now();
+            }
             self.schedule_hide();
             return;
         }
