@@ -112,24 +112,14 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
                 "ok".into()
             }
             "close" => {
-                if crate::settings::auto_hide() {
-                    app.hidden = true;
-                    app.slide.to(1.0);
-                    app.flare.to(0.0);
-                    app.apply_zones();
-                    app.dirty_all();
-                }
+                app.hide_bar();
                 "ok".into()
             }
             _ => {
                 if app.hidden {
                     app.reveal();
-                } else if crate::settings::auto_hide() {
-                    app.hidden = true;
-                    app.slide.to(1.0);
-                    app.flare.to(0.0);
-                    app.apply_zones();
-                    app.dirty_all();
+                } else {
+                    app.hide_bar();
                 }
                 "ok".into()
             }
