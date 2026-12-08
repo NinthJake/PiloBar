@@ -107,6 +107,13 @@ impl Keyboard {
             .is_some_and(|s| s.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE))
     }
 
+    /// Shift is held (the sidebar's sliders take 10 % steps with it).
+    pub fn shift(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE))
+    }
+
     /// Whether a key is held (the loop must keep waking for repeats).
     pub fn repeating(&self) -> bool {
         self.held.is_some()

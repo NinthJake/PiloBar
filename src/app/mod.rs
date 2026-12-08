@@ -97,6 +97,8 @@ pub struct AppState {
     pub hide_after_panel: bool,
     /// The dashboard's split-button chevrons (0 closed, 1 open).
     pub dash_open: [Anim; 2],
+    /// The sidebar sliders' displayed fill (0..1), eased to the model.
+    pub dash_slider: [Anim; 3],
 
     pub toast_out: usize,
     pub identify_until: Option<Instant>,
@@ -160,6 +162,7 @@ impl AppState {
             panel_closing: false,
             hide_after_panel: false,
             dash_open: [Anim::spring(0.0, 260.0, 1.0); 2],
+            dash_slider: [Anim::spring(0.0, 340.0, 1.0); 3],
             toast_out: 0,
             identify_until: None,
             icons: crate::bar::icons::IconStore::new(),
@@ -792,6 +795,7 @@ impl AppState {
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
             || self.dash_open.iter().any(|a| a.is_active())
+            || self.dash_slider.iter().any(|a| a.is_active())
             || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
     }
 
@@ -877,6 +881,22 @@ impl AppState {
         for (anim, target) in self.dash_open.iter_mut().zip(open) {
             anim.to(target);
             dash_moved |= anim.step(dt);
+        }
+        // The sliders' fills ease to the model with a fast spring; with
+        // motion off they jump.
+        let fracs = [
+            (self.model.brightness.percent as f32 / 100.0).clamp(0.0, 1.0),
+            self.model.audio.volume.clamp(0.0, 1.0),
+            self.model.audio.mic_volume.clamp(0.0, 1.0),
+        ];
+        let motion = config::motion_on();
+        for (anim, target) in self.dash_slider.iter_mut().zip(fracs) {
+            if motion {
+                anim.to(target);
+                dash_moved |= anim.step(dt);
+            } else {
+                anim.set(target);
+            }
         }
         if dash_moved && self.model.panel == Some(Panel::Dashboard) {
             if let Some(o) = self.outs.get_mut(self.model.panel_out) {
@@ -1229,6 +1249,10 @@ impl AppState {
             } else {
                 0.0
             });
+            self.dash_slider[0].set((self.model.brightness.percent as f32 / 100.0).clamp(0.0, 1.0));
+            self.dash_slider[1].set(self.model.audio.volume.clamp(0.0, 1.0));
+            self.dash_slider[2].set(self.model.audio.mic_volume.clamp(0.0, 1.0));
+            self.model.dashboard.slider_focus = None;
             let connector = self
                 .outs
                 .get(out_idx)
@@ -1415,6 +1439,24 @@ impl AppState {
         }
         if let Some(w) = self.settings_win.as_mut() {
             w.show();
+        }
+        self.dirty_all();
+    }
+
+    /// Open the Settings window on a page (the dashboard's brightness row).
+    pub fn open_settings_page(&mut self, page: usize) {
+        let (Some(qh), Some(comp), Some(xdg)) =
+            (self.qh.clone(), self.comp.clone(), self.xdg.clone())
+        else {
+            return;
+        };
+        if self.settings_win.is_none() {
+            self.settings_win = Some(crate::settings_window::SettingsWindow::create(
+                &comp, &xdg, &qh,
+            ));
+        }
+        if let Some(w) = self.settings_win.as_mut() {
+            w.show_page(page);
         }
         self.dirty_all();
     }

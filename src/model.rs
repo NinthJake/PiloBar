@@ -51,6 +51,9 @@ pub enum Target {
     DashClearAll,
     /// Clear one history entry (absolute index, not the row on screen).
     DashClearOne(usize),
+    /// The trailing `>` action of a sidebar slider pill (0 brightness,
+    /// 1 volume, 2 microphone).
+    DashSliderAction(usize),
 
     DashWifiRow(usize),
     DashWifiRadio,
@@ -295,6 +298,9 @@ pub struct DashboardState {
     /// the history keeps its own pinned viewport.
     pub fixed_scroll: std::cell::Cell<u32>,
     pub fixed_scroll_max: std::cell::Cell<u32>,
+    /// Keyboard focus on the sidebar's slider pills (0 brightness,
+    /// 1 volume, 2 microphone), set by Tab or a click.
+    pub slider_focus: Option<usize>,
     /// SSID whose password field is open (not an index: the scan reorders
     /// the list) and what has been typed.
     pub wifi_edit: Option<String>,

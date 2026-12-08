@@ -30,17 +30,24 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `compositor::swap_workspace_into` issues move, move-back, focus, focus.
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
-  sidebar: expandable Wi-Fi (network list with inline passphrase field,
-  connect/disconnect, radio and scan) and Bluetooth (paired and nearby
-  devices, connect/pair, bounded scan, confirm prompt, radio) sections, volume
-  and microphone sliders, a ddcutil VCP 0x10 brightness slider for the
-  sidebar's monitor, and a persisted notification history
-  (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100).
+  sidebar: Wi-Fi and Bluetooth as M3 split buttons on one line (the leading
+  half toggles the radio, the trailing half expands the section with a chevron
+  turned on the frame clock; the label is the SSID or connected device),
+  brightness, volume and microphone as full-width slider pills
+  (`components::slider_pill`: fill clipped to the pill, handle tick, quarter
+  ticks, percentage, and a trailing `>` to the sound panel or the Settings
+  Displays page), and a persisted notification history
+  (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100). The sidebar is joined
+  to the bar: it starts at the bar's edge and uses the bar's own fill and
+  opacity with no top border, rounded only on the corners away from the bar.
   It has its own `Kind::Dashboard` layer surface (namespace `pilo-popup`),
   always `config::DASH_W` wide; its content slides in and its exclusive zone
   steps with the tween so Hyprland pushes tiled windows as it opens. Only one
   dashboard exists at a time (`model.panel` + `panel_out`), like other panels.
-  The network/sound panels stay reachable over IPC.
+  The layer takes on-demand keyboard while open: Tab/Shift-Tab move focus
+  through the available slider pills, arrows/PageUp/PageDown/Home/End change
+  the focused value, Escape releases the focus first and closes on a second
+  press. The network/sound panels stay reachable over IPC.
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared
@@ -109,6 +116,19 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `overlay` for `panel_t`, `dashboard` when the dashboard is the open panel).
   Without that the first frame lands mid-animation and the panel freezes until
   an unrelated pointer event arrives.
+- **The dashboard is seated by the bar's exclusive zone, not by its margin.**
+  A top/bottom-anchored layer is already placed below/above the bar's zone, so
+  `dashboard_margins(zone)` is `BAR_H - max(0, zone)`: 0 while the bar
+  reserves `BAR_H`, `BAR_H` when it reserves nothing (`over_windows`,
+  auto-hidden). Adding `BAR_H` unconditionally doubled the gap (y=64 on a
+  32 px bar). Margins are surface-local/logical; buffers are logical x scale.
+- **The scene has no clip, so the slider pill's fill is born clipped.** The
+  fill is a `w*frac` rect whose left corners follow the pill and whose right
+  edge stays square; a plain rect would show a square corner at 0-100 %. The
+  handle tick is drawn 6 px inside the fill's right edge (it disappears at 0 %
+  and stays inside at 100 %). The whole pill is the drag target so the fill
+  tracks the pointer; the icon mute hit and the trailing `>` are appended
+  after it, so they win and never start a drag or change the value.
 - **The dashboard's exclusive zone is stepped per frame, and it marks an
   unmapped surface dirty only if it has a Configure.** `apply_dashboard_zone`
   commits the dashboard layer with the slide so Hyprland re-tiles windows;

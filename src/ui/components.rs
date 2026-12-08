@@ -471,6 +471,215 @@ fn slider_inset_parts(
     Frame::new(stack).size(width, h).into()
 }
 
+/// The sidebar's slider pill: a full-width 52 px capsule whose value fill is
+/// born clipped (its left corners follow the pill, the right edge stays
+/// vertical), the leading icon and label sitting inside the fill, faint
+/// quarter ticks, a right-aligned percentage and an optional trailing `>`.
+pub struct SliderPill<'a> {
+    pub width: u32,
+    pub glyph: &'a str,
+    pub label: &'a str,
+    /// The real value shown at the right (may exceed 100 for volume).
+    pub percent: u32,
+    /// The fill's 0..1 position (clamped to 100 %).
+    pub frac: f32,
+    pub muted: bool,
+    pub focused: bool,
+    pub icon_target: Option<Target>,
+    pub track: Target,
+    /// The optional trailing `>` target (never touches the value).
+    pub action: Option<Target>,
+    pub hover_icon: bool,
+    pub hover_action: bool,
+}
+
+pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> Node {
+    let t = theme::t();
+    let h = 52u32;
+    let w = p.width.max(120);
+    let frac = p.frac.clamp(0.0, 1.0);
+    let fill_w = (w as f32 * frac).round() as u32;
+    // The icon and the percentage cross the fill edge, so they use the
+    // on-surface ink (on_surface_variant only reaches ~2.1:1 on the tint).
+    let icon_ink = if p.muted {
+        t.error
+    } else if p.hover_icon {
+        t.primary
+    } else {
+        t.on_surface
+    };
+    // Right edge: 16 pad, the 32 px action (+ its divider and gaps) when
+    // present, then the 44 px percentage.
+    let action_w = if p.action.is_some() {
+        32 + 8 + 1 + 8
+    } else {
+        0
+    };
+    let percent_x = w.saturating_sub(16 + 44 + action_w);
+    let label_x = 16 + 20 + 8;
+    let label_w = percent_x.saturating_sub(8 + label_x);
+    let label = fit(fonts, p.label, theme::TYPE_TITLE_MEDIUM, label_w);
+
+    let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
+    // The value fill: left corners follow the pill, the right stays straight.
+    if fill_w > 0 {
+        // The right edge stays straight in the pill's middle; once it reaches
+        // the pill's rounded end it follows the silhouette (there is no clip,
+        // so a square corner at 100 % would paint outside the pill).
+        let round = (h / 2) as f32;
+        // Grows from 0 in the straight middle to the pill's own cap at 100 %.
+        let right = (fill_w as f32 - (w as f32 - round)).clamp(0.0, round);
+        stack = stack.child(
+            Place::new(
+                RectNode::new()
+                    .size(fill_w, h)
+                    .corners(Corners {
+                        tl: round,
+                        tr: right,
+                        br: right,
+                        bl: round,
+                    })
+                    .bg(theme::mix(t.surface_container_high, t.primary, 0.30)),
+            )
+            .at(0, 0),
+        );
+        // The handle tick, 6 px inside the fill's right edge; gone at 0 %.
+        if fill_w > 8 {
+            stack = stack.child(
+                Place::new(
+                    RectNode::new()
+                        .size(2, 18)
+                        .bg(config::alpha(t.on_surface, 0.28)),
+                )
+                .at(fill_w as i32 - 8, (h as i32 - 18) / 2),
+            );
+        }
+    }
+    // Faint quarter ticks, drawn above the fill but only where no text sits:
+    // the 20 % one can fall under the label and the 80 % one under the
+    // percentage, which would make both harder to read.
+    let label_end = label_x + fonts.measure(Family::Sans, &label, theme::TYPE_TITLE_MEDIUM, 0.0);
+    for pct in [20u32, 40, 60, 80] {
+        let x = (w as f32 * pct as f32 / 100.0).round() as u32;
+        if x + 4 >= label_x && x <= label_end + 4 {
+            continue;
+        }
+        if x + 4 >= percent_x {
+            continue;
+        }
+        stack = stack.child(
+            Place::new(
+                RectNode::new()
+                    .size(1, 12)
+                    .bg(config::alpha(t.on_surface_variant, 0.30)),
+            )
+            .at(x as i32, (h as i32 - 12) / 2),
+        );
+    }
+    // The whole pill is the track; the icon and action hits come after it.
+    stack = stack.child(Place::new(RectNode::new().size(w, h).tag(p.track)).at(0, 0));
+    stack = stack.child(
+        Place::new(
+            Frame::new(
+                TextNode::new(p.glyph)
+                    .size(config::FONT_SIZE)
+                    .family(Family::Mono)
+                    .color(icon_ink)
+                    .width(20)
+                    .halign(HAlign::Center),
+            )
+            .size(20, h),
+        )
+        .at(16, 0),
+    );
+    if let Some(it) = p.icon_target {
+        stack = stack.child(Place::new(RectNode::new().size(32, 32).tag(it)).at(10, 10));
+    }
+    stack = stack.child(
+        Place::new(
+            Frame::new(
+                TextNode::new(label)
+                    .size(theme::TYPE_TITLE_MEDIUM)
+                    .tracking(theme::TRACK_TITLE)
+                    .family(Family::Sans)
+                    .color(t.on_surface)
+                    .width(label_w),
+            )
+            .size(label_w, h),
+        )
+        .at(label_x as i32, 0),
+    );
+    stack = stack.child(
+        Place::new(
+            Frame::new(
+                TextNode::new(format!("{}%", p.percent))
+                    .size(theme::TYPE_LABEL_SMALL)
+                    .family(Family::Mono)
+                    .color(t.on_surface)
+                    .width(44)
+                    .halign(HAlign::Right),
+            )
+            .size(44, h),
+        )
+        .at(percent_x as i32, 0),
+    );
+    if let Some(action) = p.action {
+        // 8 px gap, 1 px divider 20 px tall, 8 px gap, the 32 px action.
+        let div_x = w.saturating_sub(16 + 32 + 8 + 1) as i32;
+        stack = stack.child(
+            Place::new(RectNode::new().size(1, 20).bg(t.outline_variant))
+                .at(div_x, (h as i32 - 20) / 2),
+        );
+        if p.hover_action {
+            stack = stack.child(
+                Place::new(
+                    RectNode::new()
+                        .size(32, 32)
+                        .radius(theme::SHAPE_FULL)
+                        .bg(config::alpha(t.on_surface_variant, Layer::HOVER)),
+                )
+                .at(w as i32 - 48, 10),
+            );
+        }
+        stack = stack.child(
+            Place::new(
+                Frame::new(
+                    TextNode::new(crate::config::glyph::RIGHT)
+                        .size(config::FONT_CAPTION)
+                        .family(Family::Mono)
+                        .color(if p.hover_action {
+                            t.primary
+                        } else {
+                            t.on_surface
+                        }),
+                )
+                .size(32, h),
+            )
+            .at(w as i32 - 48, 0),
+        );
+        stack =
+            stack.child(Place::new(RectNode::new().size(32, 32).tag(action)).at(w as i32 - 48, 10));
+    }
+    // Focus ring at the pill's rim (the content is inset enough not to touch).
+    if p.focused {
+        stack = stack.child(
+            Place::new(
+                RectNode::new()
+                    .size(w, h)
+                    .radius(theme::SHAPE_FULL)
+                    .border(2.0, t.primary),
+            )
+            .at(0, 0),
+        );
+    }
+
+    Frame::new(stack)
+        .size(w, h)
+        .radius(theme::SHAPE_FULL)
+        .bg(t.surface_container_high)
+        .into()
+}
+
 /// A down chevron that rotates 180 degrees as `open` goes 0 -> 1, drawn as two
 /// thin arms so it can turn on the frame clock (text cannot rotate).
 fn chevron(open: f32, color: Rgba) -> Node {
@@ -659,6 +868,7 @@ pub fn chip(label: &str, selected: bool, target: Target) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::render::fb::Rect;
     use crate::ui::render::font::{FontSet, Painter};
     use crate::ui::scene::{layout_at, Ctx, Item};
 
@@ -733,6 +943,117 @@ mod tests {
             })
             .expect("thumb");
         assert!(thumb.x >= track.x);
+    }
+
+    fn pill(fonts: &FontSet, frac: f32) -> Node {
+        slider_pill(
+            fonts,
+            SliderPill {
+                width: 372,
+                glyph: crate::config::glyph::VOLUME,
+                label: "Volume",
+                percent: 100,
+                frac,
+                muted: false,
+                focused: false,
+                icon_target: Some(Target::VolMute),
+                track: Target::VolSlider,
+                action: Some(Target::DashSliderAction(1)),
+                hover_icon: false,
+                hover_action: false,
+            },
+        )
+    }
+
+    fn fill_of(
+        items: &[Item],
+    ) -> Option<(
+        crate::ui::scene::style::Corners,
+        crate::ui::render::fb::Rect,
+    )> {
+        let c = theme::mix(theme::t().surface_container_high, theme::t().primary, 0.30);
+        items.iter().find_map(|i| match i {
+            Item::Rect { rect, style, .. } if style.bg == Some(c) => Some((style.radius, *rect)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_pill_fill_is_clipped_on_its_left_and_the_tick_stays_inside() {
+        let fonts = FontSet::new(painter(), painter());
+        let items = layout_at(&pill(&fonts, 1.0), 372, 52, &fonts);
+        let (corners, rect) = fill_of(&items).expect("the value fill");
+        assert_eq!(rect, Rect::new(0, 0, 372, 52));
+        assert_eq!(corners.tl, 26.0, "left radius follows the pill");
+        assert_eq!(corners.bl, 26.0);
+        // At 100 % the fill takes the pill's own cap, not square ears.
+        assert_eq!(corners.tr, 26.0);
+        assert_eq!(corners.br, 26.0);
+        let tick = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Rect { rect, .. } if rect.w == 2 && rect.h == 18 => Some(*rect),
+                _ => None,
+            })
+            .expect("handle tick");
+        assert_eq!(tick.x, 364);
+        assert!(tick.right() <= 372);
+        assert_eq!(
+            rect_tagged(&items, &Target::VolSlider),
+            Some(Rect::new(0, 0, 372, 52))
+        );
+        assert_eq!(
+            rect_tagged(&items, &Target::DashSliderAction(1)),
+            Some(Rect::new(324, 10, 32, 32))
+        );
+        assert_eq!(
+            rect_tagged(&items, &Target::VolMute),
+            Some(Rect::new(10, 10, 32, 32))
+        );
+    }
+
+    #[test]
+    fn the_fill_right_corners_grow_only_at_the_pill_end() {
+        let fonts = FontSet::new(painter(), painter());
+        let half = layout_at(&pill(&fonts, 0.5), 372, 52, &fonts);
+        let (corners, rect) = fill_of(&half).expect("half fill");
+        assert_eq!(rect.w, 186);
+        assert_eq!(corners.tr, 0.0, "straight edge in the middle");
+        let tick = half
+            .iter()
+            .find_map(|i| match i {
+                Item::Rect { rect, .. } if rect.w == 2 && rect.h == 18 => Some(*rect),
+                _ => None,
+            })
+            .expect("tick");
+        assert_eq!(tick.x, 178);
+        assert!(tick.right() <= rect.right());
+        let zero = layout_at(&pill(&fonts, 0.0), 372, 52, &fonts);
+        assert!(fill_of(&zero).is_none(), "no fill at 0 %");
+        // 10 px before the end: the radius is the 26 px cap minus the gap.
+        let near = 362.0 / 372.0;
+        let almost = layout_at(&pill(&fonts, near), 372, 52, &fonts);
+        let (corners, rect) = fill_of(&almost).expect("near-full fill");
+        assert_eq!(rect.w, 362);
+        assert_eq!(corners.tr, 16.0);
+    }
+
+    #[test]
+    fn the_quarter_ticks_keep_out_of_the_label_and_percentage() {
+        let fonts = FontSet::new(painter(), painter());
+        let items = layout_at(&pill(&fonts, 0.0), 372, 52, &fonts);
+        let ticks: Vec<Rect> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Rect { rect, .. } if rect.w == 1 && rect.h == 12 => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        // 20 % (74) sits under "Volume"; 80 % (298) inside the 44 px
+        // percentage box at 263..307; only 40 % and 60 % are free.
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0].x, 149);
+        assert_eq!(ticks[1].x, 223);
     }
 
     /// A fixed-height builder (one that passes width 0 to `Frame::size`) must
