@@ -1189,12 +1189,8 @@ impl AppState {
         };
         let sw = out.screen_w.max(w + 16);
         let sh = out.screen_h.max(h + 16);
-        let anchor = self.model.panel_anchor;
-        let x = match anchor {
-            Some((cx, _, _)) => (cx - w as f32 / 2.0).round() as i32,
-            None => (sw as i32 - w as i32) / 2,
-        };
-        let x = x.clamp(8, (sw as i32 - w as i32 - 8).max(8)) as u32;
+        let anchor = self.model.panel_anchor.map(|(cx, _, _)| cx);
+        let x = panel_x(anchor, sw, w);
         // The panel overlay spans the whole screen, so clear the bar's strip
         // (QML's popup overlay starts below the bar and adds 6px inside it).
         let y = if crate::settings::edge() == Edge::Top {
@@ -1428,6 +1424,17 @@ impl AppState {
     }
 }
 
+/// The x of a `w`-wide panel card centred on the bar icon at `anchor`
+/// (output-local px), kept 8 px inside an `sw`-wide output. An icon near
+/// either edge clamps the card instead of letting it hang off the output.
+fn panel_x(anchor: Option<f32>, sw: u32, w: u32) -> u32 {
+    let x = match anchor {
+        Some(cx) => (cx - w as f32 / 2.0).round() as i32,
+        None => (sw as i32 - w as i32) / 2,
+    };
+    x.clamp(8, (sw as i32 - w as i32 - 8).max(8)) as u32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_layer(
     comp: &WlCompositor,
@@ -1479,3 +1486,21 @@ pub fn toasts_wanted(app: &AppState, idx: usize) -> bool {
 
 #[allow(dead_code)]
 fn _unused(_: &WlSurface) {}
+
+#[cfg(test)]
+mod panel_placement_tests {
+    use super::panel_x;
+
+    #[test]
+    fn the_panel_card_never_leaves_the_output_sideways() {
+        // The leftmost taskbar icon: the card would start at -110 unclamped.
+        assert_eq!(panel_x(Some(50.0), 2560, 320), 8);
+        // The rightmost one: it would end past the edge unclamped.
+        assert_eq!(panel_x(Some(2540.0), 2560, 320), 2232);
+        // Centred on a middle icon, and the unanchored case.
+        assert_eq!(panel_x(Some(1280.0), 2560, 320), 1120);
+        assert_eq!(panel_x(None, 2560, 320), 1120);
+        // Even an output narrower than the card gets the 8 px left margin.
+        assert_eq!(panel_x(Some(100.0), 300, 320), 8);
+    }
+}
