@@ -213,12 +213,14 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for AppState {
                 let s = out.sc();
                 // The bar's stretched Configure carries the output's width;
                 // the overlay's carries the full screen.
+                // Layer Configures carry surface-local (logical) sizes; the
+                // scale is applied to the buffer in `Surf::resized`.
                 if kind == Kind::Bar && out.screen_w == 0 && width > 0 {
-                    out.screen_w = (width as f32 / s).round() as u32;
+                    out.screen_w = width;
                 }
                 if kind == Kind::Overlay && width > 0 && height > 0 {
-                    out.screen_w = (width as f32 / s).round() as u32;
-                    out.screen_h = (height as f32 / s).round() as u32;
+                    out.screen_w = width;
+                    out.screen_h = height;
                 }
                 let w = if width > 0 { width } else { out.geom_w };
                 let h = if height > 0 { height } else { config::BAR_H };
