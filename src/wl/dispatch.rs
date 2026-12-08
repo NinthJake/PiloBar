@@ -222,7 +222,16 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for AppState {
                     out.screen_w = width;
                     out.screen_h = height;
                 }
-                let w = if width > 0 { width } else { out.geom_w };
+                // A zero-width Configure takes the output's logical width (the
+                // Wall branch above keeps the physical geom for its own
+                // surface). `geom_w` is the physical mode width.
+                let w = if width > 0 {
+                    width
+                } else if out.screen_w > 0 {
+                    out.screen_w
+                } else {
+                    (out.geom_w as f32 / s).round() as u32
+                };
                 let h = if height > 0 { height } else { config::BAR_H };
                 if w == 0 || h == 0 {
                     return;
