@@ -92,9 +92,8 @@ pub struct AppState {
     pub flare: Tween,
     pub panel_t: Tween,
     pub panel_closing: bool,
-    /// The dashboard's Wi-Fi and Bluetooth radio handles (M3 switches),
-    /// stepped on the frame clock.
-    pub dash_switch: [Anim; 2],
+    /// The dashboard's split-button chevrons (0 closed, 1 open).
+    pub dash_open: [Anim; 2],
 
     pub toast_out: usize,
     pub identify_until: Option<Instant>,
@@ -156,7 +155,7 @@ impl AppState {
             flare: Tween::eased(1.0, config::DUR_REVEAL, Ease::OutBack),
             panel_t: Tween::eased(1.0, config::DUR_MED, Ease::OutBack),
             panel_closing: false,
-            dash_switch: [Anim::spring(0.0, 260.0, 1.0); 2],
+            dash_open: [Anim::spring(0.0, 260.0, 1.0); 2],
             toast_out: 0,
             identify_until: None,
             icons: crate::bar::icons::IconStore::new(),
@@ -690,7 +689,7 @@ impl AppState {
             Anchor::Top | Anchor::Right | Anchor::Bottom,
             0,
             KeyboardInteractivity::OnDemand,
-            (0, 0, 0, 0),
+            dashboard_margins(zone),
         );
         out.dashboard.unmapped = true;
         out.dashboard_zone = 0;
@@ -788,7 +787,7 @@ impl AppState {
             || self.panel_t.is_active()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
-            || self.dash_switch.iter().any(|a| a.is_active())
+            || self.dash_open.iter().any(|a| a.is_active())
             || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
     }
 
@@ -856,14 +855,22 @@ impl AppState {
         if let Some(w) = self.settings_win.as_mut() {
             w.step(dt);
         }
-        // The dashboard's radio switches ease on the same frame clock; the
-        // sidebar has to be marked dirty while they move.
-        let want = [
-            if self.model.net.powered { 1.0 } else { 0.0 },
-            if self.model.bt.powered { 1.0 } else { 0.0 },
-        ];
+        // The dashboard's split-button chevrons ease on the same frame clock;
+        // the sidebar has to be marked dirty while they move.
         let mut dash_moved = false;
-        for (anim, target) in self.dash_switch.iter_mut().zip(want) {
+        let open = [
+            if self.model.dashboard.wifi_open {
+                1.0
+            } else {
+                0.0
+            },
+            if self.model.dashboard.bt_open {
+                1.0
+            } else {
+                0.0
+            },
+        ];
+        for (anim, target) in self.dash_open.iter_mut().zip(open) {
             anim.to(target);
             dash_moved |= anim.step(dt);
         }
@@ -988,6 +995,15 @@ impl AppState {
             }
             out.bar_zone = zone;
             out.bar.change = Change::Full;
+            // The dashboard's own margin makes up what the bar no longer
+            // reserves (over_windows / auto-hidden).
+            let m = dashboard_margins(zone);
+            if let Some(layer) = &out.dashboard.layer {
+                layer.set_margin(m.0, m.1, m.2, m.3);
+            }
+            if let Some(s) = &out.dashboard.surface {
+                s.commit();
+            }
         }
     }
 
@@ -1144,9 +1160,17 @@ impl AppState {
             self.model.dashboard.wifi_edit = None;
             self.model.dashboard.wifi_pass.clear();
             self.model.dashboard.wifi_since = None;
-            // Opening should not animate the radio switches from off.
-            self.dash_switch[0].set(if self.model.net.powered { 1.0 } else { 0.0 });
-            self.dash_switch[1].set(if self.model.bt.powered { 1.0 } else { 0.0 });
+            // Opening should not animate the split-button chevrons.
+            self.dash_open[0].set(if self.model.dashboard.wifi_open {
+                1.0
+            } else {
+                0.0
+            });
+            self.dash_open[1].set(if self.model.dashboard.bt_open {
+                1.0
+            } else {
+                0.0
+            });
             let connector = self
                 .outs
                 .get(out_idx)
@@ -1353,6 +1377,7 @@ impl AppState {
         }
         if edge_changed {
             self.recreate_bars(qh);
+            self.apply_dashboard_edge();
         }
         self.apply_zones();
         self.apply_motion();
@@ -1366,6 +1391,19 @@ impl AppState {
         if self.model.panel == Some(Panel::Launcher) {
             self.request_file_search();
             self.refresh_launcher_results();
+        }
+    }
+
+    /// Re-seat the dashboard against the bar after the edge changes.
+    pub fn apply_dashboard_edge(&mut self) {
+        let m = dashboard_margins(self.bar_zone());
+        for out in &mut self.outs {
+            if let Some(layer) = &out.dashboard.layer {
+                layer.set_margin(m.0, m.1, m.2, m.3);
+            }
+            if let Some(s) = &out.dashboard.surface {
+                s.commit();
+            }
         }
     }
 
@@ -1463,6 +1501,22 @@ fn panel_x(anchor: Option<f32>, sw: u32, w: u32) -> u32 {
         None => (sw as i32 - w as i32) / 2,
     };
     x.clamp(8, (sw as i32 - w as i32 - 8).max(8)) as u32
+}
+
+/// The dashboard hangs from the bar's edge: its surface starts exactly at
+/// `BAR_H` (top edge) or ends there (bottom edge), with no gap and no overlap
+/// (T27 drops the bar's flush rule across the sidebar width).
+///
+/// The compositor already offsets a top/bottom-anchored layer surface by the
+/// bar's exclusive zone, so the margin only makes up the difference when the
+/// bar reserves nothing (`over_windows`, or the bar auto-hidden). Margins are
+/// surface-local (logical) pixels; the zone is logical too.
+fn dashboard_margins(zone: i32) -> (i32, i32, i32, i32) {
+    let m = (config::BAR_H as i32 - zone.max(0)).max(0);
+    match crate::settings::edge() {
+        Edge::Top => (m, 0, 0, 0),
+        Edge::Bottom => (0, 0, m, 0),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

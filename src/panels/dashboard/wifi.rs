@@ -57,6 +57,20 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     let n = &app.model.net;
     let mut col = Column::new().gap(8).align(Align::Stretch);
 
+    // The split button carries the value; the body opens with the status.
+    let status = if !n.powered {
+        "Off".to_string()
+    } else if n.connected && n.wired {
+        format!("{} · wired", n.iface)
+    } else if n.connected {
+        format!("{} · connected", n.ssid)
+    } else if n.busy {
+        "Scanning…".to_string()
+    } else {
+        "Disconnected".to_string()
+    };
+    col = col.child(hint(&status));
+
     let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
     if n.powered {
         let mut actions = Row::new().gap(8).child(components::button(

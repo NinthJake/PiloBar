@@ -14,8 +14,11 @@ use crate::app::AppState;
 use crate::config::{self, Rgba};
 use crate::model::Target;
 use crate::ui::render::font::Family;
+use crate::ui::scene::node::ShapeNode;
 use crate::ui::scene::style::Insets;
-use crate::ui::scene::{Align, Column, Frame, Node, Place, RectNode, Row, Stack, TextNode};
+use crate::ui::scene::{
+    Align, Column, Corners, Frame, HAlign, Node, Place, RectNode, Row, Stack, TextNode,
+};
 use crate::ui::theme::{self, Layer};
 
 /// A translucent M3 state layer (for controls that sit on an unknown surface,
@@ -195,6 +198,325 @@ pub fn slider(width: u32, frac: f32, target: Target) -> Node {
     .into()
 }
 
+/// A 40 px M3 split button: the leading segment toggles, the trailing one
+/// expands. `open` is the animated chevron position (0 = closed, 1 = open).
+/// The label is the current value; it is elided, never allowed to push the
+/// trailing segment.
+#[allow(clippy::too_many_arguments)]
+pub fn split_button(
+    app: &AppState,
+    glyph: &str,
+    label: &str,
+    on: bool,
+    open: f32,
+    leading: Target,
+    trailing: Target,
+    width: u32,
+) -> Node {
+    split_button_parts(
+        &app.fonts,
+        app.input.hover.as_ref() == Some(&leading),
+        app.input.hover.as_ref() == Some(&trailing),
+        glyph,
+        label,
+        on,
+        open,
+        leading,
+        trailing,
+        width,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_button_parts(
+    fonts: &crate::ui::render::font::FontSet,
+    hov_l: bool,
+    hov_t: bool,
+    glyph: &str,
+    label: &str,
+    on: bool,
+    open: f32,
+    leading: Target,
+    trailing: Target,
+    width: u32,
+) -> Node {
+    let t = theme::t();
+    let h = 40u32;
+    let width = width.max(96);
+    let tw = 48u32.min(width.saturating_sub(32));
+    let lw = width.saturating_sub(tw);
+    let ink = if on {
+        t.on_primary
+    } else {
+        t.on_surface_variant
+    };
+
+    // The label is the current value: elide it inside the leading segment.
+    let pad = 16u32;
+    let glyph_w = fonts.measure(Family::Mono, glyph, config::FONT_SIZE, 0.0);
+    let label = fit(
+        fonts,
+        label,
+        theme::TYPE_TITLE_MEDIUM,
+        lw.saturating_sub(pad * 2 + glyph_w + 8),
+    );
+
+    let content = Row::new()
+        .gap(8)
+        .child(
+            TextNode::new(glyph)
+                .size(config::FONT_SIZE)
+                .family(Family::Mono)
+                .color(ink),
+        )
+        .child(
+            TextNode::new(label)
+                .size(theme::TYPE_TITLE_MEDIUM)
+                .tracking(theme::TRACK_TITLE)
+                .family(Family::Sans)
+                .color(ink),
+        );
+
+    let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
+    // The two hit areas exist whether or not their half is hovered.
+    stack = stack.child(Place::new(RectNode::new().size(lw, h).tag(leading)).at(0, 0));
+    stack = stack.child(Place::new(RectNode::new().size(tw, h).tag(trailing)).at(lw as i32, 0));
+    // Per-segment state layers, rounded only on the pill's outer side.
+    if hov_l {
+        stack = stack.child(
+            Place::new(
+                RectNode::new()
+                    .size(lw, h)
+                    .corners(Corners {
+                        tl: theme::SHAPE_FULL,
+                        bl: theme::SHAPE_FULL,
+                        tr: 0.0,
+                        br: 0.0,
+                    })
+                    .bg(if on {
+                        theme::state(t.on_primary, Layer::Hover, t.primary)
+                    } else {
+                        config::alpha(t.on_surface_variant, Layer::HOVER)
+                    }),
+            )
+            .at(0, 0),
+        );
+    }
+    if hov_t {
+        stack = stack.child(
+            Place::new(
+                RectNode::new()
+                    .size(tw, h)
+                    .corners(Corners {
+                        tl: 0.0,
+                        bl: 0.0,
+                        tr: theme::SHAPE_FULL,
+                        br: theme::SHAPE_FULL,
+                    })
+                    .bg(if on {
+                        theme::state(t.on_primary, Layer::Hover, t.primary)
+                    } else {
+                        config::alpha(t.on_surface_variant, Layer::HOVER)
+                    }),
+            )
+            .at(lw as i32, 0),
+        );
+    }
+    // A 1 px divider, 8 px in from each edge.
+    if lw > 0 {
+        stack = stack.child(
+            Place::new(RectNode::new().size(1, h - 16).bg(if on {
+                config::alpha(t.on_primary, 0.38)
+            } else {
+                t.outline
+            }))
+            .at(lw as i32, 8),
+        );
+    }
+    stack = stack
+        .child(Place::new(Frame::new(content).insets(Insets::xh(pad, 0)).size(lw, h)).at(0, 0));
+    stack = stack.child(
+        Place::new(chevron(open, ink)).at(lw as i32 + (tw as i32 - 14) / 2, (h as i32 - 14) / 2),
+    );
+
+    let mut f = Frame::new(stack).size(width, h).radius(theme::SHAPE_FULL);
+    if on {
+        f = f.bg(t.primary);
+    } else {
+        f = f.border(1.0, t.outline);
+    }
+    f.into()
+}
+
+/// A 48 px M3 slider row with the icon inside the track's leading inset. The
+/// icon can carry the mute action; the value sits at the trailing edge.
+#[allow(clippy::too_many_arguments)]
+pub fn slider_inset(
+    app: &AppState,
+    width: u32,
+    glyph: &str,
+    muted_glyph: &str,
+    muted: bool,
+    frac: f32,
+    track: Target,
+    icon_target: Option<Target>,
+) -> Node {
+    let hot = app.input.hover.as_ref() == Some(&track)
+        || icon_target
+            .as_ref()
+            .is_some_and(|it| app.input.hover.as_ref() == Some(it));
+    slider_inset_parts(
+        hot,
+        width,
+        glyph,
+        muted_glyph,
+        muted,
+        frac,
+        track,
+        icon_target,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_inset_parts(
+    hot: bool,
+    width: u32,
+    glyph: &str,
+    muted_glyph: &str,
+    muted: bool,
+    frac: f32,
+    track: Target,
+    icon_target: Option<Target>,
+) -> Node {
+    let t = theme::t();
+    let h = 48u32;
+    let lead = 44u32;
+    let trail = 44u32;
+    let track_w = width.saturating_sub(lead + trail).max(20);
+    let frac = frac.clamp(0.0, 1.0);
+    let active = (track_w as f32 * frac).round() as u32;
+    let thumb_x = ((track_w - 20) as f32 * frac).round() as i32;
+    let icon_ink = if muted {
+        t.error
+    } else if hot && frac > 0.0 {
+        t.primary
+    } else {
+        t.on_surface_variant
+    };
+
+    let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
+    if let Some(it) = icon_target {
+        stack = stack.child(Place::new(RectNode::new().size(32, 32).tag(it)).at(4, 8));
+    }
+    stack = stack.child(
+        Place::new(
+            TextNode::new(if muted { muted_glyph } else { glyph })
+                .size(config::FONT_SIZE)
+                .family(Family::Mono)
+                .color(icon_ink)
+                .width(24)
+                .halign(HAlign::Center),
+        )
+        .at(8, 12),
+    );
+    // The track and its hit area (the drag maps x over this rect).
+    stack = stack.child(Place::new(RectNode::new().size(track_w, h).tag(track)).at(lead as i32, 0));
+    stack = stack.child(
+        Place::new(
+            RectNode::new()
+                .size(track_w, 4)
+                .radius(theme::SHAPE_FULL)
+                .bg(t.surface_container_highest),
+        )
+        .at(lead as i32, 22),
+    );
+    stack = stack.child(
+        Place::new(
+            RectNode::new()
+                .size(active, 4)
+                .radius(theme::SHAPE_FULL)
+                .bg(t.primary),
+        )
+        .at(lead as i32, 22),
+    );
+    stack = stack.child(
+        Place::new(
+            Frame::new(
+                RectNode::new()
+                    .size(16, 16)
+                    .radius(theme::SHAPE_FULL)
+                    .bg(t.primary),
+            )
+            .pad(2)
+            .radius(theme::SHAPE_FULL)
+            .bg(t.surface),
+        )
+        .at(lead as i32 + thumb_x, 14),
+    );
+    stack = stack.child(
+        Place::new(
+            TextNode::new(format!(
+                "{}%",
+                (frac * 100.0).round().clamp(0.0, 100.0) as u32
+            ))
+            .size(theme::TYPE_LABEL_SMALL)
+            .family(Family::Mono)
+            .color(t.on_surface_variant)
+            .width(44)
+            .halign(HAlign::Right),
+        )
+        .at((width.saturating_sub(trail)) as i32, 0),
+    );
+
+    Frame::new(stack).size(width, h).into()
+}
+
+/// A down chevron that rotates 180 degrees as `open` goes 0 -> 1, drawn as two
+/// thin arms so it can turn on the frame clock (text cannot rotate).
+fn chevron(open: f32, color: Rgba) -> Node {
+    let w = 12.0f32;
+    let h = 7.0f32;
+    let thick = 1.8f32;
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let angle = std::f32::consts::PI * open.clamp(0.0, 1.0);
+    let (sin, cos) = angle.sin_cos();
+    let rot = |x: f32, y: f32| {
+        let (dx, dy) = (x - cx, y - cy);
+        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+    };
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(8);
+    for ax in [0.0f32, w] {
+        let (dx, dy) = (cx - ax, h);
+        let len = (dx * dx + dy * dy).sqrt().max(0.001);
+        let (nx, ny) = (-dy / len * thick / 2.0, dx / len * thick / 2.0);
+        pts.push(rot(ax + nx, ny));
+        pts.push(rot(cx + nx, h + ny));
+        pts.push(rot(cx - nx, h - ny));
+        pts.push(rot(ax - nx, -ny));
+    }
+    let min_x = pts.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+    let min_y = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+    let max_x = pts.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+    let max_y = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+    let (bw, bh) = (max_x - min_x, max_y - min_y);
+    let tx = (14.0 - bw) / 2.0 - min_x;
+    let ty = (14.0 - bh) / 2.0 - min_y;
+    let pts: Vec<(f32, f32)> = pts.into_iter().map(|(x, y)| (x + tx, y + ty)).collect();
+    ShapeNode::new(pts, 14, 14, color).into()
+}
+
+/// Fit `text` to `max_w` at `size`, cutting with a trailing ellipsis.
+fn fit(fonts: &crate::ui::render::font::FontSet, text: &str, size: f32, max_w: u32) -> String {
+    if fonts.measure(Family::Sans, text, size, 0.0) <= max_w {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    while !out.is_empty() && fonts.measure(Family::Sans, &format!("{out}…"), size, 0.0) > max_w {
+        out.pop();
+    }
+    format!("{out}…")
+}
+
 /// A 52 px list row: leading art, title over supporting text, trailing art.
 pub fn list_item(
     app: &AppState,
@@ -347,6 +669,70 @@ mod tests {
             }
         }
         panic!("no test font available");
+    }
+
+    fn rect_tagged(items: &[Item], t: &Target) -> Option<crate::ui::render::fb::Rect> {
+        items.iter().find_map(|i| match i {
+            Item::Rect {
+                rect, tag: Some(x), ..
+            } if x == t => Some(*rect),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn split_button_halves_split_the_pill_and_keep_their_own_targets() {
+        let fonts = FontSet::new(painter(), painter());
+        let node = split_button_parts(
+            &fonts,
+            false,
+            false,
+            crate::config::glyph::WIFI,
+            "HomeNet",
+            true,
+            0.0,
+            Target::DashWifiRadio,
+            Target::DashWifi,
+            182,
+        );
+        let items = layout_at(&node, 182, 40, &fonts);
+        let lead = rect_tagged(&items, &Target::DashWifiRadio).expect("leading segment");
+        let trail = rect_tagged(&items, &Target::DashWifi).expect("trailing segment");
+        assert_eq!((lead.x, lead.y, lead.w, lead.h), (0, 0, 134, 40));
+        assert_eq!((trail.x, trail.y, trail.w, trail.h), (134, 0, 48, 40));
+        assert_eq!(lead.right(), trail.x, "the halves meet once, no overlap");
+    }
+
+    #[test]
+    fn a_slider_icon_and_its_track_never_overlap() {
+        let fonts = FontSet::new(painter(), painter());
+        let node = slider_inset_parts(
+            false,
+            348,
+            crate::config::glyph::VOLUME,
+            crate::config::glyph::VOLUME_MUTE,
+            false,
+            0.0,
+            Target::VolSlider,
+            Some(Target::VolMute),
+        );
+        let items = layout_at(&node, 348, 48, &fonts);
+        let icon = rect_tagged(&items, &Target::VolMute).expect("icon hit");
+        let track = rect_tagged(&items, &Target::VolSlider).expect("track hit");
+        assert!(
+            icon.right() <= track.x,
+            "the icon ends before the track starts"
+        );
+        assert_eq!((track.x, track.w), (44, 260));
+        // At 0 % the thumb still starts at the track, right of the icon.
+        let thumb = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Rect { rect, .. } if rect.w == 20 && rect.h == 20 => Some(*rect),
+                _ => None,
+            })
+            .expect("thumb");
+        assert!(thumb.x >= track.x);
     }
 
     /// A fixed-height builder (one that passes width 0 to `Frame::size`) must
