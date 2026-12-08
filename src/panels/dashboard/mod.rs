@@ -39,8 +39,6 @@ const SPLIT_H: u32 = 40;
 const GROUP_HEAD_H: u32 = 48;
 /// The expanded body's horizontal inset.
 const BODY_PAD: u32 = 12;
-/// The sliders' one-row group.
-const SLIDER_ROW_H: u32 = 48;
 /// One notification row (an M3 list item).
 const NOTIF_ROW_H: u32 = 48;
 const NOTIF_GAP: u32 = 4;
@@ -101,10 +99,37 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
             bt::build(app, inner.saturating_sub(BODY_PAD * 2)),
         ));
     }
-    sections = sections
-        .child(brightness_group(app, inner))
-        .child(volume_group(app, inner))
-        .child(mic_group(app, inner));
+    if app.model.brightness.available {
+        sections = sections.child(slider_pill_row(app, inner, 0));
+    } else {
+        let b = &app.model.brightness;
+        let hint = if b.hint.is_empty() {
+            "Brightness control is not available"
+        } else {
+            b.hint.as_str()
+        };
+        sections = sections.child(unavailable_row(
+            app,
+            inner,
+            0,
+            glyph::MONITOR,
+            "Brightness",
+            hint,
+        ));
+    }
+    sections = sections.child(slider_pill_row(app, inner, 1));
+    if app.model.audio.mic_available {
+        sections = sections.child(slider_pill_row(app, inner, 2));
+    } else {
+        sections = sections.child(unavailable_row(
+            app,
+            inner,
+            2,
+            glyph::MIC,
+            "Microphone",
+            "No microphone (PipeWire/pactl)",
+        ));
+    }
     let sections: Node = sections.into();
     let sections_h = sections.measure(&ctx).h;
 
@@ -372,90 +397,170 @@ fn body_group(inner: u32, body: Node) -> Node {
         .into()
 }
 
-/// A one-row slider group: the icon lives inside the track's leading inset.
-fn slider_group(inner: u32, body: Node) -> Node {
-    Frame::new(body)
-        .insets(Insets::xh(BODY_PAD, 0))
-        .size(inner, SLIDER_ROW_H)
-        .radius(theme::SHAPE_LG)
-        .bg(theme::t().surface_container_high)
-        .into()
+/// The sidebar sliders, in visual and focus order: brightness, volume,
+/// microphone. One range struct keeps the keyboard and the drag on the same
+/// semantics (volume may exceed 100 %; the fill clamps at 100 %).
+#[derive(Clone, Copy, Debug)]
+pub struct SliderRange {
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
 }
 
-fn brightness_group(app: &AppState, inner: u32) -> Node {
-    let tk = theme::t();
-    let b = &app.model.brightness;
-    if !b.available {
-        let hint = if b.hint.is_empty() {
-            "Brightness control is not available".to_string()
-        } else {
-            b.hint.clone()
-        };
-        let head = plain_head(
-            app,
-            inner,
+pub const SLIDER_RANGES: [SliderRange; 3] = [
+    SliderRange {
+        min: 0.0,
+        max: 1.0,
+        step: 0.02,
+    },
+    SliderRange {
+        min: 0.0,
+        max: 1.5,
+        step: 0.02,
+    },
+    SliderRange {
+        min: 0.0,
+        max: 1.0,
+        step: 0.02,
+    },
+];
+
+pub fn slider_value(app: &AppState, i: usize) -> f32 {
+    match i {
+        0 => app.model.brightness.percent as f32 / 100.0,
+        1 => app.model.audio.volume,
+        2 => app.model.audio.mic_volume,
+        _ => 0.0,
+    }
+}
+
+/// Write one slider's value through the same service path the drag uses.
+pub fn set_slider_value(app: &mut AppState, i: usize, v: f32) {
+    let r = SLIDER_RANGES[i.min(2)];
+    let v = v.clamp(r.min, r.max);
+    match i {
+        0 => {
+            let p = (v * 100.0).round().clamp(0.0, 100.0) as u32;
+            app.model.brightness.percent = p;
+            crate::services::brightness_set(&app.services, p, false);
+        }
+        1 => {
+            app.model.audio.volume = v;
+            crate::services::request_volume(v, &app.services);
+        }
+        2 => {
+            app.model.audio.mic_volume = v;
+            crate::services::request_mic_volume(v, &app.services);
+        }
+        _ => {}
+    }
+}
+
+/// One slider pill (`i` in `SLIDER_RANGES` order).
+fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
+    let value = slider_value(app, i);
+    let percent = (value * 100.0).round().clamp(0.0, 999.0) as u32;
+    let (glyph, muted_glyph, label, icon_target, track, muted) = match i {
+        0 => (
             glyph::MONITOR,
-            tk.on_surface_variant,
+            glyph::MONITOR,
             "Brightness",
-            &hint,
             None,
-        );
-        return group(inner, head, None);
-    }
-    let body = components::slider_inset(
-        app,
-        inner.saturating_sub(BODY_PAD * 2),
-        glyph::MONITOR,
-        glyph::MONITOR,
-        false,
-        b.percent as f32 / 100.0,
-        Target::DashBright,
-        None,
-    );
-    slider_group(inner, body)
-}
-
-fn volume_group(app: &AppState, inner: u32) -> Node {
-    let a = &app.model.audio;
-    let body = components::slider_inset(
-        app,
-        inner.saturating_sub(BODY_PAD * 2),
-        glyph::VOLUME,
-        glyph::VOLUME_MUTE,
-        a.muted,
-        a.volume,
-        Target::VolSlider,
-        Some(Target::VolMute),
-    );
-    slider_group(inner, body)
-}
-
-fn mic_group(app: &AppState, inner: u32) -> Node {
-    let tk = theme::t();
-    let a = &app.model.audio;
-    if !a.mic_available {
-        let head = plain_head(
-            app,
-            inner,
+            Target::DashBright,
+            false,
+        ),
+        1 => (
+            glyph::VOLUME,
+            glyph::VOLUME_MUTE,
+            "Volume",
+            Some(Target::VolMute),
+            Target::VolSlider,
+            app.model.audio.muted,
+        ),
+        _ => (
             glyph::MIC,
-            tk.on_surface_variant,
+            glyph::VOLUME_MUTE,
             "Microphone",
-            "No microphone (PipeWire/pactl)",
-            None,
-        );
-        return group(inner, head, None);
-    }
-    let body = components::slider_inset(
-        app,
-        inner.saturating_sub(BODY_PAD * 2),
-        glyph::MIC,
-        glyph::VOLUME_MUTE,
-        a.mic_muted,
-        a.mic_volume,
-        Target::MicSlider,
-        Some(Target::MicMute),
+            Some(Target::MicMute),
+            Target::MicSlider,
+            app.model.audio.mic_muted,
+        ),
+    };
+    let hover = |t: &Target| app.input.hover.as_ref() == Some(t);
+    let action = Target::DashSliderAction(i);
+    let hover_icon = icon_target.as_ref().is_some_and(|t| hover(t));
+    let hover_action = hover(&action);
+    components::slider_pill(
+        &app.fonts,
+        components::SliderPill {
+            width: inner,
+            glyph: if muted { muted_glyph } else { glyph },
+            label,
+            percent,
+            frac: app.dash_slider[i].value(),
+            muted,
+            focused: app.model.dashboard.slider_focus == Some(i),
+            icon_target,
+            track,
+            action: Some(action),
+            hover_icon,
+            hover_action,
+        },
+    )
+}
+
+/// A 32 px `>` button with its own hover layer.
+fn more_button(app: &AppState, target: Target) -> Node {
+    let tk = theme::t();
+    let hov = app.input.hover.as_ref() == Some(&target);
+    let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
+    stack = stack.child(
+        crate::ui::scene::RectNode::new()
+            .size(32, 32)
+            .tag(target.clone()),
     );
-    slider_group(inner, body)
+    if hov {
+        stack = stack.child(
+            crate::ui::scene::RectNode::new()
+                .size(32, 32)
+                .radius(theme::SHAPE_FULL)
+                .bg(config::alpha(tk.on_surface_variant, 0.08)),
+        );
+    }
+    stack = stack.child(
+        TextNode::new(glyph::RIGHT)
+            .size(config::FONT_CAPTION)
+            .family(Family::Mono)
+            .color(if hov {
+                tk.primary
+            } else {
+                tk.on_surface_variant
+            }),
+    );
+    stack.into()
+}
+
+/// An unavailable brightness/microphone keeps its row, without a pill but
+/// still with its `>` (the Settings Displays page, or the sound panel).
+fn unavailable_row(
+    app: &AppState,
+    inner: u32,
+    i: usize,
+    icon: &str,
+    title: &str,
+    hint: &str,
+) -> Node {
+    let tk = theme::t();
+    let head = plain_head(
+        app,
+        inner,
+        icon,
+        tk.on_surface_variant,
+        title,
+        hint,
+        Some(more_button(app, Target::DashSliderAction(i))),
+    );
+    group(inner, head, None)
 }
 
 /// A dashboard list row at the dense height, with hover from the input.

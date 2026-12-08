@@ -359,6 +359,13 @@ impl SettingsWindow {
         }
     }
 
+    /// Show the window on a page, selected before the first layout so the
+    /// drawer is already aligned to it (the dashboard's brightness action).
+    pub fn show_page(&mut self, page: usize) {
+        self.category = page.min(CATEGORIES.len() - 1);
+        self.show();
+    }
+
     /// Advance the switch and slider springs. Returns whether anything is
     /// still moving; the caller marks the window dirty from there.
     pub fn step(&mut self, dt: f32) {

@@ -526,6 +526,34 @@ fn _assert_fd<T: AsRawFd>() {}
 mod scale_tests {
     use super::Surf;
 
+    /// The dashboard layer's open -> Escape close -> reopen cycle: closing
+    /// attaches nothing and forgets the Configure, so a reopen has to ask for
+    /// a fresh one before it can draw again.
+    #[test]
+    fn a_closed_layer_asks_for_a_configure_again_when_reopened() {
+        use crate::app::Change;
+        let mut s = Surf::default();
+        s.scale = 2.0;
+        s.resized(404, 688);
+        assert_eq!(s.conf, Some((404, 688)));
+        assert_eq!(s.conf_px, Some((808, 1376)));
+        assert!(!s.unmapped);
+        s.unmap(); // Escape closes the sidebar
+        assert!(s.unmapped);
+        assert_eq!(s.conf, None);
+        assert_eq!(s.conf_px, None);
+        assert!(
+            s.request_map(),
+            "a reopen must ask the compositor for a Configure"
+        );
+        assert!(!s.unmapped);
+        assert!(s.conf.is_none());
+        s.resized(404, 688); // the compositor's Configure arrives
+        assert_eq!(s.conf, Some((404, 688)));
+        assert_eq!(s.conf_px, Some((808, 1376)));
+        assert_eq!(s.change, Change::Full, "the reopened layer draws");
+    }
+
     /// The invariant the 2x bug broke: a Configure is logical, the buffer is
     /// logical x output scale, so the compositor maps it back one-to-one.
     #[test]
