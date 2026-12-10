@@ -62,6 +62,11 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   move `wall_scroll`, a tween that drives the carousel; pictures pan inside
   their skewed masks for parallax. Only the nearest
   thumbnails are kept in memory (`~/.cache/pilo/thumbs` holds the rest).
+  `panels::wallpaper::layout` sizes the card from the output's **logical**
+  size (80%, never more) and shrinks the 0.68-of-the-card stage to the band
+  between the header and the name/footer rows, so a small logical screen (a
+  5K panel at scale 4 is 1280x720; a 1280x720 one at scale 2 is 640x360)
+  still holds the whole card. A floor on the sizing size would overflow it.
 - A wallpaper change decodes **one** picture, not two: `WallOut::shown_px`
   keeps what is on screen (one full-size buffer per output) and the fade
   blends from it. The crossfade is painted by the `pilo-blend` thread

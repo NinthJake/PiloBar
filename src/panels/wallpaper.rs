@@ -122,20 +122,114 @@ fn tagged(item: &Item) -> Option<(Rect, &Target)> {
     }
 }
 
+/// The card and the carousel stage for an output of `sw` x `sh` logical
+/// pixels. The card is 80% of the screen, never more: a small logical screen
+/// (a 5K panel at scale 4 is 1280x720; a 1280x720 one at scale 2 is 640x360)
+/// must hold the whole picker instead of a card that runs off the bottom.
+/// The stage is 68% of the card's height, shrunk to the band between the
+/// header and the name/footer rows when the screen leaves less room than that,
+/// so the carousel look is unchanged wherever it already fitted.
+pub struct Picker {
+    pub sw: u32,
+    pub sh: u32,
+    pub card: Rect,
+    pub pad: u32,
+    pub inner: Rect,
+    pub cx: f32,
+    /// Vertical centre of the stage (not of the card: the stage shrinks
+    /// towards the middle of its band).
+    pub cy: f32,
+    pub base_h: f32,
+    pub base_w: f32,
+    pub base_skew: f32,
+    pub step: f32,
+}
+
+/// The header's two text rows end at `card.y + 74`; the stage starts below.
+const STAGE_TOP: f32 = 80.0;
+/// The name line hangs 20 px under the stage and is 22 px tall, above the
+/// 64 px footer row: keep 92 px of card free under the stage.
+const STAGE_BOTTOM: f32 = 92.0;
+
+impl Picker {
+    /// Height, width and skew of the carousel card `d` slots from the
+    /// selected one. The floors scale with the stage: an absolute one would
+    /// make the far cards bigger than the near ones on a small screen.
+    pub fn size_at(&self, d: f32) -> (u32, u32, i32) {
+        let a = d.abs();
+        let scale = (1.0 - 0.23 * a).clamp(0.30, 1.0);
+        let h = (self.base_h * scale)
+            .round()
+            .max(self.base_h * 0.18)
+            .max(16.0) as u32;
+        let w = (self.base_w * scale)
+            .round()
+            .max(self.base_w * 0.30)
+            .max(12.0) as u32;
+        let skew = (self.base_skew * scale).round().max(1.0) as i32;
+        (h, w, skew)
+    }
+
+    /// The selected picture's filename, under the stage.
+    pub fn name_y(&self) -> u32 {
+        (self.cy + self.base_h / 2.0 + 20.0) as u32
+    }
+
+    /// The auto/interval/shuffle row, in the card's last 64 px.
+    pub fn footer_y(&self) -> u32 {
+        self.card.bottom().saturating_sub(64)
+    }
+}
+
+pub fn layout(sw: u32, sh: u32) -> Picker {
+    // An output that has not been configured yet reports 0: keep the numbers
+    // sane without growing past any real screen.
+    let (sw, sh) = (sw.max(320), sh.max(240));
+    let card_w = ((sw as f32 * 0.80).round() as u32).min(sw);
+    let card_h = ((sh as f32 * 0.80).round() as u32).min(sh);
+    let card = Rect::new((sw - card_w) / 2, (sh - card_h) / 2, card_w, card_h);
+    let pad = (card_w as f32 * 0.025).max(24.0) as u32;
+    let inner = Rect::new(
+        card.x + pad,
+        card.y,
+        card.w.saturating_sub(pad * 2),
+        card.h,
+    );
+
+    let top = card.y as f32 + STAGE_TOP;
+    let bottom = card.bottom() as f32 - STAGE_BOTTOM;
+    let room = (bottom - top).max(0.0);
+    let natural = card_h as f32 * 0.68;
+    let base_h = natural.min(room);
+    let cy = if room >= natural {
+        card.y as f32 + card_h as f32 * 0.5
+    } else {
+        (top + bottom) / 2.0
+    };
+    let base_w = base_h * 0.60;
+    Picker {
+        sw,
+        sh,
+        card,
+        pad,
+        inner,
+        cx: card.x as f32 + card_w as f32 / 2.0,
+        cy,
+        base_h,
+        base_w,
+        base_skew: base_h * 0.10,
+        step: base_w * 0.78,
+    }
+}
+
 pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let out = app.outs.get(out_idx)?;
-    let (sw, sh) = (out.screen_w.max(640), out.screen_h.max(480));
+    let p = layout(out.screen_w, out.screen_h);
+    let (sw, sh) = (p.sw, p.sh);
     let tk = theme::t();
-    let card_w = (sw as f32 * 0.80).round() as u32;
-    let card_h = (sh as f32 * 0.80).round() as u32;
-    let card = Rect::new(
-        sw.saturating_sub(card_w) / 2,
-        sh.saturating_sub(card_h) / 2,
-        card_w,
-        card_h,
-    );
-    let pad = (card_w as f32 * 0.025).max(24.0) as u32;
-    let inner = Rect::new(card.x + pad, card.y, card.w.saturating_sub(pad * 2), card.h);
+    let card = p.card;
+    let pad = p.pad;
+    let inner = p.inner;
 
     let mut items: Vec<Item> = Vec::new();
     // Backdrop: clicking outside the card closes the picker.
@@ -233,14 +327,10 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
 
     // ---------------------------------------------------------- carousel --
     let scroll = app.wall_scroll.value();
-    let cx = card.x as f32 + card.w as f32 / 2.0;
-    let cy = card.y as f32 + card.h as f32 * 0.50;
     // Tall, slim, slightly slanted panels: the wallpaper fills the height
     // and the mask cuts its sides.
-    let base_h = card.h as f32 * 0.68;
-    let base_w = base_h * 0.60;
-    let base_skew = base_h * 0.10;
-    let step = base_w * 0.78;
+    let (cx, cy) = (p.cx, p.cy);
+    let step = p.step;
     let base = scroll.round() as isize;
     let mut slots: Vec<(f32, usize)> = Vec::new();
     for j in -3..=3 {
@@ -258,10 +348,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             continue;
         };
         let a = d.abs();
-        let scale = (1.0 - 0.23 * a).clamp(0.30, 1.0);
-        let h = (base_h * scale).round().max(80.0) as u32;
-        let w = (base_w * scale).round().max(40.0) as u32;
-        let skew = (base_skew * scale).round().max(1.0) as i32;
+        let (h, w, skew) = p.size_at(d);
         let bbox_w = w + skew as u32;
         let centre = cx + offset(d, step);
         let x = (centre - bbox_w as f32 / 2.0).round() as i32;
@@ -327,7 +414,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         .get(sel)
         .map(|p| file_name(p))
         .unwrap_or_default();
-    let name_y = (cy + base_h / 2.0 + 20.0) as u32;
+    let name_y = p.name_y();
     put_text(
         &mut items,
         app,
@@ -403,7 +490,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                 .family(Family::Sans)
                 .color(tk.on_surface_variant)
         });
-    let footer_y = card.bottom().saturating_sub(64);
+    let footer_y = p.footer_y();
     let row: Node = row.into();
     items.extend(scene::layout(
         &row,
@@ -492,28 +579,20 @@ mod tests {
 
     #[test]
     fn opacity_falls_off_from_the_centre_to_the_window_edge() {
-        let card = Rect::new(256, 144, 2048, 1152);
-        let cx = card.x as f32 + card.w as f32 / 2.0;
-        let cy = card.y as f32 + card.h as f32 / 2.0;
-        let base_h = card.h as f32 * 0.68;
-        let base_w = base_h * 0.6;
-        let base_skew = base_h * 0.10;
-        let step = base_w * 0.78;
+        let p = layout(2560, 1440);
+        assert_eq!(p.card, Rect::new(256, 144, 2048, 1152));
         let fade_at = |d: f32| {
             let a = d.abs();
-            let scale = (1.0 - 0.23 * a).clamp(0.30, 1.0);
-            let h = (base_h * scale).round().max(80.0) as u32;
-            let w = (base_w * scale).round().max(40.0) as u32;
-            let skew = (base_skew * scale).round().max(1.0) as i32;
+            let (h, w, skew) = p.size_at(d);
             let bbox_w = w + skew as u32;
-            let x = (cx + offset(d, step) - bbox_w as f32 / 2.0).round() as i32;
-            let y = (cy - h as f32 / 2.0).round() as i32;
+            let x = (p.cx + offset(d, p.step) - bbox_w as f32 / 2.0).round() as i32;
+            let y = (p.cy - h as f32 / 2.0).round() as i32;
             let bbox = Rect::new(x as u32, y as u32, bbox_w, h);
             assert!(
-                bbox.x >= card.x && bbox.right() <= card.right(),
+                bbox.x >= p.card.x && bbox.right() <= p.card.right(),
                 "the card at d = {d} is fully inside the window"
             );
-            (1.0 - 0.28 * a).clamp(0.0, 1.0) * side_fade(bbox, card)
+            (1.0 - 0.28 * a).clamp(0.0, 1.0) * side_fade(bbox, p.card)
         };
         assert!(fade_at(0.0) > 0.99, "the selected card is opaque");
         assert!(
@@ -534,5 +613,77 @@ mod tests {
             *vals.last().unwrap() < 0.1,
             "the outermost card is nearly gone at the edge"
         );
+    }
+
+    #[test]
+    fn the_card_and_its_stage_fit_the_logical_screen() {
+        // A 5K panel at scale 4 and a 1280x720 one at scale 2 both report a
+        // 1280x720 logical output; a 1280x720 panel at scale 2 is 640x360.
+        for (sw, sh) in [
+            (1280, 720),
+            (2560, 1440),
+            (640, 360),
+            (1024, 600),
+            (800, 480),
+            (640, 480),
+        ] {
+            let p = layout(sw, sh);
+            assert!(
+                p.card.x + p.card.w <= sw && p.card.y + p.card.h <= sh,
+                "the card fits {sw}x{sh}: {:?}",
+                p.card
+            );
+            // The header's two rows, then the stage, then its name line, then
+            // the footer: nothing spills out of the card.
+            assert!(
+                p.cy - p.base_h / 2.0 >= p.card.y as f32 + 74.0,
+                "the stage starts below the header at {sw}x{sh}"
+            );
+            assert!(
+                p.name_y() + 22 <= p.card.bottom(),
+                "the filename stays inside the card at {sw}x{sh}"
+            );
+            assert!(
+                p.footer_y() + 40 <= p.card.bottom(),
+                "the footer stays inside the card at {sw}x{sh}"
+            );
+            // The selected picture and its two neighbours are what the card
+            // must show; farther ones are dropped when they no longer fit.
+            for d in [-1.0, 0.0, 1.0] {
+                let (h, w, skew) = p.size_at(d);
+                let bbox_w = w + skew as u32;
+                let x = (p.cx + offset(d, p.step) - bbox_w as f32 / 2.0).round() as i32;
+                let y = (p.cy - h as f32 / 2.0).round() as i32;
+                assert!(x >= p.card.x as i32, "card {d} starts inside at {sw}x{sh}");
+                assert!(
+                    x + bbox_w as i32 <= p.card.right() as i32,
+                    "card {d} ends inside at {sw}x{sh}"
+                );
+                assert!(
+                    y >= p.card.y as i32 && y + h as i32 <= p.card.bottom() as i32,
+                    "card {d} stays in the card vertically at {sw}x{sh}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_normal_screen_keeps_the_unchanged_stage() {
+        // 1280x720 and up already had room for the 0.68 stage: the carousel
+        // must look exactly as it did.
+        for (sw, sh) in [(1280, 720), (2560, 1440), (5120, 2880)] {
+            let p = layout(sw, sh);
+            assert!(
+                (p.base_h - p.card.h as f32 * 0.68).abs() < 1e-3,
+                "the stage keeps its 68% of the card at {sw}x{sh}"
+            );
+            assert!(
+                (p.cy - (p.card.y as f32 + p.card.h as f32 * 0.5)).abs() < 1e-3,
+                "the stage stays centred on the card at {sw}x{sh}"
+            );
+            // The 1x floors only guard a tiny stage: a normal one is bigger.
+            let (h, _, _) = p.size_at(3.0);
+            assert!(h > 80, "the far card keeps its scaled size at {sw}x{sh}");
+        }
     }
 }
