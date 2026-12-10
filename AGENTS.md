@@ -263,6 +263,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `CWindow::hidden` is only set for real hidden windows. On-screen is
   `Client::shown_on` against the monitor's `activeWorkspace`/`specialWorkspace`
   from `monitors -j`.
+- **`clients -j` gives a client's monitor as a number, not a name.** `query()`
+  resolves it through the monitor list (`monitor_name`) into `Client.monitor`,
+  the exact name the workspace switcher compares; `Client.monitor_id` keeps
+  the number for `fullscreen_on`.
 - **Hyprland warns about transient monitor overlaps.** Applying two positions
   that cross each other can emit a delayed "monitor layout is set up
   incorrectly" notification even when the final layout is valid. Move each

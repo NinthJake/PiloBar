@@ -110,6 +110,16 @@ pub struct Monitor {
     pub modes: Vec<String>,
 }
 
+/// The name of the monitor with `id`, as Hyprland's workspaces name it. A
+/// client reports its monitor as a number, so this is how a window's row gets
+/// the same name the workspace switcher compares.
+pub fn monitor_name(monitors: &[Monitor], id: i64) -> &str {
+    monitors
+        .iter()
+        .find(|m| m.id == id)
+        .map_or("", |m| m.name.as_str())
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompState {
     pub workspaces: Vec<Workspace>,
@@ -371,14 +381,21 @@ fn query(state: &Arc<Mutex<CompState>>) {
 
     if let Some(Value::Array(cs)) = clients {
         for c in cs {
+            let monitor_id = c["monitor"].as_i64().unwrap_or(-1);
+            // Hyprland reports a client's monitor as an id; keep a string
+            // too, in case an older compositor reports the name directly.
+            let monitor = c["monitor"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| monitor_name(&next.monitors, monitor_id).to_string());
             next.clients.push(Client {
                 address: c["address"].as_str().unwrap_or("").to_string(),
                 class: c["class"].as_str().unwrap_or("").to_string(),
                 title: c["title"].as_str().unwrap_or("").to_string(),
                 workspace: c["workspace"]["id"].as_i64().unwrap_or(0) as i32,
                 workspace_name: c["workspace"]["name"].as_str().unwrap_or("").to_string(),
-                monitor: c["monitor"].as_str().unwrap_or("").to_string(),
-                monitor_id: c["monitor"].as_i64().unwrap_or(-1),
+                monitor,
+                monitor_id,
                 mapped: c["mapped"].as_bool().unwrap_or(true),
                 hidden: c["hidden"].as_bool().unwrap_or(false),
                 floating: c["floating"].as_bool().unwrap_or(false),
@@ -578,5 +595,13 @@ mod tests {
             s.fullscreen_on("DP-2"),
             "the default special workspace is shown"
         );
+    }
+
+    #[test]
+    fn a_clients_monitor_id_resolves_to_the_monitors_name() {
+        let s = state();
+        assert_eq!(monitor_name(&s.monitors, 0), "DP-1");
+        assert_eq!(monitor_name(&s.monitors, 2), "DP-2");
+        assert_eq!(monitor_name(&s.monitors, 99), "", "unknown id, no name");
     }
 }
