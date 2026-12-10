@@ -147,9 +147,10 @@ pub struct Picker {
 
 /// The header's two text rows end at `card.y + 74`; the stage starts below.
 const STAGE_TOP: f32 = 80.0;
-/// The name line hangs 20 px under the stage and is 22 px tall, above the
-/// 64 px footer row: keep 92 px of card free under the stage.
-const STAGE_BOTTOM: f32 = 92.0;
+/// The name line hangs 20 px under the stage and is 22 px tall; under it the
+/// card's last 64 px hold the footer pills. The stage stops above all of
+/// that, so the filename's box never reaches into the footer row.
+const STAGE_BOTTOM: f32 = 20.0 + 22.0 + 64.0;
 
 impl Picker {
     /// Height, width and skew of the carousel card `d` slots from the
@@ -170,9 +171,13 @@ impl Picker {
         (h, w, skew)
     }
 
-    /// The selected picture's filename, under the stage.
+    /// The selected picture's filename, under the stage. Where the natural
+    /// stage still reaches into the footer (a logical height under ~828) the
+    /// name is lifted to end on the footer's top edge; everywhere else it
+    /// keeps the plain 20 px offset.
     pub fn name_y(&self) -> u32 {
-        (self.cy + self.base_h / 2.0 + 20.0) as u32
+        let under_stage = (self.cy + self.base_h / 2.0 + 20.0) as u32;
+        under_stage.min(self.footer_y().saturating_sub(22))
     }
 
     /// The auto/interval/shuffle row, in the card's last 64 px.
@@ -626,6 +631,11 @@ mod tests {
             (1024, 600),
             (800, 480),
             (640, 480),
+            // Natural stages that still reach the footer row.
+            (1280, 750),
+            (1280, 800),
+            (1366, 768),
+            (1280, 828),
         ] {
             let p = layout(sw, sh);
             assert!(
@@ -647,6 +657,27 @@ mod tests {
                 p.footer_y() + 40 <= p.card.bottom(),
                 "the footer stays inside the card at {sw}x{sh}"
             );
+            assert!(
+                p.name_y() + 22 <= p.footer_y(),
+                "the filename's box clears the pills at {sw}x{sh}"
+            );
+            assert!(
+                p.name_y() as f32 >= p.cy + p.base_h / 2.0,
+                "the filename never covers the picture at {sw}x{sh}"
+            );
+            match (sw, sh) {
+                // The reported band: 750 keeps the natural stage, 640x360 is
+                // clamped; both end the name on the footer's top edge.
+                (1280, 750) => {
+                    assert_eq!(p.card, Rect::new(128, 75, 1024, 600));
+                    assert_eq!((p.name_y(), p.footer_y()), (589, 611));
+                }
+                (640, 360) => {
+                    assert_eq!(p.card, Rect::new(64, 36, 512, 288));
+                    assert_eq!((p.name_y(), p.footer_y()), (238, 260));
+                }
+                _ => {}
+            }
             // The selected picture and its two neighbours are what the card
             // must show; farther ones are dropped when they no longer fit.
             for d in [-1.0, 0.0, 1.0] {
@@ -669,9 +700,10 @@ mod tests {
 
     #[test]
     fn a_normal_screen_keeps_the_unchanged_stage() {
-        // 1280x720 and up already had room for the 0.68 stage: the carousel
-        // must look exactly as it did.
-        for (sw, sh) in [(1280, 720), (2560, 1440), (5120, 2880)] {
+        // The stage keeps its natural 68% wherever the band under the header
+        // still holds the name and footer rows (1440p and up); 1280x720 is
+        // 6 px short of that and is covered by the fit test as a clamped one.
+        for (sw, sh) in [(2560, 1440), (5120, 2880), (1920, 1080)] {
             let p = layout(sw, sh);
             assert!(
                 (p.base_h - p.card.h as f32 * 0.68).abs() < 1e-3,
@@ -684,6 +716,12 @@ mod tests {
             // The 1x floors only guard a tiny stage: a normal one is bigger.
             let (h, _, _) = p.size_at(3.0);
             assert!(h > 80, "the far card keeps its scaled size at {sw}x{sh}");
+            // Tall enough that the name keeps its plain 20 px under the stage.
+            assert_eq!(
+                p.name_y(),
+                (p.cy + p.base_h / 2.0 + 20.0) as u32,
+                "the filename keeps its offset at {sw}x{sh}"
+            );
         }
     }
 }
