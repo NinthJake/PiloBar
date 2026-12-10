@@ -75,10 +75,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   (`services::wallpaper::blend_into`), and `on_wall_blend` only attaches and
   commits (`Surf::commit_raw`). One frame in flight per output, one per
   `FADE_FRAME` (33 ms); the fade's last frame goes through the same path as a
-  t=256 copy. While a fullscreen client sits on an output
-  (`CompState::fullscreen_on`, `fullscreen != 0`) both the rotation and a
-  pending change are held and applied when it leaves fullscreen: the picture
-  behind it is invisible and the change is pure cost.
+  t=256 copy. While a fullscreen client is on the workspace an output shows
+  (`CompState::fullscreen_on`: mapped, not hidden, `fullscreen != 0`, and
+  `Client::shown_on` compares its workspace with the monitor's
+  `activeWorkspace`/`specialWorkspace`) both the rotation and a pending change
+  are held and applied when the client leaves fullscreen: the picture behind it
+  is invisible and the change is pure cost.
 - Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.
@@ -246,6 +248,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
 - **Hyprland dispatchers are Lua.** Use
   `hyprctl dispatch 'hl.dsp.focus({ workspace = N })'`; window focus/close use
   `hl.dsp.focus({ window = "address:0x…" })` / `hl.dsp.window.close({...})`.
+- **`hidden` is not "off screen".** Hyprland reports `mapped`, `hidden` and
+  `visible` true for a window on a background workspace, or on a special
+  workspace (`special` or `special:<name>`) the monitor is not showing;
+  `CWindow::hidden` is only set for real hidden windows. On-screen is
+  `Client::shown_on` against the monitor's `activeWorkspace`/`specialWorkspace`
+  from `monitors -j`.
 - **Hyprland warns about transient monitor overlaps.** Applying two positions
   that cross each other can emit a delayed "monitor layout is set up
   incorrectly" notification even when the final layout is valid. Move each

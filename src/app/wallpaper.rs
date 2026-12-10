@@ -475,7 +475,7 @@ impl AppState {
                 && o.shown_px.as_ref().is_some_and(|p| p.len() >= (w * h) as usize);
             o.old_px = o.shown_px.clone().filter(|_| o.need_old);
         }
-        // A fullscreen window hides the picture: hold the change, it is
+        // A visible fullscreen window hides the picture: hold the change, it is
         // applied as soon as that window leaves fullscreen (see
         // `step_wallpaper_anim`). Nothing is dropped.
         if held {
