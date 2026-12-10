@@ -250,9 +250,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `hl.dsp.focus({ window = "address:0x…" })` / `hl.dsp.window.close({...})`.
 - **`hidden` is not "off screen".** Hyprland reports `mapped`, `hidden` and
   `visible` true for a window on a background workspace, or on a special
-  workspace the monitor is not showing; `CWindow::hidden` is only set for real
-  hidden windows. On-screen is `Client::shown_on` against the monitor's
-  `activeWorkspace`/`specialWorkspace` from `monitors -j`.
+  workspace (`special` or `special:<name>`) the monitor is not showing;
+  `CWindow::hidden` is only set for real hidden windows. On-screen is
+  `Client::shown_on` against the monitor's `activeWorkspace`/`specialWorkspace`
+  from `monitors -j`.
 - **Hyprland warns about transient monitor overlaps.** Applying two positions
   that cross each other can emit a delayed "monitor layout is set up
   incorrectly" notification even when the final layout is valid. Move each

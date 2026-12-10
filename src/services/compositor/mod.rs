@@ -53,7 +53,9 @@ impl Client {
     /// background workspace, and for a special workspace the monitor is not
     /// showing, so "on screen" is a workspace question.
     pub fn shown_on(&self, m: &Monitor) -> bool {
-        if self.workspace_name.starts_with("special:") {
+        // The default special workspace is named just "special"; the others
+        // are "special:<name>" (the same test Workspace::special makes).
+        if self.workspace_name.starts_with("special") {
             return m.special_workspace == self.workspace_name;
         }
         if !self.workspace_name.is_empty() {
@@ -563,5 +565,18 @@ mod tests {
         assert!(!s.fullscreen_on("DP-2"), "the monitor shows no special");
         s.monitors[1].special_workspace = "special:minimized".into();
         assert!(s.fullscreen_on("DP-2"), "the special workspace is shown");
+    }
+
+    #[test]
+    fn a_fullscreen_client_on_the_default_special_workspace_holds_while_shown() {
+        let mut s = state();
+        s.clients[1].workspace = 0;
+        s.clients[1].workspace_name = "special".into();
+        assert!(!s.fullscreen_on("DP-2"), "the monitor shows no special");
+        s.monitors[1].special_workspace = "special".into();
+        assert!(
+            s.fullscreen_on("DP-2"),
+            "the default special workspace is shown"
+        );
     }
 }
