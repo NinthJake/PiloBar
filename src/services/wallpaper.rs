@@ -509,8 +509,11 @@ impl Blender {
         self.wake.as_raw_fd()
     }
 
-    pub fn send(&self, job: BlendJob) {
-        let _ = self.tx.send(job);
+    /// Hand a frame to the painter. Returns false when the thread is gone
+    /// (it failed to start or died), so the caller can show the picture
+    /// directly instead of waiting for a frame that will never land.
+    pub fn send(&self, job: BlendJob) -> bool {
+        self.tx.send(job).is_ok()
     }
 
     pub fn take(&self) -> Vec<BlendDone> {

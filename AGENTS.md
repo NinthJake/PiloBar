@@ -81,6 +81,15 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `activeWorkspace`/`specialWorkspace`) both the rotation and a pending change
   are held and applied when the client leaves fullscreen: the picture behind it
   is invisible and the change is pure cost.
+- A fade frame's ownership has three guards. A `wl_buffer.release` carries the
+  buffer generation it was made for (`BufKey.gen`), and only the current set
+  may free a slot; otherwise a late release after a resize frees the blend
+  thread's reserved slot. If the blend thread is missing or its send fails, the
+  change cuts straight to the picture (`cut_to_wall`) instead of waiting
+  forever. The final frame carries the picture it paints (the `shown` field of
+  `BlendInFlight`), so a change requested while it is in flight keeps
+  `shown`/`shown_px` on the picture that landed and the next change still
+  fades.
 - Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.

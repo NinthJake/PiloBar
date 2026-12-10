@@ -92,6 +92,46 @@ pub struct WallOut {
     pub size: (u32, u32),
 }
 
+/// Settle an output's state on the picture a finished change put on screen.
+/// `shown` is the final frame's picture when a blend landed; for a direct cut
+/// it is `None` and the pending change is the picture.
+///
+/// A change requested while the final frame was painted keeps its `want`: the
+/// frame that landed is the older picture, so `shown`/`shown_px` must describe
+/// that one or the next change has nothing to fade from.
+fn settle_wall_change(o: &mut WallOut, shown: Option<(PathBuf, Arc<Vec<u32>>)>) {
+    match shown {
+        Some((path, px)) => {
+            let current = o.want.as_ref() == Some(&path);
+            o.shown = Some(path);
+            o.shown_px = Some(px);
+            if current {
+                o.want = None;
+                o.new_px = None;
+                o.asked = None;
+                o.fade = None;
+                o.fade_frame = None;
+                o.need_old = false;
+                o.old_px = None;
+            } else {
+                // A newer change is still pending: it fades from the picture
+                // that actually landed, not the one request_wall saw before
+                // this frame.
+                o.old_px = o.shown_px.clone().filter(|_| o.need_old);
+            }
+        }
+        None => {
+            o.shown = o.want.take();
+            o.shown_px = o.new_px.take();
+            o.old_px = None;
+            o.fade = None;
+            o.fade_frame = None;
+            o.need_old = false;
+            o.asked = None;
+        }
+    }
+}
+
 /// A fade frame handed to the blend thread.
 pub struct BlendInFlight {
     pub token: u64,
@@ -100,6 +140,10 @@ pub struct BlendInFlight {
     /// The frame that lands the new picture: the change is finished once it
     /// is on screen.
     pub final_frame: bool,
+    /// The picture the final frame paints. It is what is on screen when the
+    /// frame lands, even if a new change was requested mid-fade, so the next
+    /// change still has pixels to fade from.
+    pub shown: Option<(PathBuf, Arc<Vec<u32>>)>,
 }
 
 fn unix_now() -> u64 {
@@ -608,7 +652,9 @@ impl AppState {
                 out.wall.release_raw(d.gen, d.slot);
                 continue;
             }
-            let fin = out.wall_state.blend.take().is_some_and(|b| b.final_frame);
+            let landed = out.wall_state.blend.take();
+            let fin = landed.as_ref().is_some_and(|b| b.final_frame);
+            let shown = landed.and_then(|b| b.shown);
             match self.qh.as_ref() {
                 Some(qh) => {
                     self.outs[d.out]
@@ -620,23 +666,18 @@ impl AppState {
             // The last frame is the picture itself: the change is over, even
             // if the commit was stale (the surface must not wedge).
             if fin {
-                self.finish_wall_change(d.out);
+                self.finish_wall_change(d.out, shown);
             }
         }
     }
 
     /// The new picture is on screen: remember it as what the monitor shows and
-    /// let the idle shm pages go after a moment.
-    fn finish_wall_change(&mut self, i: usize) {
-        let o = &mut self.outs[i].wall_state;
-        o.shown = o.want.take();
-        o.shown_px = o.new_px.take();
-        o.old_px = None;
-        o.fade = None;
-        o.fade_frame = None;
-        o.need_old = false;
-        o.asked = None;
-        o.drop_at = Some(Instant::now() + REST_AFTER);
+    /// let the idle shm pages go after a moment. `shown` is the picture the
+    /// final frame painted when a blend landed; without it (a direct cut) the
+    /// pending change is the new picture.
+    fn finish_wall_change(&mut self, i: usize, shown: Option<(PathBuf, Arc<Vec<u32>>)>) {
+        settle_wall_change(&mut self.outs[i].wall_state, shown);
+        self.outs[i].wall_state.drop_at = Some(Instant::now() + REST_AFTER);
     }
 
     /// Output `i`'s background surface: keep it sized to the output, show the
@@ -728,7 +769,7 @@ impl AppState {
                 },
             );
             if committed {
-                self.finish_wall_change(i);
+                self.finish_wall_change(i, None);
             }
         }
     }
@@ -764,6 +805,12 @@ impl AppState {
             }
             return;
         };
+        // Without a blend thread the frame can never land: show the picture
+        // directly instead of leaving the change half done.
+        if self.wall_blend.is_none() {
+            self.cut_to_wall(i, shm, comp, qh, new);
+            return;
+        }
         let Some(r) = self.outs[i]
             .wall
             .begin_raw(shm, comp, qh, sid(i, Kind::Wall))
@@ -773,13 +820,18 @@ impl AppState {
             self.outs[i].wall.change = Change::Full;
             return;
         };
-        let Some(blender) = self.wall_blend.as_ref() else {
-            self.outs[i].wall.release_raw(r.gen, r.slot);
-            return;
-        };
         self.wall_blend_token += 1;
         let token = self.wall_blend_token;
-        blender.send(crate::services::wallpaper::BlendJob {
+        let shown = if last {
+            self.outs[i]
+                .wall_state
+                .want
+                .clone()
+                .map(|p| (p, new.clone()))
+        } else {
+            None
+        };
+        let job = crate::services::wallpaper::BlendJob {
             out: i,
             token,
             gen: r.gen,
@@ -791,14 +843,56 @@ impl AppState {
             old: old.clone(),
             new: new.clone(),
             t,
-        });
+        };
+        let sent = self.wall_blend.as_ref().is_some_and(|b| b.send(job));
+        if !sent {
+            // The thread died: free the slot and show the picture directly.
+            self.outs[i].wall.release_raw(r.gen, r.slot);
+            self.cut_to_wall(i, shm, comp, qh, new);
+            return;
+        }
         self.outs[i].wall_state.blend = Some(BlendInFlight {
             token,
             slot: r.slot,
             gen: r.gen,
             final_frame: last,
+            shown,
         });
         self.outs[i].wall_state.fade_frame = Some(now);
+    }
+
+    /// Show `new` without a blend: the fallback when the blend thread is
+    /// missing or gone, so a change can never wedge half done.
+    fn cut_to_wall(
+        &mut self,
+        i: usize,
+        shm: &WlShm,
+        comp: &WlCompositor,
+        qh: &QueueHandle<AppState>,
+        new: &Arc<Vec<u32>>,
+    ) {
+        let Some((w, h)) = self.outs[i].wall.conf_px else {
+            return;
+        };
+        let n = (w * h) as usize;
+        if new.len() < n {
+            return;
+        }
+        let committed = self.outs[i].wall.present(
+            shm,
+            comp,
+            qh,
+            sid(i, Kind::Wall),
+            vec![],
+            None,
+            |b, _clip| b.px[..n].copy_from_slice(&new[..n]),
+        );
+        if committed {
+            self.finish_wall_change(i, None);
+        } else {
+            // No free slot yet: leave the wall dirty so the loop retries.
+            self.outs[i].wall.change = Change::Full;
+        }
     }
 
     /// The output the compositor has focused (not the one under the
@@ -1080,5 +1174,57 @@ mod tests {
         w.per_monitor = true;
         assert_eq!(w.current_for("OUT-A"), Some("/w/b.jpg".into()));
         assert_eq!(w.current_for("OUT-B"), Some("/w/a.jpg".into()));
+    }
+
+    #[test]
+    fn a_change_during_the_final_frame_keeps_the_picture_on_screen() {
+        let old = Arc::new(vec![0xFFAA0000u32; 4]);
+        let stale = Arc::new(vec![0xFF00CC00u32; 4]);
+        let painted = Arc::new(vec![0xFF00BB00u32; 4]);
+        let mut o = WallOut {
+            shown: Some("old.jpg".into()),
+            shown_px: Some(old),
+            want: Some("next.jpg".into()),
+            need_old: true,
+            old_px: Some(stale),
+            ..Default::default()
+        };
+        // The frame lands painting "painted.jpg", not the newer want.
+        settle_wall_change(&mut o, Some(("painted.jpg".into(), painted.clone())));
+        assert_eq!(o.shown, Some(PathBuf::from("painted.jpg")));
+        assert_eq!(
+            o.shown_px.as_deref(),
+            Some(&*painted),
+            "the pixels on screen are kept for the next fade"
+        );
+        assert_eq!(
+            o.old_px.as_deref(),
+            Some(&*painted),
+            "the next fade starts from the picture that landed"
+        );
+        assert_eq!(
+            o.want,
+            Some(PathBuf::from("next.jpg")),
+            "the newer change stays pending"
+        );
+    }
+
+    #[test]
+    fn the_final_frame_settles_the_change_it_painted() {
+        let px = Arc::new(vec![0xFF112233u32; 4]);
+        let mut o = WallOut {
+            shown: Some("old.jpg".into()),
+            want: Some("new.jpg".into()),
+            new_px: Some(px.clone()),
+            fade: Some(Tween::new(0.0, 1.0)),
+            need_old: true,
+            ..Default::default()
+        };
+        settle_wall_change(&mut o, Some(("new.jpg".into(), px.clone())));
+        assert_eq!(o.shown, Some(PathBuf::from("new.jpg")));
+        assert_eq!(o.shown_px.as_deref(), Some(&*px));
+        assert!(o.want.is_none());
+        assert!(o.new_px.is_none());
+        assert!(o.fade.is_none());
     }
 }
