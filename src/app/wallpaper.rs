@@ -113,6 +113,11 @@ fn settle_wall_change(o: &mut WallOut, shown: Option<(PathBuf, Arc<Vec<u32>>)>) 
                 o.fade_frame = None;
                 o.need_old = false;
                 o.old_px = None;
+            } else {
+                // A newer change is still pending: it fades from the picture
+                // that actually landed, not the one request_wall saw before
+                // this frame.
+                o.old_px = o.shown_px.clone().filter(|_| o.need_old);
             }
         }
         None => {
@@ -1174,11 +1179,14 @@ mod tests {
     #[test]
     fn a_change_during_the_final_frame_keeps_the_picture_on_screen() {
         let old = Arc::new(vec![0xFFAA0000u32; 4]);
+        let stale = Arc::new(vec![0xFF00CC00u32; 4]);
         let painted = Arc::new(vec![0xFF00BB00u32; 4]);
         let mut o = WallOut {
             shown: Some("old.jpg".into()),
             shown_px: Some(old),
             want: Some("next.jpg".into()),
+            need_old: true,
+            old_px: Some(stale),
             ..Default::default()
         };
         // The frame lands painting "painted.jpg", not the newer want.
@@ -1188,6 +1196,11 @@ mod tests {
             o.shown_px.as_deref(),
             Some(&*painted),
             "the pixels on screen are kept for the next fade"
+        );
+        assert_eq!(
+            o.old_px.as_deref(),
+            Some(&*painted),
+            "the next fade starts from the picture that landed"
         );
         assert_eq!(
             o.want,
