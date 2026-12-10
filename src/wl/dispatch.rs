@@ -284,17 +284,13 @@ impl Dispatch<WlBuffer, BufKey> for AppState {
         if let wl_buffer::Event::Release = event {
             if data.surf == crate::settings_window::SID {
                 if let Some(w) = state.settings_win.as_mut() {
-                    if let Some(b) = w.surf.buffers.as_mut() {
-                        b.mark_free(data.slot);
-                    }
+                    w.surf.release_buffer(data.gen, data.slot);
                 }
                 return;
             }
             let (idx, kind) = unsid(data.surf);
             if let Some(o) = state.outs.get_mut(idx) {
-                if let Some(b) = o.surf_mut(kind).buffers.as_mut() {
-                    b.mark_free(data.slot);
-                }
+                o.surf_mut(kind).release_buffer(data.gen, data.slot);
             }
         }
     }

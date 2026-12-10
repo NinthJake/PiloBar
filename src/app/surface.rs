@@ -269,7 +269,7 @@ impl Surf {
         let full = Rect::new(0, 0, w, h);
         let changed_px = changed.map(|r| crate::ui::render::fb::scale_rect_out(r, s));
         if self.buffers.as_ref().is_none_or(|b| b.w != w || b.h != h) {
-            match ShmBuffers::alloc_n(shm, w, h, qh, id, 2) {
+            match ShmBuffers::alloc_n(shm, w, h, qh, id, 2, self.gen.wrapping_add(1)) {
                 Ok(b) => {
                     self.damage.reset(b.slots(), full);
                     self.buffers = Some(b);
@@ -342,7 +342,7 @@ impl Surf {
         let (w, h) = self.conf_px?;
         let surface = self.surface.clone()?;
         if self.buffers.as_ref().is_none_or(|b| b.w != w || b.h != h) {
-            let b = match ShmBuffers::alloc_n(shm, w, h, qh, id, 2) {
+            let b = match ShmBuffers::alloc_n(shm, w, h, qh, id, 2, self.gen.wrapping_add(1)) {
                 Ok(b) => b,
                 Err(e) => {
                     eprintln!("pilo: shm alloc failed: {e}");
@@ -431,6 +431,19 @@ impl Surf {
 
     /// Give a reserved slot back unused (a stale frame).
     pub fn release_raw(&mut self, gen: u64, slot: usize) {
+        if gen != self.gen {
+            return;
+        }
+        if let Some(b) = self.buffers.as_mut() {
+            b.mark_free(slot);
+        }
+    }
+
+    /// Handle a `wl_buffer.release` for a shm slot. Only the buffer set that
+    /// is current may free a slot: a late release from a set replaced by a
+    /// resize would otherwise free that index in the new set, which can be
+    /// the blend thread's reserved slot.
+    pub fn release_buffer(&mut self, gen: u64, slot: usize) {
         if gen != self.gen {
             return;
         }
