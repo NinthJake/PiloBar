@@ -246,6 +246,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
 - **Hyprland dispatchers are Lua.** Use
   `hyprctl dispatch 'hl.dsp.focus({ workspace = N })'`; window focus/close use
   `hl.dsp.focus({ window = "address:0x…" })` / `hl.dsp.window.close({...})`.
+- **`clients -j` gives a client's monitor as a number, not a name.** `query()`
+  resolves it through the monitor list (`monitor_name`) into `Client.monitor`,
+  the exact name the workspace switcher compares; `Client.monitor_id` keeps
+  the number for `fullscreen_on`.
 - **Hyprland warns about transient monitor overlaps.** Applying two positions
   that cross each other can emit a delayed "monitor layout is set up
   incorrectly" notification even when the final layout is valid. Move each
