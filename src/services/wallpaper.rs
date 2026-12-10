@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
+use memmap2::MmapMut;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 
@@ -225,9 +226,13 @@ fn thumb(path: &Path) -> Option<Arc<Vec<u32>>> {
 
 /// Box-filtered cover scale of RGBA `src` (`sw`×`sh`) to `w`×`h`,
 /// premultiplied, opaque.
+///
+/// The source spans are the same as they always were, but they are computed
+/// once per row and per column instead of per pixel: the inner loop is then
+/// plain integer work, which is most of the cost of a wallpaper change.
 pub fn cover_scale(src: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u32> {
     let mut out = vec![0u32; (w * h) as usize];
-    if sw == 0 || sh == 0 || w == 0 || h == 0 {
+    if sw == 0 || sh == 0 || w == 0 || h == 0 || src.len() < (sw * sh * 4) as usize {
         return out;
     }
     // Source window with the target's aspect, centred.
@@ -239,24 +244,36 @@ pub fn cover_scale(src: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u32> {
     };
     let (ox, oy) = ((sw - cw) / 2, (sh - ch) / 2);
     let (kx, ky) = (cw as f64 / w as f64, ch as f64 / h as f64);
-    for y in 0..h {
-        let y0 = oy + (y as f64 * ky) as u32;
-        let y1 = (oy + ((y + 1) as f64 * ky).ceil() as u32)
-            .min(oy + ch)
-            .max(y0 + 1);
-        for x in 0..w {
+    let cols: Vec<(u32, u32, u32)> = (0..w)
+        .map(|x| {
             let x0 = ox + (x as f64 * kx) as u32;
             let x1 = (ox + ((x + 1) as f64 * kx).ceil() as u32)
                 .min(ox + cw)
                 .max(x0 + 1);
-            // Box filter, sampled sparsely for big downscales (≤ 4×4 taps).
-            let (stx, sty) = (((x1 - x0) / 4).max(1), ((y1 - y0) / 4).max(1));
+            (x0, x1, ((x1 - x0) / 4).max(1))
+        })
+        .collect();
+    let rows: Vec<(u32, u32, u32)> = (0..h)
+        .map(|y| {
+            let y0 = oy + (y as f64 * ky) as u32;
+            let y1 = (oy + ((y + 1) as f64 * ky).ceil() as u32)
+                .min(oy + ch)
+                .max(y0 + 1);
+            (y0, y1, ((y1 - y0) / 4).max(1))
+        })
+        .collect();
+    let row = |y: u32, line: &mut [u32]| {
+        let (y0, y1, sty) = rows[y as usize];
+        for (x, px) in line.iter_mut().enumerate() {
+            let (x0, x1, stx) = cols[x];
             let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
             let mut sy = y0;
             while sy < y1 {
+                let base = (sy.min(sh - 1) * sw) as usize;
                 let mut sx = x0;
                 while sx < x1 {
-                    let i = ((sy.min(sh - 1) * sw + sx.min(sw - 1)) * 4) as usize;
+                    // Box filter, sampled sparsely for big downscales (≤ 4×4 taps).
+                    let i = (base + sx.min(sw - 1) as usize) * 4;
                     r += src[i] as u32;
                     g += src[i + 1] as u32;
                     b += src[i + 2] as u32;
@@ -265,10 +282,244 @@ pub fn cover_scale(src: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u32> {
                 }
                 sy += sty;
             }
-            out[(y * w + x) as usize] = 0xFF00_0000 | (r / n) << 16 | (g / n) << 8 | (b / n);
+            *px = 0xFF00_0000 | (r / n) << 16 | (g / n) << 8 | (b / n);
         }
+    };
+    // A full-output scale is worth spreading over cores: the change then takes
+    // a fraction of the wall time it used to, next to whatever is rendering.
+    let workers = if (w as u64 * h as u64) >= 1 << 19 {
+        threads().min(h as usize)
+    } else {
+        1
+    };
+    if workers <= 1 || h == 1 {
+        for (y, line) in out.chunks_mut(w as usize).enumerate() {
+            row(y as u32, line);
+        }
+    } else {
+        let per = h.div_ceil(workers as u32);
+        std::thread::scope(|s| {
+            for (chunk, ys) in out
+                .chunks_mut((per * w) as usize)
+                .zip((0..h).step_by(per as usize))
+            {
+                let row = &row;
+                s.spawn(move || {
+                    for (k, line) in chunk.chunks_mut(w as usize).enumerate() {
+                        row(ys + k as u32, line);
+                    }
+                });
+            }
+        });
     }
     out
+}
+
+/// How many threads to spread one worker job over, leaving the machines that
+/// matter (the compositor, whatever is on screen) their cores.
+fn threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 4))
+        .unwrap_or(1)
+}
+
+/// Packed lerp of opaque premultiplied pixels, t in 0..=256.
+pub const fn lerp_px(a: u32, b: u32, t: u32) -> u32 {
+    let rb = ((a & 0x00ff00ff) * (256 - t) + (b & 0x00ff00ff) * t) >> 8 & 0x00ff00ff;
+    let g = (((a >> 8) & 0xff) * (256 - t) + ((b >> 8) & 0xff) * t) >> 8 & 0xff;
+    0xFF00_0000 | rb | g << 8
+}
+
+/// Blend premultiplied ARGB `old` towards `new` by `t` (0..=256) into `dst`.
+/// Written to be safe to call on any thread: the picture pixels are read-only
+/// and `dst` is a disjoint slice of the target buffer.
+pub fn blend_into(dst: &mut [u32], old: &[u32], new: &[u32], t: u32) {
+    let n = dst.len().min(old.len()).min(new.len());
+    if n == 0 {
+        return;
+    }
+    let (dst, old, new) = (&mut dst[..n], &old[..n], &new[..n]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SSE2 is baseline on x86-64, and this is the hot loop of a fade.
+        unsafe { blend_sse2(dst, old, new, t) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (k, p) in dst.iter_mut().enumerate() {
+            *p = lerp_px(old[k], new[k], t);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn blend_sse2(dst: &mut [u32], old: &[u32], new: &[u32], t: u32) {
+    use std::arch::x86_64::*;
+    let ti = _mm_set1_epi16(t as i16);
+    let si = _mm_set1_epi16(256 - t as i16);
+    let zero = _mm_setzero_si128();
+    let mut k = 0usize;
+    let n = dst.len();
+    while k + 8 <= n {
+        // Four pixels per 16-byte load; each is B,G,R,A bytes. Unpacking to
+        // u16 lanes lets the multiply stay exact: the two weights sum to 256.
+        let one = |a: __m128i, b: __m128i| -> __m128i {
+            let a = _mm_unpacklo_epi8(a, zero);
+            let b = _mm_unpacklo_epi8(b, zero);
+            _mm_srli_epi16(
+                _mm_add_epi16(_mm_mullo_epi16(a, si), _mm_mullo_epi16(b, ti)),
+                8,
+            )
+        };
+        let hi = |a: __m128i, b: __m128i| -> __m128i {
+            let a = _mm_unpackhi_epi8(a, zero);
+            let b = _mm_unpackhi_epi8(b, zero);
+            _mm_srli_epi16(
+                _mm_add_epi16(_mm_mullo_epi16(a, si), _mm_mullo_epi16(b, ti)),
+                8,
+            )
+        };
+        let a0 = _mm_loadu_si128(old.as_ptr().add(k).cast());
+        let b0 = _mm_loadu_si128(new.as_ptr().add(k).cast());
+        let a1 = _mm_loadu_si128(old.as_ptr().add(k + 4).cast());
+        let b1 = _mm_loadu_si128(new.as_ptr().add(k + 4).cast());
+        let p0 = _mm_packus_epi16(one(a0, b0), hi(a0, b0));
+        let p1 = _mm_packus_epi16(one(a1, b1), hi(a1, b1));
+        _mm_storeu_si128(dst.as_mut_ptr().add(k).cast(), p0);
+        _mm_storeu_si128(dst.as_mut_ptr().add(k + 4).cast(), p1);
+        k += 8;
+    }
+    while k < n {
+        *dst.get_unchecked_mut(k) =
+            lerp_px(*old.get_unchecked(k), *new.get_unchecked(k), t);
+        k += 1;
+    }
+}
+
+/// One fade frame for the blend thread: the pixels of the two pictures, and a
+/// reserved shm slot to paint them into.
+pub struct BlendJob {
+    pub out: usize,
+    pub token: u64,
+    /// Bumped whenever a surface allocates new buffers, so a stale frame can
+    /// never be committed into the wrong slot.
+    pub gen: u64,
+    pub slot: usize,
+    /// The slot's mapping (kept alive here, so an unplug cannot free it
+    /// under the painter) and the slot's offset in pixels.
+    pub mem: Arc<MmapMut>,
+    pub off_px: usize,
+    pub w: u32,
+    pub h: u32,
+    pub old: Arc<Vec<u32>>,
+    pub new: Arc<Vec<u32>>,
+    pub t: u32,
+}
+
+pub struct BlendDone {
+    pub out: usize,
+    pub token: u64,
+    pub gen: u64,
+    pub slot: usize,
+}
+
+/// The fade painter: its own thread, so a slow decode in [`Loader`] never
+/// stalls a crossfade and the frame loop only commits what it painted.
+pub struct Blender {
+    tx: Sender<BlendJob>,
+    rx: Receiver<BlendDone>,
+    wake: OwnedFd,
+}
+
+impl Blender {
+    pub fn spawn() -> Option<Self> {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+        let (wake, wake_w) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (tx, jobs) = channel::<BlendJob>();
+        let (done_tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("pilo-blend".into())
+            .spawn(move || {
+                let poke = || unsafe { libc::write(wake_w.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+                for job in jobs {
+                    let n = (job.w as usize * job.h as usize)
+                        .min(job.old.len())
+                        .min(job.new.len());
+                    let row = job.w as usize;
+                    // SAFETY: the slot was handed over untouched by the frame
+                    // loop and the mapping stays alive through `job.mem`; the
+                    // chunks below are disjoint rows of the same buffer.
+                    let base = job.mem.as_ptr() as usize + job.off_px * 4;
+                    let parts = threads().min(job.h as usize).max(1);
+                    let per = job.h.div_ceil(parts as u32) as usize;
+                    let paint = |y0: usize, y1: usize| {
+                        for y in y0..y1 {
+                            let a = y * row;
+                            let b = (a + row).min(n);
+                            if a >= b {
+                                break;
+                            }
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut((base + a * 4) as *mut u32, b - a)
+                            };
+                            blend_into(dst, &job.old[a..b], &job.new[a..b], job.t);
+                        }
+                    };
+                    if parts <= 1 {
+                        paint(0, job.h as usize);
+                    } else {
+                        use std::sync::atomic::{AtomicUsize, Ordering};
+                        let next = AtomicUsize::new(0);
+                        std::thread::scope(|s| {
+                            for _ in 0..parts {
+                                s.spawn(|| loop {
+                                    let y = next.fetch_add(per, Ordering::Relaxed);
+                                    if y >= job.h as usize {
+                                        break;
+                                    }
+                                    paint(y, (y + per).min(job.h as usize));
+                                });
+                            }
+                        });
+                    }
+                    if done_tx
+                        .send(BlendDone {
+                            out: job.out,
+                            token: job.token,
+                            gen: job.gen,
+                            slot: job.slot,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    poke();
+                }
+            })
+            .ok()?;
+        Some(Self { tx, rx, wake })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    pub fn send(&self, job: BlendJob) {
+        let _ = self.tx.send(job);
+    }
+
+    pub fn take(&self) -> Vec<BlendDone> {
+        let mut sink = [0u8; 64];
+        while unsafe { libc::read(self.wake.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) } > 0
+        {
+        }
+        self.rx.try_iter().collect()
+    }
 }
 
 impl Loader {
@@ -356,6 +607,133 @@ mod tests {
         }
         let out = cover_scale(&src, 4, 2, 2, 2);
         assert_eq!(out, [0xFF000000, 0xFFFFFFFF, 0xFF000000, 0xFFFFFFFF]);
+    }
+
+    /// The filter as it was written before the spans were hoisted out of the
+    /// pixel loop: the pixels must not change, only the cost.
+    fn cover_scale_reference(src: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u32> {
+        let mut out = vec![0u32; (w * h) as usize];
+        let (sa, ta) = (sw as f64 / sh as f64, w as f64 / h as f64);
+        let (cw, ch) = if sa > ta {
+            ((sh as f64 * ta) as u32, sh)
+        } else {
+            (sw, (sw as f64 / ta) as u32)
+        };
+        let (ox, oy) = ((sw - cw) / 2, (sh - ch) / 2);
+        let (kx, ky) = (cw as f64 / w as f64, ch as f64 / h as f64);
+        for y in 0..h {
+            let y0 = oy + (y as f64 * ky) as u32;
+            let y1 = (oy + ((y + 1) as f64 * ky).ceil() as u32)
+                .min(oy + ch)
+                .max(y0 + 1);
+            for x in 0..w {
+                let x0 = ox + (x as f64 * kx) as u32;
+                let x1 = (ox + ((x + 1) as f64 * kx).ceil() as u32)
+                    .min(ox + cw)
+                    .max(x0 + 1);
+                let (stx, sty) = (((x1 - x0) / 4).max(1), ((y1 - y0) / 4).max(1));
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                let mut sy = y0;
+                while sy < y1 {
+                    let mut sx = x0;
+                    while sx < x1 {
+                        let i = ((sy.min(sh - 1) * sw + sx.min(sw - 1)) * 4) as usize;
+                        r += src[i] as u32;
+                        g += src[i + 1] as u32;
+                        b += src[i + 2] as u32;
+                        n += 1;
+                        sx += stx;
+                    }
+                    sy += sty;
+                }
+                out[(y * w + x) as usize] = 0xFF00_0000 | (r / n) << 16 | (g / n) << 8 | (b / n);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cover_scale_is_pixel_identical_to_the_reference() {
+        // A source with a gradient and one odd aspect, scaled both down
+        // (parallel path) and up (single path).
+        let (sw, sh) = (97u32, 61u32);
+        let mut src = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let i = ((y * sw + x) * 4) as usize;
+                src[i] = (x * 7 % 256) as u8;
+                src[i + 1] = (y * 11 % 256) as u8;
+                src[i + 2] = ((x + y) * 3 % 256) as u8;
+                src[i + 3] = 255;
+            }
+        }
+        for (w, h) in [(1024u32, 576u32), (64, 64), (1, 1), (40, 17)] {
+            assert_eq!(
+                cover_scale(&src, sw, sh, w, h),
+                cover_scale_reference(&src, sw, sh, w, h),
+                "{w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn blend_into_matches_the_packed_lerp() {
+        let old: Vec<u32> = (0..37u32)
+            .map(|k| 0xFF00_0000 | (k.wrapping_mul(0x0103_0507) & 0x00FF_FFFF))
+            .collect();
+        let new: Vec<u32> = (0..37u32)
+            .map(|k| 0xFF00_0000 | (k.wrapping_mul(0x0111_1B27) & 0x00FF_FFFF))
+            .collect();
+        let mut dst = vec![0u32; old.len()];
+        for t in [0u32, 1, 37, 128, 200, 255, 256] {
+            blend_into(&mut dst, &old, &new, t);
+            for k in 0..old.len() {
+                assert_eq!(dst[k], lerp_px(old[k], new[k], t), "t={t} k={k}");
+            }
+        }
+        // The whole buffer, in eight-pixel steps plus the tail.
+        let (old, new) = (vec![0xFF102030u32; 256], vec![0xFFE0D0C0u32; 256]);
+        let mut dst = vec![0u32; 256];
+        blend_into(&mut dst, &old, &new, 128);
+        assert!(dst.iter().all(|p| *p == lerp_px(old[0], new[0], 128)));
+    }
+
+    #[test]
+    fn the_blend_thread_paints_a_frame_into_the_slot() {
+        let (w, h) = (7u32, 5u32);
+        let n = (w * h) as usize;
+        let mem = Arc::new(memmap2::MmapMut::map_anon(n * 4).unwrap());
+        let bl = Blender::spawn().expect("blend thread");
+        bl.send(BlendJob {
+            out: 2,
+            token: 9,
+            gen: 1,
+            slot: 1,
+            mem: mem.clone(),
+            off_px: 0,
+            w,
+            h,
+            old: Arc::new(vec![0xFF00_0000; n]),
+            new: Arc::new(vec![0xFFFF_FFFF; n]),
+            t: 128,
+        });
+        let mut done = Vec::new();
+        for _ in 0..400 {
+            done = bl.take();
+            if !done.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(done.len(), 1, "the frame came back");
+        let (d, slot) = (done[0].out, done[0].slot);
+        assert_eq!((d, done[0].token, slot), (2, 9, 1));
+        let px: Vec<u32> = mem[..n * 4]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let want = lerp_px(0xFF00_0000, 0xFFFF_FFFF, 128);
+        assert!(px.iter().all(|p| *p == want), "every pixel blended");
     }
 
     #[test]

@@ -62,6 +62,18 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   move `wall_scroll`, a tween that drives the carousel; pictures pan inside
   their skewed masks for parallax. Only the nearest
   thumbnails are kept in memory (`~/.cache/pilo/thumbs` holds the rest).
+- A wallpaper change decodes **one** picture, not two: `WallOut::shown_px`
+  keeps what is on screen (one full-size buffer per output) and the fade
+  blends from it. The crossfade is painted by the `pilo-blend` thread
+  (`services::wallpaper::Blender`): the loop reserves a shm slot
+  (`Surf::begin_raw`), the painter blends SSE2 rows straight into it
+  (`services::wallpaper::blend_into`), and `on_wall_blend` only attaches and
+  commits (`Surf::commit_raw`). One frame in flight per output, one per
+  `FADE_FRAME` (33 ms); the fade's last frame goes through the same path as a
+  t=256 copy. While a fullscreen client sits on an output
+  (`CompState::fullscreen_on`, `fullscreen != 0`) both the rotation and a
+  pending change are held and applied when it leaves fullscreen: the picture
+  behind it is invisible and the change is pure cost.
 - Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.
@@ -90,7 +102,13 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `surf.scale = 1` instead of the output scale and falls back to
   `geom_w/geom_h` when a full-screen anchor configures 0. It uses the
   `pilo-wallpaper` namespace; a wallpaper at rest keeps one compositor-held
-  buffer and `release_idle` punches the other shm slot.
+  buffer and `release_idle` punches the other shm slot. A fade frame holds a
+  slot **reserved** (`ShmBuffers::reserve`: busy, mapping handed to the
+  painter), so `present` can never draw into it while another thread paints;
+  `Surf::gen` is bumped whenever the buffers are replaced and a frame that
+  comes back with an old gen is dropped, never committed into a slot that now
+  means something else. Every reserved slot is released or committed, so the
+  two-slot pool cannot leak.
 - **`pilo wallpaper` targets the compositor-focused output**, not the one
   under the pointer: IPC can run while the pointer is on another screen.
 - **Carousel pictures are `Item::Image` with `clip`, `pan` and `opacity`.**

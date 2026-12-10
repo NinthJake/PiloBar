@@ -24,9 +24,14 @@ pub struct Client {
     /// only distinguishable by this.
     pub workspace_name: String,
     pub monitor: String,
+    /// Hyprland gives the client its monitor *id* (a number), not the name.
+    pub monitor_id: i64,
     pub mapped: bool,
     pub hidden: bool,
     pub floating: bool,
+    /// Hyprland's fullscreen state: 0 none, 1 maximised, 2 fullscreen,
+    /// 3 both. A non-zero value means the window covers its output.
+    pub fullscreen: i32,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -95,6 +100,23 @@ pub struct CompState {
 }
 
 impl CompState {
+    /// A window covering `monitor` completely: a wallpaper change behind it is
+    /// invisible, so it is worth holding until the window is gone. Clients
+    /// carry the monitor *id*, so the name is resolved through `monitors`.
+    pub fn fullscreen_on(&self, monitor: &str) -> bool {
+        if monitor.is_empty() {
+            return false;
+        }
+        let id = self
+            .monitors
+            .iter()
+            .find(|m| m.name == monitor)
+            .map(|m| m.id);
+        self.clients.iter().any(|c| {
+            (c.monitor == monitor || id == Some(c.monitor_id)) && c.mapped && c.fullscreen != 0
+        })
+    }
+
     pub fn workspace_on(&self, monitor: &str) -> Option<i32> {
         self.monitors
             .iter()
@@ -328,9 +350,15 @@ fn query(state: &Arc<Mutex<CompState>>) {
                 workspace: c["workspace"]["id"].as_i64().unwrap_or(0) as i32,
                 workspace_name: c["workspace"]["name"].as_str().unwrap_or("").to_string(),
                 monitor: c["monitor"].as_str().unwrap_or("").to_string(),
+                monitor_id: c["monitor"].as_i64().unwrap_or(-1),
                 mapped: c["mapped"].as_bool().unwrap_or(true),
                 hidden: c["hidden"].as_bool().unwrap_or(false),
                 floating: c["floating"].as_bool().unwrap_or(false),
+                fullscreen: c["fullscreen"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .max(c["fullscreenClient"].as_i64().unwrap_or(0))
+                    as i32,
                 x: c["at"][0].as_i64().unwrap_or(0) as i32,
                 y: c["at"][1].as_i64().unwrap_or(0) as i32,
                 w: c["size"][0].as_i64().unwrap_or(0) as i32,
@@ -437,4 +465,48 @@ pub fn eval(expr: String) {
 pub fn write_line(stream: &mut std::os::unix::net::UnixStream, s: &str) -> std::io::Result<()> {
     stream.write_all(s.as_bytes())?;
     stream.write_all(b"\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> CompState {
+        let m = |id: i64, name: &str| Monitor {
+            id,
+            name: name.into(),
+            ..Default::default()
+        };
+        let c = |monitor_id: i64, fullscreen: i32, mapped: bool| Client {
+            monitor_id,
+            fullscreen,
+            mapped,
+            ..Default::default()
+        };
+        CompState {
+            monitors: vec![m(0, "DP-1"), m(2, "DP-2")],
+            clients: vec![
+                c(0, 0, true),
+                c(2, 2, true),
+                c(2, 3, false),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_fullscreen_client_holds_only_its_own_output() {
+        let s = state();
+        assert!(!s.fullscreen_on("DP-1"));
+        assert!(s.fullscreen_on("DP-2"));
+        assert!(!s.fullscreen_on("HDMI-A-1"));
+        assert!(!s.fullscreen_on(""), "no name, no hold");
+    }
+
+    #[test]
+    fn an_unmapped_fullscreen_client_does_not_hold() {
+        let mut s = state();
+        s.clients[1].mapped = false;
+        assert!(!s.fullscreen_on("DP-2"));
+    }
 }

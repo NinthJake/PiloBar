@@ -108,6 +108,9 @@ pub struct AppState {
     pub file_search: crate::file_search::FileSearch,
     pub wall: wallpaper::WallSettings,
     pub wall_loader: Option<crate::services::wallpaper::Loader>,
+    /// The fade painter: blends run there, the frame loop only commits.
+    pub wall_blend: Option<crate::services::wallpaper::Blender>,
+    pub wall_blend_token: u64,
     pub wall_next_at: Option<Instant>,
     pub wall_seeded: bool,
     pub wall_thumbs: HashMap<PathBuf, crate::model::IconPx>,
@@ -171,6 +174,8 @@ impl AppState {
             file_search: crate::file_search::FileSearch::new(),
             wall: wallpaper::WallSettings::load(),
             wall_loader: crate::services::wallpaper::Loader::spawn(),
+            wall_blend: crate::services::wallpaper::Blender::spawn(),
+            wall_blend_token: 0,
             wall_next_at: None,
             wall_seeded: false,
             wall_thumbs: HashMap::new(),
