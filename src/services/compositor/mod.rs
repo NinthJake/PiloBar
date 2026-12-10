@@ -47,6 +47,20 @@ impl Client {
             &self.class
         }
     }
+
+    /// Whether this client sits on the workspace `m` is showing. Hyprland's
+    /// `mapped`, `hidden` and `visible` flags stay true for a window on a
+    /// background workspace, and for a special workspace the monitor is not
+    /// showing, so "on screen" is a workspace question.
+    pub fn shown_on(&self, m: &Monitor) -> bool {
+        if self.workspace_name.starts_with("special:") {
+            return m.special_workspace == self.workspace_name;
+        }
+        if !self.workspace_name.is_empty() {
+            return m.active_workspace_name == self.workspace_name;
+        }
+        self.workspace > 0 && m.active_workspace == self.workspace
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -85,6 +99,10 @@ pub struct Monitor {
     /// Name of the active workspace: numeric workspaces are named "1", named
     /// ones keep their name (their JSON carries no id).
     pub active_workspace_name: String,
+    /// The special workspace this monitor shows right now ("special:name"),
+    /// empty when it shows none. Only that special workspace's windows are on
+    /// screen; the others stay mapped and not hidden.
+    pub special_workspace: String,
     pub disabled: bool,
     /// "2560x1440@59.95Hz" strings from hyprctl.
     pub modes: Vec<String>,
@@ -102,23 +120,22 @@ pub struct CompState {
 impl CompState {
     /// A visible window covering `monitor` completely: a wallpaper change
     /// behind it is invisible, so it is worth holding until the window is
-    /// gone. `hidden` clients are not rendered (Hyprland reports a window
-    /// moved to a special workspace that way), so they hold nothing. Clients
-    /// carry the monitor *id*, so the name is resolved through `monitors`.
+    /// gone. Only a window on the workspace the monitor shows counts: a
+    /// background workspace or a special one the monitor is not showing is
+    /// still mapped (and not `hidden`), but nobody sees it. Clients carry the
+    /// monitor *id*, so the name is resolved through `monitors`.
     pub fn fullscreen_on(&self, monitor: &str) -> bool {
         if monitor.is_empty() {
             return false;
         }
-        let id = self
-            .monitors
-            .iter()
-            .find(|m| m.name == monitor)
-            .map(|m| m.id);
+        let mon = self.monitors.iter().find(|m| m.name == monitor);
+        let id = mon.map(|m| m.id);
         self.clients.iter().any(|c| {
             (c.monitor == monitor || id == Some(c.monitor_id))
                 && c.mapped
                 && !c.hidden
                 && c.fullscreen != 0
+                && mon.is_some_and(|m| c.shown_on(m))
         })
     }
 
@@ -310,6 +327,10 @@ fn query(state: &Arc<Mutex<CompState>>) {
                     .as_str()
                     .unwrap_or("")
                     .to_string(),
+                special_workspace: m["specialWorkspace"]["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
                 disabled: m["disabled"].as_bool().unwrap_or(false),
                 modes,
             });
@@ -480,10 +501,14 @@ mod tests {
         let m = |id: i64, name: &str| Monitor {
             id,
             name: name.into(),
+            active_workspace: 1,
+            active_workspace_name: "1".into(),
             ..Default::default()
         };
         let c = |monitor_id: i64, fullscreen: i32, mapped: bool| Client {
             monitor_id,
+            workspace: 1,
+            workspace_name: "1".into(),
             fullscreen,
             mapped,
             ..Default::default()
@@ -520,5 +545,23 @@ mod tests {
         let mut s = state();
         s.clients[1].hidden = true;
         assert!(!s.fullscreen_on("DP-2"), "hidden means not rendered");
+    }
+
+    #[test]
+    fn a_fullscreen_client_on_a_background_workspace_does_not_hold() {
+        let mut s = state();
+        s.clients[1].workspace = 2;
+        s.clients[1].workspace_name = "2".into();
+        assert!(!s.fullscreen_on("DP-2"), "nobody sees that workspace");
+    }
+
+    #[test]
+    fn a_fullscreen_client_on_a_special_workspace_holds_only_while_shown() {
+        let mut s = state();
+        s.clients[1].workspace = 0;
+        s.clients[1].workspace_name = "special:minimized".into();
+        assert!(!s.fullscreen_on("DP-2"), "the monitor shows no special");
+        s.monitors[1].special_workspace = "special:minimized".into();
+        assert!(s.fullscreen_on("DP-2"), "the special workspace is shown");
     }
 }

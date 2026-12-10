@@ -3416,6 +3416,7 @@ mod tests {
             focused: true,
             active_workspace: 1,
             active_workspace_name: "1".into(),
+            special_workspace: String::new(),
             disabled: false,
             modes: vec![
                 "2560x1440@59.95Hz".into(),
