@@ -75,10 +75,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   (`services::wallpaper::blend_into`), and `on_wall_blend` only attaches and
   commits (`Surf::commit_raw`). One frame in flight per output, one per
   `FADE_FRAME` (33 ms); the fade's last frame goes through the same path as a
-  t=256 copy. While a fullscreen client sits on an output
-  (`CompState::fullscreen_on`, `fullscreen != 0`) both the rotation and a
-  pending change are held and applied when it leaves fullscreen: the picture
-  behind it is invisible and the change is pure cost.
+  t=256 copy. While a visible fullscreen client sits on an output
+  (`CompState::fullscreen_on`: mapped, not hidden, `fullscreen != 0`) both the
+  rotation and a pending change are held and applied when it leaves
+  fullscreen: the picture behind it is invisible and the change is pure cost.
 - Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.

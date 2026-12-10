@@ -100,8 +100,10 @@ pub struct CompState {
 }
 
 impl CompState {
-    /// A window covering `monitor` completely: a wallpaper change behind it is
-    /// invisible, so it is worth holding until the window is gone. Clients
+    /// A visible window covering `monitor` completely: a wallpaper change
+    /// behind it is invisible, so it is worth holding until the window is
+    /// gone. `hidden` clients are not rendered (Hyprland reports a window
+    /// moved to a special workspace that way), so they hold nothing. Clients
     /// carry the monitor *id*, so the name is resolved through `monitors`.
     pub fn fullscreen_on(&self, monitor: &str) -> bool {
         if monitor.is_empty() {
@@ -113,7 +115,10 @@ impl CompState {
             .find(|m| m.name == monitor)
             .map(|m| m.id);
         self.clients.iter().any(|c| {
-            (c.monitor == monitor || id == Some(c.monitor_id)) && c.mapped && c.fullscreen != 0
+            (c.monitor == monitor || id == Some(c.monitor_id))
+                && c.mapped
+                && !c.hidden
+                && c.fullscreen != 0
         })
     }
 
@@ -508,5 +513,12 @@ mod tests {
         let mut s = state();
         s.clients[1].mapped = false;
         assert!(!s.fullscreen_on("DP-2"));
+    }
+
+    #[test]
+    fn a_hidden_fullscreen_client_does_not_hold() {
+        let mut s = state();
+        s.clients[1].hidden = true;
+        assert!(!s.fullscreen_on("DP-2"), "hidden means not rendered");
     }
 }
