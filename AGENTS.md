@@ -256,6 +256,8 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   returning output reuses the first free slot (`on_global`). Never remove an
   `Out` from the middle of `outs`: every surface id, `toast_out`,
   `model.panel_out` and wallpaper index would point at the wrong monitor.
+  `pilo status` lists connected slots only, so a tombstone never shows as an
+  empty monitor.
   Layers for an output that appears after startup are made on its first `Done`
   (`on_output_ready`), never at bind time, so the first buffer already has the
   output's scale; size comes from the first Configure.
