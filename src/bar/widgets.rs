@@ -124,8 +124,14 @@ fn taskbar(app: &AppState) -> Node {
     row.into()
 }
 
-/// Workspace cell width: two 18 px mono digits advance 21.6 px.
-const WS_CELL_W: u32 = 26;
+/// Workspace cell width: two 18 px mono digits advance 21.6 px and the
+/// active cell's pill has to hold them, so the cell is that and no more; the
+/// row's 1 px gap is what keeps neighbouring cells off each other. Ten cells
+/// take 229 px.
+const WS_CELL_W: u32 = 22;
+/// Gap between workspace cells: enough to read as separate pills, tight
+/// enough that the numerals sit close together.
+const WS_GAP: u32 = 1;
 
 fn workspaces(app: &AppState, out_idx: usize) -> Node {
     let t = theme::t();
@@ -149,7 +155,7 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         (1..=10).collect()
     };
     ids.dedup();
-    let mut row = Row::new().gap(2);
+    let mut row = Row::new().gap(WS_GAP);
     for id in ids {
         let is_active = id == active;
         let ws = app.model.comp.workspaces.iter().find(|w| w.id == id);
@@ -329,4 +335,40 @@ pub fn section(app: &AppState, out_idx: usize, list: &[Widget]) -> Node {
         }
     }
     row.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::render::font::{FontSet, Painter};
+
+    fn painter() -> Painter {
+        for p in crate::config::MONO_FONTS {
+            if let Ok(px) = Painter::new(p) {
+                return px;
+            }
+        }
+        panic!("no test font available");
+    }
+
+    #[test]
+    fn the_workspace_row_is_tight_and_the_active_pill_holds_its_number() {
+        let fonts = FontSet::new(painter(), painter());
+        // The widest numeral the row shows is the active "10" at the
+        // headline size; the pill is only as wide as the cell, so it must
+        // hold that advance.
+        let wide = fonts.measure(Family::Mono, "10", theme::TYPE_HEADLINE_SMALL, 0.0);
+        assert!(
+            wide <= WS_CELL_W,
+            "the active pill holds \"10\": {wide} > {WS_CELL_W}"
+        );
+        // The row tightened from the old 26 + 2 pitch, and ten cells still
+        // fit the band the bar gives the widget.
+        assert!(WS_CELL_W + WS_GAP < 28, "the pitch came down from 28 px");
+        assert!(
+            10 * WS_CELL_W + 9 * WS_GAP <= 240,
+            "ten cells fit in 240 px: {}",
+            10 * WS_CELL_W + 9 * WS_GAP
+        );
+    }
 }
