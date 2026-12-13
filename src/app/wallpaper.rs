@@ -344,12 +344,18 @@ impl AppState {
                     w,
                     h,
                 } => {
-                    if self
-                        .wall_preview_asked
-                        .as_ref()
-                        .is_some_and(|(o, p, pw, ph)| {
-                            *o == out && *p == path && *pw == w && *ph == h
-                        })
+                    // A failed preview keeps its marker: asking again on the
+                    // next step would loop app and worker over a corrupt
+                    // picture, which is what `asked` prevents on the Full path.
+                    // A new selection or size makes a new key.
+                    let got = px.is_some();
+                    if got
+                        && self
+                            .wall_preview_asked
+                            .as_ref()
+                            .is_some_and(|(o, p, pw, ph)| {
+                                *o == out && *p == path && *pw == w && *ph == h
+                            })
                     {
                         self.wall_preview_asked = None;
                     }
@@ -682,6 +688,18 @@ impl AppState {
         let Some((w, h)) = self.outs.get(out).and_then(|o| o.wall.conf_px) else {
             return;
         };
+        // The picture is already on screen at this size: Enter has its pixels
+        // (`shown_px`) and there is nothing to prefetch.
+        let shown_here = self.outs.get(out).is_some_and(|o| {
+            o.wall_state.shown.as_ref() == Some(&path)
+                && o.wall_state
+                    .shown_px
+                    .as_ref()
+                    .is_some_and(|p| p.len() >= (w * h) as usize)
+        });
+        if shown_here {
+            return;
+        }
         let have = self.outs.get(out).is_some_and(|o| {
             o.wall_state
                 .preview
