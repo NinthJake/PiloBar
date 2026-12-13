@@ -608,6 +608,23 @@ impl AppState {
         if held {
             return;
         }
+        // The picture is already on screen at this size: applying it again is
+        // a no-op that needs no decode, and the fill can hand the card over to
+        // the pixels that are already there.
+        let shown_here = self.outs[i].wall_state.shown.as_ref() == Some(&want)
+            && self.outs[i]
+                .wall_state
+                .shown_px
+                .as_ref()
+                .is_some_and(|p| p.len() >= (w * h) as usize);
+        if shown_here {
+            let o = &mut self.outs[i].wall_state;
+            o.new_px = o.shown_px.clone();
+            o.need_old = false;
+            o.old_px = None;
+            self.begin_wall_fade(i);
+            return;
+        }
         // The picker already decoded exactly this picture at this size: use
         // that buffer as the change's picture instead of decoding it again,
         // and start the fade now (T30's Enter starts moving at once).

@@ -12,6 +12,7 @@
 //! the compositor report; [`AppState`] runs the action it returns.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity;
 
@@ -483,17 +484,41 @@ impl AppState {
         if w == 0 || h == 0 {
             return None;
         }
-        let px = if ws.want.as_deref() == Some(path) {
-            ws.new_px.clone()
-        } else if ws.shown.as_deref() == Some(path) {
-            ws.shown_px.clone()
-        } else {
-            None
-        }?;
+        let px = fill_source(
+            path,
+            ws.want.as_deref(),
+            ws.new_px.as_ref(),
+            ws.shown.as_deref(),
+            ws.shown_px.as_ref(),
+        )?;
         if px.len() < (w * h) as usize {
             return None;
         }
-        Some(IconPx { w, h, px })
+        Some(IconPx {
+            w,
+            h,
+            px: px.clone(),
+        })
+    }
+}
+
+/// The pixels the fill draws for `path`: the change's own decode when that is
+/// the fill's picture, and while it is still coming the same picture that is
+/// already on screen — never a different picture's pixels, and never nothing
+/// when the picker is applying the picture the monitor already shows.
+fn fill_source<'a>(
+    path: &Path,
+    want: Option<&Path>,
+    new_px: Option<&'a Arc<Vec<u32>>>,
+    shown: Option<&Path>,
+    shown_px: Option<&'a Arc<Vec<u32>>>,
+) -> Option<&'a Arc<Vec<u32>>> {
+    let shown_is = shown == Some(path);
+    let shown_px = shown_px.filter(|_| shown_is);
+    if want == Some(path) {
+        new_px.or(shown_px)
+    } else {
+        shown_px
     }
 }
 
@@ -556,6 +581,29 @@ mod tests {
         // Nothing runs a second time.
         assert_eq!(f.step(DT, ready(true, true, true)), Action::None);
         assert_eq!(f.phase(), Phase::Closed);
+    }
+
+    #[test]
+    fn the_fill_draws_the_shown_picture_when_that_is_the_one_applied() {
+        let a = Arc::new(vec![1u32; 4]);
+        let b = Arc::new(vec![2u32; 4]);
+        let path = PathBuf::from("/w/a.jpg");
+        let other = PathBuf::from("/w/b.jpg");
+        // Applying the picture already on screen: its own pixels are the
+        // source even before the change's decode exists (the natural Enter on
+        // the picker's opening selection).
+        let px = fill_source(&path, Some(path.as_path()), None, Some(&path), Some(&a))
+            .expect("the shown pixels");
+        assert!(Arc::ptr_eq(px, &a));
+        // The change's decode wins once it lands.
+        let px = fill_source(&path, Some(path.as_path()), Some(&b), Some(&path), Some(&a))
+            .expect("the decode");
+        assert!(Arc::ptr_eq(px, &b));
+        // With no change pending, the shown picture is still the source.
+        let px = fill_source(&path, None, None, Some(&path), Some(&a)).expect("the shown pixels");
+        assert!(Arc::ptr_eq(px, &a));
+        // A change to another picture never draws this one's pixels.
+        assert!(fill_source(&other, Some(other.as_path()), None, Some(&path), Some(&a)).is_none());
     }
 
     #[test]
