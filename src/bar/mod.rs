@@ -209,7 +209,11 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     let chrome = settings::chrome();
     let shape = settings::shape();
     let on_top = settings::edge() == Edge::Top;
-    let hidden = settings::auto_hide() && app.hidden;
+    // The wallpaper picker takes its own monitor's bar away (`picker_away`),
+    // never another output's: max() with the auto-hide slide so the two never
+    // fight, and `hidden` for the input strip as well.
+    let away = out.picker_away.value().clamp(0.0, 1.0);
+    let hidden = (settings::auto_hide() && app.hidden) || away > 0.5;
     let flare = app.flare.value().clamp(0.0, 1.2);
     let opacity = settings::opacity().clamp(0.0, 1.0);
     let rounding = settings::rounding();
@@ -411,8 +415,8 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
         }
     }
 
-    // Auto-hide slide.
-    let slide = app.slide.value().clamp(0.0, 1.0);
+    // Auto-hide slide, or the picker taking this output's bar away.
+    let slide = app.slide.value().clamp(0.0, 1.0).max(away);
     let dy = (slide * (h + 2) as f32).round() as i32;
     let signed = if on_top { -dy } else { dy };
     let (items, hits) = shift(items, hits, 0, signed);

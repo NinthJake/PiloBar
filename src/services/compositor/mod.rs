@@ -304,6 +304,61 @@ fn hypr_json(args: &[&str]) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// Every monitor's name, the workspace selector it shows right now and the
+/// special workspace it has open (empty when none).
+///
+/// Read live rather than from [`CompState`]: the picker's restore must put
+/// back what the monitor really showed, and a polled copy can be a second
+/// old right when the user has just switched.
+pub fn monitor_screens() -> Option<Vec<(String, String, String)>> {
+    let Value::Array(ms) = hypr_json(&["-j", "monitors", "all"])? else {
+        return None;
+    };
+    Some(
+        ms.iter()
+            .filter_map(|m| {
+                let name = m["name"].as_str()?;
+                let ws_name = m["activeWorkspace"]["name"].as_str().unwrap_or_default();
+                let id = m["activeWorkspace"]["id"].as_i64().unwrap_or(0) as i32;
+                if ws_name.is_empty() && id == 0 {
+                    return None;
+                }
+                Some((
+                    name.to_string(),
+                    workspace_selector(id, ws_name),
+                    m["specialWorkspace"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// The workspace a monitor shows, as the selector a dispatcher takes, and the
+/// special workspace it already has open (empty when none).
+pub fn monitor_screen(name: &str) -> Option<(String, String)> {
+    monitor_screens()?
+        .into_iter()
+        .find(|(m, _, _)| m == name)
+        .map(|(_, ws, special)| (ws, special))
+}
+
+/// The lowest numbered workspace that already belongs to `monitor`: where a
+/// monitor the picker left on its empty workspace goes back to.
+pub fn first_normal_workspace(monitor: &str) -> Option<String> {
+    let Value::Array(ws) = hypr_json(&["-j", "workspaces"])? else {
+        return None;
+    };
+    ws.iter()
+        .filter(|w| w["monitor"].as_str() == Some(monitor))
+        .filter_map(|w| w["id"].as_i64())
+        .filter(|id| *id > 0)
+        .min()
+        .map(|id| id.to_string())
+}
+
 fn query(state: &Arc<Mutex<CompState>>) {
     let workspaces = hypr_json(&["-j", "workspaces"]);
     let clients = hypr_json(&["-j", "clients"]);

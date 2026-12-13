@@ -490,6 +490,17 @@ impl Carousel {
     }
 }
 
+/// The picker's full-bleed scrim: the output, edge to edge, at
+/// [`config::PICKER_SCRIM`] over `ink`. It doubles as the click-outside
+/// backdrop, so a click anywhere off the card closes the picker.
+pub fn scrim(sw: u32, sh: u32, ink: Rgba) -> Item {
+    Item::Rect {
+        rect: Rect::new(0, 0, sw, sh),
+        style: scene::Style::default().bg(config::alpha(ink, config::PICKER_SCRIM)),
+        tag: Some(Target::ClosePanel),
+    }
+}
+
 pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let out = app.outs.get(out_idx)?;
     let p = layout(out.screen_w, out.screen_h);
@@ -500,12 +511,11 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let inner = p.inner;
 
     let mut items: Vec<Item> = Vec::new();
-    // Backdrop: clicking outside the card closes the picker.
-    items.push(Item::Rect {
-        rect: Rect::new(0, 0, sw, sh),
-        style: scene::Style::default(),
-        tag: Some(Target::ClosePanel),
-    });
+    // Full-bleed scrim under the picker: the real wallpaper layer is behind
+    // the output, so the picker only dims it — the card stays the brightest
+    // thing on screen, and the desktop's detail is no longer legible. It is
+    // also the click-outside backdrop that closes the picker.
+    items.push(scrim(sw, sh, tk.scrim));
     // The large window.
     items.push(Item::Rect {
         rect: card,
@@ -870,6 +880,32 @@ mod tests {
         }
         assert!(!cam.is_active(), "and it settles");
         assert_eq!(cam.value(), 2.0, "on the slot it was sent to");
+    }
+
+    #[test]
+    fn the_scrim_covers_the_whole_output_with_the_config_alpha() {
+        // The scene is in logical pixels and the surface's buffer is those
+        // times the output scale, so an output-sized rect is edge to edge at
+        // every scale.
+        for (sw, sh) in [(2560, 1440), (1280, 720), (640, 360), (1920, 1080)] {
+            let item = scrim(sw, sh, [0, 0, 0, 255]);
+            let Item::Rect { rect, style, tag } = item else {
+                panic!("the scrim is a rect");
+            };
+            assert_eq!(rect, Rect::new(0, 0, sw, sh), "at {sw}x{sh}");
+            assert_eq!(
+                tag,
+                Some(Target::ClosePanel),
+                "the scrim is the click-outside backdrop"
+            );
+            let bg = style.bg.expect("the scrim paints");
+            assert_eq!(
+                bg[3],
+                (config::PICKER_SCRIM * 255.0).round() as u8,
+                "its alpha is the config value"
+            );
+            assert_eq!(&bg[..3], &[0, 0, 0], "black over the wallpaper");
+        }
     }
 
     #[test]

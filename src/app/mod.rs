@@ -3,6 +3,7 @@
 pub mod control;
 pub mod input;
 pub mod outs;
+pub mod picker_screen;
 pub mod render;
 pub mod surface;
 pub mod wallpaper;
@@ -37,6 +38,8 @@ use crate::ui::anim::{Anim, Ease, Tween};
 use crate::ui::render::font::FontSet;
 
 use surface::{sid, Kind, Out, Surf};
+
+use picker_screen::PickerScreen;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Change {
@@ -120,6 +123,9 @@ pub struct AppState {
     pub wall_scroll: Anim,
     /// The picker's seven cards, each following its own size, fade and pan.
     pub wall_cards: crate::panels::wallpaper::Carousel,
+    /// The monitor the picker took over, while it owns one: the empty
+    /// workspace it put behind the picker and the bar it hid.
+    pub picker_screen: Option<PickerScreen>,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
 }
@@ -138,7 +144,7 @@ impl AppState {
         let launcher = crate::bar::launcher_data::LauncherData::load();
         model.apps = launcher.apps.clone();
         let shared = worker.shared.clone();
-        Self {
+        let app = Self {
             comp: None,
             shm: None,
             xdg: None,
@@ -185,8 +191,13 @@ impl AppState {
             wall_thumbs_pending: HashSet::new(),
             wall_scroll: crate::panels::wallpaper::camera(),
             wall_cards: crate::panels::wallpaper::Carousel::default(),
+            picker_screen: None,
             dash_off: Vec::new(),
-        }
+        };
+        // A previous pilo may have been killed while the picker owned a
+        // monitor: put that monitor back before anything is drawn.
+        picker_screen::recover();
+        app
     }
 
     pub fn notif_fd(&self) -> Option<i32> {
@@ -803,6 +814,7 @@ impl AppState {
             || self.panel_t.is_active()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
+            || self.outs.iter().any(|o| o.picker_away.is_active())
             || (self.model.panel == Some(Panel::Wallpaper) && self.wall_cards.is_active())
             || self.dash_open.iter().any(|a| a.is_active())
             || self.dash_slider.iter().any(|a| a.is_active())
@@ -951,6 +963,13 @@ impl AppState {
                 out.bar.change = Change::Full;
             }
         }
+        for out in &mut self.outs {
+            // The settling frame changes the value too, so it is painted.
+            let before = out.picker_away.value();
+            if out.picker_away.step(dt) || out.picker_away.value() != before {
+                out.bar.change = Change::Full;
+            }
+        }
         if self.panel_t.is_active() {
             let dash = self.model.panel == Some(Panel::Dashboard);
             for out in &mut self.outs {
@@ -982,10 +1001,22 @@ impl AppState {
             }
         }
 
+        // The picker only owns its monitor while it is the open panel: give
+        // the workspace and the bar back as soon as it is not, whatever closed
+        // it (the fade below finishing, motion off, another panel replacing
+        // it, the output unplugging).
+        if self.picker_screen.is_some() && self.model.panel != Some(Panel::Wallpaper) {
+            self.leave_picker_screen();
+        }
+
         if self.panel_closing && !self.panel_t.is_active() {
             let was_dashboard = self.model.panel == Some(Panel::Dashboard);
             self.model.panel = None;
             self.panel_closing = false;
+            // The last step of the close restores the monitor in the same
+            // frame the panel goes away, not on the next loop iteration
+            // (which can be up to a second later when nothing else is dirty).
+            self.leave_picker_screen();
             self.apply_dashboard_zone();
             self.dirty_all();
             if self.hide_after_panel {
@@ -1048,7 +1079,14 @@ impl AppState {
 
     pub fn apply_zones(&mut self) {
         let zone = self.bar_zone();
-        for out in &mut self.outs {
+        // The picker takes only its own output's strip: every other monitor
+        // keeps the bar's zone.
+        let picker_out = self
+            .picker_screen
+            .as_ref()
+            .and_then(|s| self.outs.iter().position(|o| o.name == s.monitor));
+        for (i, out) in self.outs.iter_mut().enumerate() {
+            let zone = if Some(i) == picker_out { -1 } else { zone };
             if out.bar_zone == zone {
                 continue;
             }
@@ -1098,6 +1136,29 @@ impl AppState {
             }
             out.dashboard_zone = zone;
         }
+    }
+
+    /// The picker no longer owns its monitor: give the workspace back exactly
+    /// once, and let the bar in again if it was there before. Every close path
+    /// ends up here — Escape, an outside click, `pilo close`, another panel
+    /// replacing the picker, or the output going away.
+    pub fn leave_picker_screen(&mut self) {
+        let Some(screen) = self.picker_screen.take() else {
+            return;
+        };
+        let restore = screen.give_back();
+        // Only the picker's own output had its bar away: it comes back with
+        // the usual slide, unless the bar was hidden when the picker opened.
+        if let Some(out) = self.outs.iter_mut().find(|o| o.name == screen.monitor) {
+            if restore.reveal_bar {
+                out.picker_away.to(0.0);
+            } else {
+                out.picker_away.set(0.0);
+            }
+            out.bar.change = Change::Full;
+        }
+        self.apply_zones();
+        self.dirty_all();
     }
 
     pub fn reveal(&mut self) {
@@ -1303,6 +1364,12 @@ impl AppState {
         if self.model.panel.is_none() {
             return;
         }
+        // The picker gives its monitor back before its own fade starts, so a
+        // close that is interrupted (another panel, motion off, the output
+        // going away, the process stopping mid-fade) can never leave the
+        // monitor on the picker's empty workspace. Taking the state makes it
+        // run once, whichever path gets here first.
+        self.leave_picker_screen();
         self.model.power_confirm = None;
         if self.model.panel == Some(Panel::Dashboard) {
             services::bt_scan_stop(&self.services);

@@ -64,8 +64,30 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   each card follows its own damped size, fade and pan
   (`panels::wallpaper::Carousel`, seven slots keyed by picture index modulo
   7) so the band stretches and gathers. At rest every card is exactly the
-  static layout again. Only the nearest
-  thumbnails are kept in memory (`~/.cache/pilo/thumbs` holds the rest).
+  static layout again. While it is open the picker owns the invoking
+  monitor (`app::picker_screen`): that output shows `special:picker` and sits
+  on an empty named `picker` workspace (`config::PICKER_WORKSPACE`). Both are
+  needed — Hyprland draws the active workspace *below* a shown special, so the
+  special alone leaves the user's windows on screen and the empty named
+  workspace is what takes them away. Only that output's bar goes: its own
+  `Out::picker_away` slide (maxed with the auto-hide slide) takes it away and
+  its exclusive zone to -1, while every other monitor keeps its bar, its strip
+  and its input. A full-bleed scrim (`config::PICKER_SCRIM`, black over the
+  real wallpaper layer) is the click-outside backdrop. `PickerScreen::capture`
+  reads the monitor live (`hyprctl -j monitors`) on open, including a special
+  workspace the user already had shown; `set_special_workspace` takes the
+  *bare* name (`special:foo` is `foo`, `special_arg`). `close_panel` gives the
+  monitor back before its own fade (`leave_picker_screen`, which takes the
+  state once), restoring the workspace and then the special and sliding the
+  bar back in only if it was revealed. `picker_screen::recover` runs once at
+  startup: a monitor a killed pilo left on `picker` (or on
+  `special:picker`) goes back to its lowest numbered workspace and that
+  special is cleared — read from the compositor, so nothing is written down.
+  Each transition is *one* `hyprctl eval` (a called function holding
+  `local m = hl.get_monitor(…); m:set_special_workspace(…); m:set_workspace(…)`),
+  so no frame can render between the special and the workspace.
+  Only the nearest thumbnails are kept in memory (`~/.cache/pilo/thumbs`
+  holds the rest).
   `panels::wallpaper::layout` sizes the card from the output's **logical**
   size (80%, never more) and shrinks the 0.68-of-the-card stage to the band
   between the header and the name/footer rows, so a small logical screen (a

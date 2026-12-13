@@ -497,6 +497,16 @@ pub const WALLPAPER_DIRS: &[&str] = &["Pictures/Wallpapers", "Pictures"];
 /// Default auto-rotation interval.
 pub const WALLPAPER_MINUTES: u32 = 5;
 
+/// The empty named workspace the wallpaper picker puts the invoking monitor
+/// on while it is open (`app::picker_screen`): a named workspace has no
+/// number, nothing can be on it, and Hyprland destroys it as soon as the
+/// picker gives the monitor back.
+pub const PICKER_WORKSPACE: &str = "picker";
+/// The picker's full-bleed scrim under the card: black at this alpha, so the
+/// real wallpaper layer behind reads as a dimmed picture, the card stays the
+/// brightest thing on screen, and no desktop detail is legible.
+pub const PICKER_SCRIM: f32 = 0.55;
+
 pub const MONO_FONTS: &[&str] = &[
     "/home/pilo/.local/share/fonts/FiraCodeNerdFont-Regular.ttf",
     "/usr/share/fonts/truetype/firacode/FiraCodeNerdFont-Regular.ttf",
