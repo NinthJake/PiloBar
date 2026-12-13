@@ -28,11 +28,23 @@ use std::path::PathBuf;
 use crate::config;
 use crate::services::compositor;
 
+/// The picker's own name for one takeover: the fixed prefix and this
+/// process's id, so it can never be a name a user gave a workspace. Only one
+/// pilo can run, so the live takeover's name is unique; the state file carries
+/// it across a crash, where the dead process's name is what the monitor still
+/// shows.
+pub fn unique_name() -> String {
+    format!("{}-{}", config::PICKER_WORKSPACE, std::process::id())
+}
+
 /// What the invoking monitor showed before the picker took it over.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PickerScreen {
     /// The output the picker took.
     pub monitor: String,
+    /// The picker's own workspace/special name for this takeover
+    /// (`pilo-picker-<pid>`), as written down in the state file.
+    pub name: String,
     /// The workspace it showed, as a dispatcher selector (`3`, `name:code`).
     pub workspace: String,
     /// The special workspace it had open, by the bare name the dispatcher
@@ -59,12 +71,10 @@ pub fn open_calls(s: &PickerScreen) -> Vec<String> {
     if s.monitor.is_empty() {
         return Vec::new();
     }
+    let name = s.takeover_name();
     vec![
-        format!("m:set_special_workspace({:?})", config::PICKER_WORKSPACE),
-        format!(
-            "m:set_workspace({:?})",
-            format!("name:{}", config::PICKER_WORKSPACE)
-        ),
+        format!("m:set_special_workspace({name:?})"),
+        format!("m:set_workspace({:?})", format!("name:{name}")),
     ]
 }
 
@@ -141,6 +151,7 @@ fn remember(s: &PickerScreen) {
     }
     let body = serde_json::json!({
         "monitor": s.monitor,
+        "name": s.takeover_name(),
         "workspace": s.workspace,
         "special": s.special,
         "bar_hidden": s.bar_hidden,
@@ -169,6 +180,13 @@ fn remembered() -> Option<PickerScreen> {
     }
     Some(PickerScreen {
         monitor: monitor.to_string(),
+        // A file written before the name was unique recorded the fixed one;
+        // it is still matched exactly, never by prefix.
+        name: v["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(config::PICKER_WORKSPACE)
+            .to_string(),
         workspace: workspace.to_string(),
         special: v["special"].as_str().map(str::to_string),
         bar_hidden: v["bar_hidden"].as_bool().unwrap_or(false),
@@ -177,11 +195,26 @@ fn remembered() -> Option<PickerScreen> {
 
 // -------------------------------------------------------------- recovery --
 
+/// Whether a workspace (`name:…`) or special (`special:…`) entry as
+/// `monitors -j` reports it is one the picker made: the exact `name` the
+/// state file recorded, or — for a start with no usable file — any name with
+/// the picker's prefix *and its separator*. A user workspace called exactly
+/// `pilo-picker` has no separator, so it is never one of the picker's.
+fn picker_made(full: &str, kind: &str, name: Option<&str>) -> bool {
+    let Some(rest) = full.strip_prefix(kind) else {
+        return false;
+    };
+    match name {
+        Some(name) => rest == name,
+        None => rest.starts_with(&format!("{}-", config::PICKER_WORKSPACE)),
+    }
+}
+
 /// Whether these are the picker's own workspace and special: what a monitor
 /// left behind by a killed pilo still shows.
-fn on_picker(workspace: &str, special: &str) -> bool {
-    workspace == format!("name:{}", config::PICKER_WORKSPACE)
-        || special == format!("special:{}", config::PICKER_WORKSPACE)
+fn on_picker(s: &PickerScreen, workspace: &str, special: &str) -> bool {
+    picker_made(workspace, "name:", Some(&s.name))
+        || picker_made(special, "special:", Some(&s.name))
 }
 
 /// What a start puts back, given what the file remembers (`None` when there
@@ -190,11 +223,12 @@ fn on_picker(workspace: &str, special: &str) -> bool {
 /// The file wins: it names the workspace and the special the monitor had
 /// before the crash, so both come back exactly. Only without it (or with a
 /// file whose monitor has since moved on) is the stateless rule used, and it
-/// is deliberately narrow: a monitor showing the picker's empty workspace
-/// *and* its special is pilo's (a crash leaves both, a clean close leaves
-/// neither), so it goes back to its lowest numbered workspace and the special
-/// is cleared. A workspace a user made and called `pilo-picker` is theirs: it
-/// has no such special over it, so it is never moved.
+/// is deliberately narrow: a monitor showing a workspace *and* a special with
+/// the picker's prefix (`pilo-picker-`) is pilo's (a crash leaves both, a
+/// clean close leaves neither), so it goes back to its lowest numbered
+/// workspace and the special is cleared. A workspace a user made and called
+/// `pilo-picker` is theirs: pilo never makes a name without the `-<pid>`
+/// suffix, so it is never matched, let alone moved.
 pub fn recovery(
     recalled: Option<PickerScreen>,
     screens: &[(String, String, String)],
@@ -206,16 +240,16 @@ pub fn recovery(
     if let Some(recalled) = recalled {
         let still_taken = screens
             .iter()
-            .any(|(m, ws, sp)| *m == recalled.monitor && on_picker(ws, sp));
+            .any(|(m, ws, sp)| *m == recalled.monitor && on_picker(&recalled, ws, sp));
         if still_taken {
             return vec![restore(&recalled)];
         }
     }
     let mut out = Vec::new();
     for (monitor, workspace, special) in screens {
-        let stranded_special = *special == format!("special:{}", config::PICKER_WORKSPACE);
+        let stranded_special = picker_made(special, "special:", None);
         let mut calls = Vec::new();
-        if *workspace == format!("name:{}", config::PICKER_WORKSPACE) && stranded_special {
+        if picker_made(workspace, "name:", None) && stranded_special {
             let back = first_normal(monitor).unwrap_or_else(|| "1".into());
             calls.push(format!("m:set_workspace({back:?})"));
         }
@@ -266,12 +300,24 @@ pub fn recover() {
 // -------------------------------------------------------------- takeover --
 
 impl PickerScreen {
+    /// The picker's own name for this takeover: `pilo-picker-<pid>`, built
+    /// once here and carried in the state file; the name recovered from a
+    /// crash is the recorded one, not this process's.
+    pub fn takeover_name(&self) -> String {
+        if self.name.is_empty() {
+            unique_name()
+        } else {
+            self.name.clone()
+        }
+    }
+
     /// Capture the monitor's state as it is right now: read live from the
     /// compositor, never from a polled copy that may be a second old.
     pub fn capture(monitor: &str, bar_hidden: bool) -> Option<Self> {
         let (workspace, special) = compositor::monitor_screen(monitor)?;
         Some(Self {
             monitor: monitor.to_string(),
+            name: unique_name(),
             workspace,
             special: special_arg(&special),
             bar_hidden,
@@ -315,7 +361,10 @@ impl Takeover {
 
     /// Hold a screen without touching the compositor (the tests and the
     /// startup repair need no takeover).
-    pub fn hold(&mut self, screen: PickerScreen) {
+    pub fn hold(&mut self, mut screen: PickerScreen) {
+        if screen.name.is_empty() {
+            screen.name = unique_name();
+        }
         self.0 = Some(screen);
     }
 
@@ -353,6 +402,7 @@ mod tests {
     fn screen(special: Option<&str>, bar_hidden: bool) -> PickerScreen {
         PickerScreen {
             monitor: "DP-1".into(),
+            name: unique_name(),
             workspace: "3".into(),
             special: special.map(str::to_string),
             bar_hidden,
@@ -381,14 +431,20 @@ mod tests {
 
     #[test]
     fn opening_shows_the_pickers_special_and_an_empty_workspace_under_it() {
-        let calls = open_calls(&screen(None, false));
+        let s = screen(None, false);
+        let name = s.takeover_name();
+        assert!(
+            name.starts_with("pilo-picker-"),
+            "the name carries the pid, so no user workspace is called it: {name}"
+        );
+        let calls = open_calls(&s);
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert!(
-            calls[0].contains("set_special_workspace(\"pilo-picker\")"),
+            calls[0].contains(&format!("set_special_workspace({name:?})")),
             "the picker's own special workspace is what monitors -j shows: {calls:?}"
         );
         assert!(
-            calls[1].contains("set_workspace(\"name:pilo-picker\")"),
+            calls[1].contains(&format!("set_workspace({:?})", format!("name:{name}"))),
             "the empty workspace under it is what hides the windows: {calls:?}"
         );
         // Nothing at all when there is no monitor to take.
@@ -410,9 +466,9 @@ mod tests {
             .is_empty(),
             "a workspace the user called picker is theirs"
         );
-        // Even the picker's own name is the user's to use: without the
-        // picker's special over it, an empty named `pilo-picker` was not left
-        // there by a crash (a crash leaves both).
+        // Even the prefix on its own is the user's to use: pilo's names carry
+        // the `-<pid>` separator, so an empty named `pilo-picker` was never
+        // one of its takeovers (a crash leaves the workspace *and* its special).
         assert!(
             recovery(
                 None,
@@ -420,7 +476,42 @@ mod tests {
                 &first
             )
             .is_empty(),
-            "and so is a workspace the user called pilo-picker"
+            "and so is a workspace the user called exactly pilo-picker"
+        );
+        assert!(
+            recovery(
+                None,
+                &[(
+                    "DP-1".into(),
+                    "name:pilo-picker".into(),
+                    "special:pilo-picker".into()
+                )],
+                &first
+            )
+            .is_empty(),
+            "a special called exactly pilo-picker is not the picker's either"
+        );
+        // What a crash does leave is the workspace and the special with the
+        // separator, and that monitor is put back.
+        let plan = recovery(
+            None,
+            &[(
+                "DP-1".into(),
+                "name:pilo-picker-4242".into(),
+                "special:pilo-picker-4242".into(),
+            )],
+            &first,
+        );
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].calls[0].contains("set_workspace(\"3\")"),
+            "the picker's own workspace is moved back: {:?}",
+            plan[0].calls
+        );
+        assert!(
+            plan[0].calls[1].contains("set_special_workspace(nil)"),
+            "and its special cleared: {:?}",
+            plan[0].calls
         );
     }
 
@@ -537,17 +628,18 @@ mod tests {
         // repair would guess.
         let recalled = PickerScreen {
             monitor: "DP-1".into(),
+            name: "pilo-picker-4242".into(),
             workspace: "name:code".into(),
             special: Some("scratchpad".into()),
             bar_hidden: true,
         };
         let screens = vec![(
             "DP-1".to_string(),
-            "name:pilo-picker".to_string(),
-            "special:pilo-picker".to_string(),
+            "name:pilo-picker-4242".to_string(),
+            "special:pilo-picker-4242".to_string(),
         )];
         let first = |_: &str| Some("1".to_string());
-        let plan = recovery(Some(recalled), &screens, &first);
+        let plan = recovery(Some(recalled.clone()), &screens, &first);
         assert_eq!(plan.len(), 1, "{plan:?}");
         assert_eq!(plan[0].monitor, "DP-1");
         assert!(
@@ -560,14 +652,28 @@ mod tests {
             "and the special exactly as it was: {:?}",
             plan[0].calls
         );
+        // The file names the takeover it wrote down, not this process's: a
+        // monitor still on another name is not the one that crashed.
+        let screens = vec![(
+            "DP-1".to_string(),
+            "name:pilo-picker-7777".to_string(),
+            "special:pilo-picker-7777".to_string(),
+        )];
+        let plan = recovery(Some(recalled), &screens, &|_| Some("2".to_string()));
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].calls[0].contains("set_workspace(\"2\")"),
+            "a monitor showing another takeover's name falls to the stateless rule: {:?}",
+            plan[0].calls
+        );
     }
 
     #[test]
     fn recover_without_a_file_uses_the_lowest_numbered_workspace() {
         let screens = vec![(
             "DP-1".to_string(),
-            "name:pilo-picker".to_string(),
-            "special:pilo-picker".to_string(),
+            "name:pilo-picker-4242".to_string(),
+            "special:pilo-picker-4242".to_string(),
         )];
         let first = |m: &str| (m == "DP-1").then(|| "7".to_string());
         let plan = recovery(None, &screens, &first);
@@ -595,7 +701,7 @@ mod tests {
         let screens = vec![(
             "DP-1".to_string(),
             "2".to_string(),
-            "special:pilo-picker".to_string(),
+            "special:pilo-picker-4242".to_string(),
         )];
         let asked = std::cell::Cell::new(false);
         let plan = recovery(None, &screens, &|_| {
@@ -650,6 +756,11 @@ mod tests {
         assert!(
             dir.join("pilo/picker.json").is_file(),
             "at $XDG_STATE_HOME/pilo/picker.json"
+        );
+        let body = std::fs::read_to_string(dir.join("pilo/picker.json")).expect("the state file");
+        assert!(
+            body.contains(&format!("\"name\":{:?}", s.takeover_name())),
+            "the name this takeover made is written down for the next start: {body}"
         );
         forget();
         assert_eq!(remembered(), None, "and is gone after the dispatchers");

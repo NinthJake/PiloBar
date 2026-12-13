@@ -1002,10 +1002,11 @@ impl AppState {
             }
         }
 
-        // The picker only owns its monitor while it is the open panel: give
-        // the workspace and the bar back as soon as it is not, whatever closed
-        // it (the fade below finishing, motion off, another panel replacing
-        // it, the output unplugging).
+        // The picker only owns its monitor while it is the open panel: every
+        // close that is not its own fade — another panel replacing it, motion
+        // off, the output unplugging — gives the workspace and the bar back at
+        // once. The picker's fade keeps the takeover until its last frame (a
+        // toggle then reopens it untouched), which is the release below.
         if self.picker_screen.is_held() && self.model.panel != Some(Panel::Wallpaper) {
             self.leave_picker_screen();
         }
@@ -1017,6 +1018,7 @@ impl AppState {
             // The last step of the close restores the monitor in the same
             // frame the panel goes away, not on the next loop iteration
             // (which can be up to a second later when nothing else is dirty).
+            // This is the only release for the picker's own fade.
             self.leave_picker_screen();
             self.apply_dashboard_zone();
             self.dirty_all();
@@ -1376,12 +1378,13 @@ impl AppState {
         if self.model.panel.is_none() {
             return;
         }
-        // The picker gives its monitor back before its own fade starts, so a
-        // close that is interrupted (another panel, motion off, the output
-        // going away, the process stopping mid-fade) can never leave the
-        // monitor on the picker's empty workspace. Taking the state makes it
-        // run once, whichever path gets here first.
-        self.leave_picker_screen();
+        // The picker keeps its monitor until the fade is over: the takeover
+        // is released where `panel` becomes `None` (the frame loop's
+        // completion), so a toggle that lands mid-fade reopens the picker
+        // instead of handing the screen back and taking it again. Every other
+        // way the picker stops being the panel (another panel replacing it,
+        // motion off, the output unplugging) is covered by the frame loop's
+        // own check.
         self.model.power_confirm = None;
         if self.model.panel == Some(Panel::Dashboard) {
             services::bt_scan_stop(&self.services);
