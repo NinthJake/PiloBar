@@ -64,6 +64,9 @@ pub struct Ready {
     pub landed: bool,
     /// The bar's reveal has settled on the picker's output.
     pub bar: bool,
+    /// A different picture is now the change on that output (an IPC `next`,
+    /// the rotation): the fill has nothing to hand over any more.
+    pub superseded: bool,
     /// Motion is on. Off, the whole sequence is one frame.
     pub motion: bool,
 }
@@ -141,6 +144,14 @@ impl Fill {
         self.moved = false;
         if self.phase == Phase::Closed {
             return Action::None;
+        }
+        if r.superseded {
+            // Another change (an IPC next, the rotation) is now what the layer
+            // will show: the card's picture is no longer the picture being
+            // applied, so there is nothing to hand over — close like a cancel
+            // instead of waiting for a landing that can no longer come.
+            self.phase = Phase::Closed;
+            return Action::Abort;
         }
         if !r.motion {
             // The card is at the output rect, the bar is there and the switch
@@ -336,6 +347,7 @@ impl AppState {
                 source,
                 landed,
                 bar,
+                superseded: ws.want.as_ref().is_some_and(|w| w != &path),
                 motion: config::motion_on(),
             }
         };
@@ -497,6 +509,7 @@ mod tests {
             landed,
             bar,
             motion: true,
+            ..Ready::default()
         }
     }
 
@@ -543,6 +556,23 @@ mod tests {
         // Nothing runs a second time.
         assert_eq!(f.step(DT, ready(true, true, true)), Action::None);
         assert_eq!(f.phase(), Phase::Closed);
+    }
+
+    #[test]
+    fn a_change_that_supersedes_the_fill_closes_it_at_once() {
+        // An IPC next or the rotation makes another picture the one the layer
+        // will show: waiting for the fill's picture to land would hold a
+        // full-screen card on a change that is gone.
+        let mut f = Fill::new(true);
+        let r = Ready {
+            source: true,
+            superseded: true,
+            motion: true,
+            ..Ready::default()
+        };
+        assert_eq!(f.step(DT, r), Action::Abort);
+        assert_eq!(f.phase(), Phase::Closed);
+        assert_eq!(f.step(DT, r), Action::None, "and it stays closed");
     }
 
     #[test]

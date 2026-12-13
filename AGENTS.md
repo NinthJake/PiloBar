@@ -118,8 +118,9 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   bar that was auto-hidden stays hidden: an apply never reveals it (T29's
   rule). Only a `set` of a picture outside the picker's folder has no card to
   grow, so it leaves the picker as it was. A close during the sequence cancels
-  it to the ordinary instant close; motion off does the whole thing in one
-  frame.
+  it to the ordinary instant close; a change that replaces the fill's picture
+  (an IPC next, the rotation) cancels it the same way; motion off does the
+  whole thing in one frame.
   Only the nearest thumbnails are kept in memory (`~/.cache/pilo/thumbs`
   holds the rest).
   `panels::wallpaper::layout` sizes the card from the output's **logical**
