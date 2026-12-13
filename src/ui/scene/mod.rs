@@ -185,6 +185,7 @@ impl<'a> CpuRenderer<'a> {
                     clip,
                     pan,
                     skew,
+                    zoom,
                     opacity,
                     ..
                 } => {
@@ -193,7 +194,8 @@ impl<'a> CpuRenderer<'a> {
                         buf.blit_rounded(*rect, *radius, &src.px);
                     } else {
                         buf.blit_cover(
-                            *rect, *radius, *clip, &src.px, src.w, src.h, *pan, *skew, *opacity,
+                            *rect, *radius, *clip, &src.px, src.w, src.h, *pan, *skew, *zoom,
+                            *opacity,
                         );
                     }
                 }

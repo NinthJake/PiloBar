@@ -1158,6 +1158,11 @@ impl AppState {
     }
 
     fn wallpaper_key(&mut self, key: Key) {
+        // The apply sequence is not interrupted by the picker's own keys: only
+        // Escape (handled before this) can stop it.
+        if self.picker_fill.is_some() {
+            return;
+        }
         let n = self.model.wallpapers.len();
         if n == 0 {
             return;

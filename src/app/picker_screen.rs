@@ -111,6 +111,13 @@ pub struct Restore {
 /// its special workspace exactly as it was — shown again if it was, cleared
 /// if it was not (the picker's own special is what is showing meanwhile, and
 /// it is empty, so the workspace coming back first shows nothing over it).
+///
+/// The order is the one that cannot show the user's windows under the picker's
+/// empty special longer than the switch itself: the workspace comes back under
+/// the special, and the special's own state replaces it at once. Both
+/// statements ride one `hyprctl eval` ([`chunk`]), so no frame renders between
+/// them; T30 runs this after the fill has landed the wallpaper and the bar, so
+/// the switch is the last thing the user sees.
 pub fn restore(s: &PickerScreen) -> Restore {
     if s.monitor.is_empty() {
         return Restore {

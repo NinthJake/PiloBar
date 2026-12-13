@@ -3,6 +3,7 @@
 pub mod control;
 pub mod input;
 pub mod outs;
+pub mod picker_fill;
 pub mod picker_screen;
 pub mod render;
 pub mod surface;
@@ -39,6 +40,7 @@ use crate::ui::render::font::FontSet;
 
 use surface::{sid, Kind, Out, Surf};
 
+use picker_fill::PickerFill;
 use picker_screen::Takeover;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -127,6 +129,12 @@ pub struct AppState {
     /// workspace it put behind the picker and the bar it hid. Holding it in
     /// one place is what makes the restore run once.
     pub picker_screen: Takeover,
+    /// The apply sequence (T30): the chosen card growing to the output, the
+    /// layer landing under it, the bar, then the monitor going back.
+    pub picker_fill: Option<PickerFill>,
+    /// A picker prefetch the worker is decoding, so it is asked for once:
+    /// (output, picture, width, height).
+    pub wall_preview_asked: Option<(usize, PathBuf, u32, u32)>,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
 }
@@ -193,6 +201,8 @@ impl AppState {
             wall_scroll: crate::panels::wallpaper::camera(),
             wall_cards: crate::panels::wallpaper::Carousel::default(),
             picker_screen: Takeover::default(),
+            picker_fill: None,
+            wall_preview_asked: None,
             dash_off: Vec::new(),
         };
         // A previous pilo may have been killed while the picker owned a
@@ -813,6 +823,7 @@ impl AppState {
         self.slide.is_active()
             || self.flare.is_active()
             || self.panel_t.is_active()
+            || self.picker_fill.is_some()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
             || self.outs.iter().any(|o| o.picker_away.is_active())
@@ -883,6 +894,9 @@ impl AppState {
         self.flare.step(dt);
         self.panel_t.step(dt);
         self.step_wallpaper_anim(dt);
+        // The picker's apply sequence (T30) rides the same clock: it reads the
+        // wallpaper layer's state, so it steps after the fades.
+        self.step_picker_fill(dt);
         if let Some(w) = self.settings_win.as_mut() {
             w.step(dt);
         }
@@ -955,6 +969,9 @@ impl AppState {
                 o.overlay.change = Change::Full;
             }
         }
+        // The picker comes to rest on a picture: fetch its full-size decode
+        // now, so Enter can grow the card at once (T30).
+        self.step_wall_preview();
 
         // Tweens are driven here, so the surfaces they move must be marked
         // dirty on every step — otherwise a frame lands mid-animation and
@@ -1006,8 +1023,13 @@ impl AppState {
         // close that is not its own fade — another panel replacing it, motion
         // off, the output unplugging — gives the workspace and the bar back at
         // once. The picker's fade keeps the takeover until its last frame (a
-        // toggle then reopens it untouched), which is the release below.
-        if self.picker_screen.is_held() && self.model.panel != Some(Panel::Wallpaper) {
+        // toggle then reopens it untouched), which is the release below. While
+        // the fill runs, the sequence owns the takeover: it drops the card
+        // before the monitor is given back.
+        if self.picker_fill.is_none()
+            && self.picker_screen.is_held()
+            && self.model.panel != Some(Panel::Wallpaper)
+        {
             self.leave_picker_screen();
         }
 
@@ -1083,8 +1105,15 @@ impl AppState {
     pub fn apply_zones(&mut self) {
         let zone = self.bar_zone();
         // The picker takes only its own output's strip: every other monitor
-        // keeps the bar's zone.
-        let picker = self.picker_screen.screen().map(|s| s.monitor.as_str());
+        // keeps the bar's zone. Once the fill's bar phase starts, that output
+        // stops being taken for the bar — the bar reserves its strip again
+        // while the picker still owns the workspace, so the switch behind it
+        // is already tiled for the bar.
+        let picker = self
+            .picker_screen
+            .screen()
+            .map(|s| s.monitor.as_str())
+            .filter(|m| !self.picker_bar_is_in(m));
         for out in &mut self.outs {
             let zone = out_zone(picker, &out.name, zone);
             if out.bar_zone == zone {
@@ -1136,6 +1165,15 @@ impl AppState {
             }
             out.dashboard_zone = zone;
         }
+    }
+
+    /// The picker's fill has begun bringing its own output's bar back (T30):
+    /// from then the bar reserves its strip again, though the picker still
+    /// owns the workspace.
+    fn picker_bar_is_in(&self, monitor: &str) -> bool {
+        self.picker_fill.as_ref().is_some_and(|f| {
+            f.seq.bar_shown() && self.outs.get(f.out).is_some_and(|o| o.name == monitor)
+        })
     }
 
     /// The picker no longer owns its monitor: give the workspace back exactly
@@ -1378,6 +1416,14 @@ impl AppState {
         if self.model.panel.is_none() {
             return;
         }
+        // A close during the fill's sequence cancels it: the picker goes now
+        // and the committed wallpaper lands when it lands (no grow, no bar
+        // reveal) — the same instant close any other path gets.
+        if let Some(fill) = self.picker_fill.as_ref() {
+            let out = fill.out;
+            self.finish_picker_fill(out, false);
+            return;
+        }
         // The picker keeps its monitor until the fade is over: the takeover
         // is released where `panel` becomes `None` (the frame loop's
         // completion), so a toggle that lands mid-fade reopens the picker
@@ -1397,15 +1443,7 @@ impl AppState {
             self.wall_thumbs_pending.clear();
         }
         if !config::motion_on() {
-            self.model.panel = None;
-            self.panel_closing = false;
-            self.apply_dashboard_zone();
-            self.dirty_all();
-            if self.hide_after_panel {
-                self.hide_after_panel = false;
-                self.hide_bar_now();
-            }
-            self.schedule_hide();
+            self.close_panel_now();
             return;
         }
         self.panel_closing = true;
@@ -1435,6 +1473,23 @@ impl AppState {
         }
         self.schedule_hide();
         self.dirty_all();
+    }
+
+    /// The panel goes away in this frame, with no close fade: motion off, and
+    /// the end of the picker's fill, where the card has already become the
+    /// wallpaper and must not be faded out over the old one.
+    pub(crate) fn close_panel_now(&mut self) {
+        self.model.panel = None;
+        self.panel_closing = false;
+        self.wall_thumbs.clear();
+        self.wall_thumbs_pending.clear();
+        self.apply_dashboard_zone();
+        self.dirty_all();
+        if self.hide_after_panel {
+            self.hide_after_panel = false;
+            self.hide_bar_now();
+        }
+        self.schedule_hide();
     }
 
     pub fn panel_rect(&self, out_idx: usize, w: u32, h: u32) -> (u32, u32) {

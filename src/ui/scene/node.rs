@@ -61,6 +61,10 @@ pub enum Item {
         pan: f32,
         /// Horizontal top-edge shift in pixels: the parallelogram slant.
         skew: f32,
+        /// Extra cover zoom: 1.12 leaves the carousel spare pixels to pan
+        /// through, 1.0 is the exact cover (the picker's fill ends on the
+        /// wallpaper layer's own picture, so the two must not differ).
+        zoom: f32,
         /// 0..1, multiplied into the blend coverage.
         opacity: f32,
         tag: Option<Target>,
@@ -221,6 +225,7 @@ impl Node {
                     clip: None,
                     pan: 0.0,
                     skew: 0.0,
+                    zoom: 1.12,
                     opacity: 1.0,
                     tag: i.tag.clone(),
                 });
