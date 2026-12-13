@@ -15,6 +15,15 @@
 //! open, and [`restore`] turns it back into the dispatchers to run on close —
 //! so every close path (Escape, an outside click, `pilo close`, another panel
 //! replacing the picker, the output going away) restores the same state, once.
+//!
+//! The takeover is also written down (`$XDG_STATE_HOME/pilo/picker.json`)
+//! while it is in force: a pilo that is killed mid-picker cannot put the
+//! monitor back itself, and the stateless repair at the next start only knows
+//! where a monitor *may* go (its lowest numbered workspace), not the one it
+//! showed. The file is the truth when it is there; the stateless rule is only
+//! the fallback for a start that finds no usable file.
+
+use std::path::PathBuf;
 
 use crate::config;
 use crate::services::compositor;
@@ -78,6 +87,9 @@ pub fn chunk(monitor: &str, calls: &[String]) -> Option<String> {
 /// What a close has to put back.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Restore {
+    /// The output the calls are for (they are written against `m`, the monitor
+    /// [`chunk`] names).
+    pub monitor: String,
     /// Compositor dispatchers, in order.
     pub calls: Vec<String>,
     /// The bar was revealed before opening, so it comes back with its usual
@@ -92,6 +104,7 @@ pub struct Restore {
 pub fn restore(s: &PickerScreen) -> Restore {
     if s.monitor.is_empty() {
         return Restore {
+            monitor: String::new(),
             calls: Vec::new(),
             reveal_bar: !s.bar_hidden,
         };
@@ -101,38 +114,156 @@ pub fn restore(s: &PickerScreen) -> Restore {
         None => "m:set_special_workspace(nil)".to_string(),
     };
     Restore {
+        monitor: s.monitor.clone(),
         calls: vec![format!("m:set_workspace({:?})", s.workspace), special],
         reveal_bar: !s.bar_hidden,
     }
 }
 
-/// A pilo that was killed while the picker owned a monitor leaves it on
-/// `picker` (and on `special:picker`): at startup any monitor still showing
-/// either is put back on its first normal workspace, with that special
-/// cleared. Read from the compositor, so it needs nothing written down.
+// ------------------------------------------------------------ state file --
+
+/// Where the takeover is written down while it is in force
+/// (`$XDG_STATE_HOME/pilo/picker.json`).
+fn state_file() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("pilo/picker.json"))
+}
+
+fn remember(s: &PickerScreen) {
+    let Some(path) = state_file() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let body = serde_json::json!({
+        "monitor": s.monitor,
+        "workspace": s.workspace,
+        "special": s.special,
+        "bar_hidden": s.bar_hidden,
+    })
+    .to_string();
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn forget() {
+    if let Some(path) = state_file() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn remembered() -> Option<PickerScreen> {
+    let path = state_file()?;
+    let body = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let monitor = v["monitor"].as_str().unwrap_or_default();
+    let workspace = v["workspace"].as_str().unwrap_or_default();
+    if monitor.is_empty() || workspace.is_empty() {
+        return None;
+    }
+    Some(PickerScreen {
+        monitor: monitor.to_string(),
+        workspace: workspace.to_string(),
+        special: v["special"].as_str().map(str::to_string),
+        bar_hidden: v["bar_hidden"].as_bool().unwrap_or(false),
+    })
+}
+
+// -------------------------------------------------------------- recovery --
+
+/// Whether these are the picker's own workspace and special: what a monitor
+/// left behind by a killed pilo still shows.
+fn on_picker(workspace: &str, special: &str) -> bool {
+    workspace == format!("name:{}", config::PICKER_WORKSPACE)
+        || special == format!("special:{}", config::PICKER_WORKSPACE)
+}
+
+/// What a start puts back, given what the file remembers (`None` when there
+/// is no usable file) and what the monitors show now.
+///
+/// The file wins: it names the workspace and the special the monitor had
+/// before the crash, so both come back exactly. Only without it (or with a
+/// file whose monitor has since moved on) is the stateless rule used, and it
+/// is deliberately narrow: a monitor showing the picker's empty workspace
+/// *and* its special is pilo's (a crash leaves both, a clean close leaves
+/// neither), so it goes back to its lowest numbered workspace and the special
+/// is cleared. A workspace a user made and called `pilo-picker` is theirs: it
+/// has no such special over it, so it is never moved.
+pub fn recovery(
+    recalled: Option<PickerScreen>,
+    screens: &[(String, String, String)],
+    first_normal: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Restore> {
+    // The file wins, but only for a monitor that really still shows the
+    // picker: a stale file from an old crash must not yank a monitor the user
+    // has since moved.
+    if let Some(recalled) = recalled {
+        let still_taken = screens
+            .iter()
+            .any(|(m, ws, sp)| *m == recalled.monitor && on_picker(ws, sp));
+        if still_taken {
+            return vec![restore(&recalled)];
+        }
+    }
+    let mut out = Vec::new();
+    for (monitor, workspace, special) in screens {
+        let stranded_special = *special == format!("special:{}", config::PICKER_WORKSPACE);
+        let mut calls = Vec::new();
+        if *workspace == format!("name:{}", config::PICKER_WORKSPACE) && stranded_special {
+            let back = first_normal(monitor).unwrap_or_else(|| "1".into());
+            calls.push(format!("m:set_workspace({back:?})"));
+        }
+        if stranded_special {
+            calls.push("m:set_special_workspace(nil)".to_string());
+        }
+        if calls.is_empty() {
+            continue;
+        }
+        out.push(Restore {
+            monitor: monitor.clone(),
+            calls,
+            // A fresh start takes the bar's state from the settings.
+            reveal_bar: true,
+        });
+    }
+    out
+}
+
+/// Put back a monitor a previous pilo left on the picker's workspace. Called
+/// once at startup, before anything is drawn.
 pub fn recover() {
     let Some(screens) = compositor::monitor_screens() else {
         return;
     };
-    for (monitor, workspace, special) in screens {
-        let on_picker = workspace == format!("name:{}", config::PICKER_WORKSPACE);
-        let stranded_special = special == format!("special:{}", config::PICKER_WORKSPACE);
-        if !on_picker && !stranded_special {
-            continue;
-        }
-        if on_picker {
-            let back = compositor::first_normal_workspace(&monitor).unwrap_or_else(|| "1".into());
-            compositor::eval(format!(
-                "hl.get_monitor({monitor:?}):set_workspace({back:?})"
-            ));
-        }
-        if stranded_special {
-            compositor::eval(format!(
-                "hl.get_monitor({monitor:?}):set_special_workspace(nil)"
-            ));
+    let recalled = remembered();
+    let plan = recovery(
+        recalled.clone(),
+        &screens,
+        &compositor::first_normal_workspace,
+    );
+    for r in plan {
+        if let Some(c) = chunk(&r.monitor, &r.calls) {
+            compositor::eval(c);
         }
     }
+    // Dropped only after the dispatchers, and only once its monitor is here to
+    // be put back: an unplugged output keeps the file for its return. A file
+    // whose monitor has moved on is stale and goes.
+    let back = recalled
+        .as_ref()
+        .is_none_or(|s| screens.iter().any(|(m, _, _)| *m == s.monitor));
+    if back {
+        forget();
+    }
 }
+
+// -------------------------------------------------------------- takeover --
 
 impl PickerScreen {
     /// Capture the monitor's state as it is right now: read live from the
@@ -147,20 +278,71 @@ impl PickerScreen {
         })
     }
 
-    /// Take the monitor in one compositor round trip.
+    /// Take the monitor in one compositor round trip, and write the takeover
+    /// down so a restart can undo it.
     pub fn take(&self) {
+        remember(self);
         if let Some(c) = chunk(&self.monitor, &open_calls(self)) {
             compositor::eval(c);
         }
     }
+}
 
-    /// Give it back in one compositor round trip.
-    pub fn give_back(&self) -> Restore {
-        let r = restore(self);
-        if let Some(c) = chunk(&self.monitor, &r.calls) {
-            compositor::eval(c);
+/// The takeover the app holds while the picker owns a monitor.
+///
+/// Holding it in one place is what makes the restore run exactly once: every
+/// close path — Escape, an outside click, `pilo close`, another panel
+/// replacing the picker, the output going away — ends in
+/// `AppState::leave_picker_screen`, which is a [`Takeover::release`], so
+/// whichever path gets there first puts the monitor back and the others find
+/// nothing left to do.
+#[derive(Default)]
+pub struct Takeover(Option<PickerScreen>);
+
+impl Takeover {
+    /// Take `monitor` for the picker, if the compositor can say what it shows.
+    pub fn capture(&mut self, monitor: &str, bar_hidden: bool) -> bool {
+        if self.0.is_some() {
+            return false;
         }
-        r
+        let Some(screen) = PickerScreen::capture(monitor, bar_hidden) else {
+            return false;
+        };
+        screen.take();
+        self.0 = Some(screen);
+        true
+    }
+
+    /// Hold a screen without touching the compositor (the tests and the
+    /// startup repair need no takeover).
+    pub fn hold(&mut self, screen: PickerScreen) {
+        self.0 = Some(screen);
+    }
+
+    pub fn screen(&self) -> Option<&PickerScreen> {
+        self.0.as_ref()
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The picker holds a monitor whose bar was auto-hidden before it opened:
+    /// nothing may bring the bar back until the picker lets go.
+    pub fn hides_bar(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.bar_hidden)
+    }
+
+    /// Give the monitor back: `run` gets the dispatchers (one compositor
+    /// round trip) and the takeover is forgotten only after them, so a pilo
+    /// killed inside that window still finds it written down. The second
+    /// caller finds nothing.
+    pub fn release(&mut self, run: impl FnOnce(&Restore)) -> Option<Restore> {
+        let screen = self.0.take()?;
+        let restore = restore(&screen);
+        run(&restore);
+        forget();
+        Some(restore)
     }
 }
 
@@ -175,6 +357,12 @@ mod tests {
             special: special.map(str::to_string),
             bar_hidden,
         }
+    }
+
+    fn taken(special: Option<&str>, bar_hidden: bool) -> Takeover {
+        let mut t = Takeover::default();
+        t.hold(screen(special, bar_hidden));
+        t
     }
 
     #[test]
@@ -196,15 +384,44 @@ mod tests {
         let calls = open_calls(&screen(None, false));
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert!(
-            calls[0].contains("set_special_workspace(\"picker\")"),
+            calls[0].contains("set_special_workspace(\"pilo-picker\")"),
             "the picker's own special workspace is what monitors -j shows: {calls:?}"
         );
         assert!(
-            calls[1].contains("set_workspace(\"name:picker\")"),
+            calls[1].contains("set_workspace(\"name:pilo-picker\")"),
             "the empty workspace under it is what hides the windows: {calls:?}"
         );
         // Nothing at all when there is no monitor to take.
         assert!(open_calls(&PickerScreen::default()).is_empty());
+    }
+
+    #[test]
+    fn the_picker_workspace_is_named_so_it_is_never_a_users() {
+        // `picker` was a name a user could have a workspace or a special
+        // called; every pilo start would have moved or cleared it.
+        assert_eq!(config::PICKER_WORKSPACE, "pilo-picker");
+        let first = |_: &str| Some("3".to_string());
+        assert!(
+            recovery(
+                None,
+                &[("DP-1".into(), "name:picker".into(), String::new())],
+                &first
+            )
+            .is_empty(),
+            "a workspace the user called picker is theirs"
+        );
+        // Even the picker's own name is the user's to use: without the
+        // picker's special over it, an empty named `pilo-picker` was not left
+        // there by a crash (a crash leaves both).
+        assert!(
+            recovery(
+                None,
+                &[("DP-1".into(), "name:pilo-picker".into(), String::new())],
+                &first
+            )
+            .is_empty(),
+            "and so is a workspace the user called pilo-picker"
+        );
     }
 
     #[test]
@@ -231,6 +448,7 @@ mod tests {
     #[test]
     fn a_special_workspace_that_was_shown_comes_back() {
         let r = restore(&screen(Some("scratchpad"), false));
+        assert_eq!(r.monitor, "DP-1", "the calls are for that monitor");
         assert_eq!(r.calls.len(), 2);
         assert!(
             r.calls[0].contains("set_workspace(\"3\")"),
@@ -273,6 +491,8 @@ mod tests {
             !restore(&screen(None, true)).reveal_bar,
             "an auto-hidden bar stays hidden"
         );
+        assert!(!taken(None, false).hides_bar());
+        assert!(taken(None, true).hides_bar(), "nothing may reveal it");
     }
 
     #[test]
@@ -283,14 +503,22 @@ mod tests {
     }
 
     #[test]
-    fn a_close_restores_once_because_the_state_is_taken() {
-        // `AppState::leave_picker_screen` holds the screen in an `Option` and
-        // takes it, so a second close of the same picker has nothing to put
-        // back — whichever path gets there first (Escape, a click, IPC, a
-        // replacement panel) does the restore.
-        let mut held = Some(screen(Some("scratchpad"), false));
-        assert!(held.take().is_some(), "the first close restores");
-        assert!(held.take().is_none(), "the second has nothing left");
+    fn a_close_restores_once_whichever_path_gets_there_first() {
+        // Every close path — Escape, an outside click, `pilo close`, another
+        // panel replacing the picker, the fade's last step — ends in
+        // `AppState::leave_picker_screen`, which is this release. The state is
+        // taken, so the second path has nothing to put back.
+        let mut t = taken(Some("scratchpad"), false);
+        let mut ran = Vec::new();
+        let first = t.release(|r| ran.extend(r.calls.clone()));
+        assert!(first.is_some(), "the first close restores");
+        assert_eq!(ran.len(), 2, "the workspace and the special: {ran:?}");
+        assert!(
+            t.release(|r| ran.extend(r.calls.clone())).is_none(),
+            "the second close has nothing left"
+        );
+        assert_eq!(ran.len(), 2, "and runs nothing again");
+        assert!(!t.is_held());
     }
 
     #[test]
@@ -301,5 +529,135 @@ mod tests {
             r.reveal_bar,
             "the bar is pilo's own, whatever the output did"
         );
+    }
+
+    #[test]
+    fn recover_restores_the_takeover_the_file_remembered() {
+        // What the monitor showed before the crash, not where a stateless
+        // repair would guess.
+        let recalled = PickerScreen {
+            monitor: "DP-1".into(),
+            workspace: "name:code".into(),
+            special: Some("scratchpad".into()),
+            bar_hidden: true,
+        };
+        let screens = vec![(
+            "DP-1".to_string(),
+            "name:pilo-picker".to_string(),
+            "special:pilo-picker".to_string(),
+        )];
+        let first = |_: &str| Some("1".to_string());
+        let plan = recovery(Some(recalled), &screens, &first);
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert_eq!(plan[0].monitor, "DP-1");
+        assert!(
+            plan[0].calls[0].contains("set_workspace(\"name:code\")"),
+            "the saved workspace comes back, not the lowest number: {:?}",
+            plan[0].calls
+        );
+        assert!(
+            plan[0].calls[1].contains("set_special_workspace(\"scratchpad\")"),
+            "and the special exactly as it was: {:?}",
+            plan[0].calls
+        );
+    }
+
+    #[test]
+    fn recover_without_a_file_uses_the_lowest_numbered_workspace() {
+        let screens = vec![(
+            "DP-1".to_string(),
+            "name:pilo-picker".to_string(),
+            "special:pilo-picker".to_string(),
+        )];
+        let first = |m: &str| (m == "DP-1").then(|| "7".to_string());
+        let plan = recovery(None, &screens, &first);
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].calls[0].contains("set_workspace(\"7\")"),
+            "the monitor's own lowest workspace: {:?}",
+            plan[0].calls
+        );
+        assert!(
+            plan[0].calls[1].contains("set_special_workspace(nil)"),
+            "and the stranded special cleared: {:?}",
+            plan[0].calls
+        );
+        // With nothing to go back to, workspace 1 rather than nothing.
+        let plan = recovery(None, &screens, &|_| None);
+        assert!(
+            plan[0].calls[0].contains("set_workspace(\"1\")"),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn recover_clears_a_stranded_special_alone() {
+        let screens = vec![(
+            "DP-1".to_string(),
+            "2".to_string(),
+            "special:pilo-picker".to_string(),
+        )];
+        let asked = std::cell::Cell::new(false);
+        let plan = recovery(None, &screens, &|_| {
+            asked.set(true);
+            Some("1".to_string())
+        });
+        assert_eq!(plan.len(), 1);
+        assert_eq!(
+            plan[0].calls,
+            vec!["m:set_special_workspace(nil)".to_string()],
+            "the workspace was already the user's"
+        );
+        assert!(
+            !asked.get(),
+            "no workspace lookup for a monitor that needs none"
+        );
+    }
+
+    #[test]
+    fn recover_ignores_a_stale_file() {
+        let recalled = screen(None, false);
+        let screens = vec![("DP-1".to_string(), "2".to_string(), String::new())];
+        let plan = recovery(Some(recalled), &screens, &|_| Some("2".to_string()));
+        assert!(plan.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn recover_leaves_a_normal_monitor_alone() {
+        let screens = vec![
+            ("DP-1".to_string(), "2".to_string(), String::new()),
+            ("DP-2".to_string(), "1".to_string(), String::new()),
+        ];
+        assert!(recovery(None, &screens, &|_| None).is_empty());
+    }
+
+    /// A round trip through the real file path, with `XDG_STATE_HOME` pointed
+    /// at a throwaway directory so the user's state is never touched.
+    #[test]
+    fn the_takeover_is_written_down_and_forgotten() {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pilo-picker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp state dir");
+        let old = std::env::var_os("XDG_STATE_HOME");
+        std::env::set_var("XDG_STATE_HOME", &dir);
+
+        let s = screen(Some("scratchpad"), true);
+        assert_eq!(remembered(), None, "nothing written yet");
+        remember(&s);
+        assert_eq!(remembered(), Some(s.clone()), "the whole takeover goes in");
+        assert!(
+            dir.join("pilo/picker.json").is_file(),
+            "at $XDG_STATE_HOME/pilo/picker.json"
+        );
+        forget();
+        assert_eq!(remembered(), None, "and is gone after the dispatchers");
+
+        match old {
+            Some(v) => std::env::set_var("XDG_STATE_HOME", v),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

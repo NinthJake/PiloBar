@@ -182,6 +182,16 @@ fn shift_item(mut it: Item, dx: i32, dy: i32) -> Option<Item> {
     Some(it)
 }
 
+/// The bar's slide and whether it accepts only the reveal strip. Auto-hide and
+/// the wallpaper picker's per-output away slide are two sources for one
+/// position, so they are maxed (the two never fight) and `hidden` follows
+/// either: a monitor the picker did not take keeps its own bar and strip.
+fn bar_away(auto_hidden: bool, auto_slide: f32, picker_away: f32) -> (f32, bool) {
+    let away = picker_away.clamp(0.0, 1.0);
+    let slide = auto_slide.clamp(0.0, 1.0).max(away);
+    (slide, auto_hidden || away > 0.5)
+}
+
 /// Width of the flush bar's docked rule: the whole bar, or only up to the
 /// dashboard (anchored at the right edge) while it is open.
 fn flush_rule_width(w: u32, sidebar_open: bool) -> u32 {
@@ -210,10 +220,12 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     let shape = settings::shape();
     let on_top = settings::edge() == Edge::Top;
     // The wallpaper picker takes its own monitor's bar away (`picker_away`),
-    // never another output's: max() with the auto-hide slide so the two never
-    // fight, and `hidden` for the input strip as well.
-    let away = out.picker_away.value().clamp(0.0, 1.0);
-    let hidden = (settings::auto_hide() && app.hidden) || away > 0.5;
+    // never another output's.
+    let (slide, hidden) = bar_away(
+        settings::auto_hide() && app.hidden,
+        app.slide.value(),
+        out.picker_away.value(),
+    );
     let flare = app.flare.value().clamp(0.0, 1.2);
     let opacity = settings::opacity().clamp(0.0, 1.0);
     let rounding = settings::rounding();
@@ -416,7 +428,6 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     }
 
     // Auto-hide slide, or the picker taking this output's bar away.
-    let slide = app.slide.value().clamp(0.0, 1.0).max(away);
     let dy = (slide * (h + 2) as f32).round() as i32;
     let signed = if on_top { -dy } else { dy };
     let (items, hits) = shift(items, hits, 0, signed);
@@ -438,8 +449,23 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
 
 #[cfg(test)]
 mod tests {
-    use super::flush_rule_width;
+    use super::{bar_away, flush_rule_width};
     use crate::config::DASH_W;
+
+    #[test]
+    fn the_picker_takes_only_its_own_outputs_bar_away() {
+        // A monitor the picker did not take: the auto-hide slide alone.
+        assert_eq!(bar_away(false, 0.0, 0.0), (0.0, false));
+        assert_eq!(bar_away(true, 1.0, 0.0), (1.0, true));
+        // The picker's own output, mid-slide: the away slide is the position
+        // even though the global auto-hide slide says "in place", and the
+        // reveal strip is gone once it is more than half out.
+        assert_eq!(bar_away(false, 0.0, 0.75), (0.75, true));
+        assert_eq!(bar_away(false, 0.0, 0.4), (0.4, false));
+        // Easing back in: the two never fight, whichever is larger wins.
+        assert_eq!(bar_away(true, 1.0, 0.2), (1.0, true));
+        assert_eq!(bar_away(false, 0.0, 0.0), (0.0, false));
+    }
 
     #[test]
     fn the_flush_rule_stops_where_the_sidebar_begins() {

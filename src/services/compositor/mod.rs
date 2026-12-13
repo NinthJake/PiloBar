@@ -351,6 +351,16 @@ pub fn first_normal_workspace(monitor: &str) -> Option<String> {
     let Value::Array(ws) = hypr_json(&["-j", "workspaces"])? else {
         return None;
     };
+    lowest_normal(&Value::Array(ws), monitor)
+}
+
+/// [`first_normal_workspace`]'s rule, over a `hyprctl -j workspaces` listing:
+/// the lowest positive id on that monitor (named and special workspaces have
+/// negative ids, so they are never where a monitor goes back to).
+fn lowest_normal(listing: &Value, monitor: &str) -> Option<String> {
+    let Value::Array(ws) = listing else {
+        return None;
+    };
     ws.iter()
         .filter(|w| w["monitor"].as_str() == Some(monitor))
         .filter_map(|w| w["id"].as_i64())
@@ -658,5 +668,28 @@ mod tests {
         assert_eq!(monitor_name(&s.monitors, 0), "DP-1");
         assert_eq!(monitor_name(&s.monitors, 2), "DP-2");
         assert_eq!(monitor_name(&s.monitors, 99), "", "unknown id, no name");
+    }
+
+    #[test]
+    fn the_first_normal_workspace_is_the_lowest_numbered_one_it_owns() {
+        // Shaped like `hyprctl -j workspaces`: named and special workspaces
+        // carry negative ids and never count.
+        let listing = serde_json::json!([
+            { "id": 5, "name": "5", "monitor": "DP-1" },
+            { "id": 3, "name": "3", "monitor": "DP-1" },
+            { "id": -98, "name": "pilo-picker", "monitor": "DP-1" },
+            { "id": 1, "name": "1", "monitor": "DP-2" },
+            { "id": 2, "name": "2" }
+        ]);
+        assert_eq!(lowest_normal(&listing, "DP-1").as_deref(), Some("3"));
+        assert_eq!(
+            lowest_normal(&listing, "DP-3"),
+            None,
+            "an unplugged monitor owns nothing: the caller falls back to 1"
+        );
+        assert_eq!(
+            lowest_normal(&serde_json::json!({ "not": "a list" }), "DP-1"),
+            None
+        );
     }
 }

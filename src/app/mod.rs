@@ -39,7 +39,7 @@ use crate::ui::render::font::FontSet;
 
 use surface::{sid, Kind, Out, Surf};
 
-use picker_screen::PickerScreen;
+use picker_screen::Takeover;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Change {
@@ -124,8 +124,9 @@ pub struct AppState {
     /// The picker's seven cards, each following its own size, fade and pan.
     pub wall_cards: crate::panels::wallpaper::Carousel,
     /// The monitor the picker took over, while it owns one: the empty
-    /// workspace it put behind the picker and the bar it hid.
-    pub picker_screen: Option<PickerScreen>,
+    /// workspace it put behind the picker and the bar it hid. Holding it in
+    /// one place is what makes the restore run once.
+    pub picker_screen: Takeover,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
 }
@@ -191,7 +192,7 @@ impl AppState {
             wall_thumbs_pending: HashSet::new(),
             wall_scroll: crate::panels::wallpaper::camera(),
             wall_cards: crate::panels::wallpaper::Carousel::default(),
-            picker_screen: None,
+            picker_screen: Takeover::default(),
             dash_off: Vec::new(),
         };
         // A previous pilo may have been killed while the picker owned a
@@ -1005,7 +1006,7 @@ impl AppState {
         // the workspace and the bar back as soon as it is not, whatever closed
         // it (the fade below finishing, motion off, another panel replacing
         // it, the output unplugging).
-        if self.picker_screen.is_some() && self.model.panel != Some(Panel::Wallpaper) {
+        if self.picker_screen.is_held() && self.model.panel != Some(Panel::Wallpaper) {
             self.leave_picker_screen();
         }
 
@@ -1081,12 +1082,9 @@ impl AppState {
         let zone = self.bar_zone();
         // The picker takes only its own output's strip: every other monitor
         // keeps the bar's zone.
-        let picker_out = self
-            .picker_screen
-            .as_ref()
-            .and_then(|s| self.outs.iter().position(|o| o.name == s.monitor));
-        for (i, out) in self.outs.iter_mut().enumerate() {
-            let zone = if Some(i) == picker_out { -1 } else { zone };
+        let picker = self.picker_screen.screen().map(|s| s.monitor.as_str());
+        for out in &mut self.outs {
+            let zone = out_zone(picker, &out.name, zone);
             if out.bar_zone == zone {
                 continue;
             }
@@ -1143,19 +1141,33 @@ impl AppState {
     /// ends up here — Escape, an outside click, `pilo close`, another panel
     /// replacing the picker, or the output going away.
     pub fn leave_picker_screen(&mut self) {
-        let Some(screen) = self.picker_screen.take() else {
+        let Some(restore) = self.picker_screen.release(|r| {
+            if let Some(c) = picker_screen::chunk(&r.monitor, &r.calls) {
+                compositor::eval(c);
+            }
+        }) else {
             return;
         };
-        let restore = screen.give_back();
         // Only the picker's own output had its bar away: it comes back with
-        // the usual slide, unless the bar was hidden when the picker opened.
-        if let Some(out) = self.outs.iter_mut().find(|o| o.name == screen.monitor) {
-            if restore.reveal_bar {
-                out.picker_away.to(0.0);
-            } else {
+        // the usual slide, or not at all if the bar was hidden when the picker
+        // opened.
+        let bar_hidden = !restore.reveal_bar;
+        if let Some(out) = self.outs.iter_mut().find(|o| o.name == restore.monitor) {
+            if bar_hidden {
                 out.picker_away.set(0.0);
+            } else {
+                out.picker_away.to(0.0);
             }
             out.bar.change = Change::Full;
+        }
+        if bar_hidden {
+            // The bar was auto-hidden when the picker opened, and opening
+            // revealed it: put that back, so every monitor is hidden again as
+            // it was. Only a revealed bar is eased back in.
+            self.hidden = true;
+            self.slide.set(1.0);
+            self.flare.set(0.0);
+            self.hide_at = None;
         }
         self.apply_zones();
         self.dirty_all();
@@ -1706,6 +1718,16 @@ fn panel_x(anchor: Option<f32>, sw: u32, w: u32) -> u32 {
     x.clamp(8, (sw as i32 - w as i32 - 8).max(8)) as u32
 }
 
+/// The exclusive zone one output takes: the picker's own output reserves
+/// nothing while it owns the screen (the picker is the whole surface and
+/// covers the bar), every other monitor keeps the bar's zone.
+fn out_zone(picker: Option<&str>, out: &str, bar_zone: i32) -> i32 {
+    match picker {
+        Some(monitor) if monitor == out => -1,
+        _ => bar_zone,
+    }
+}
+
 /// The dashboard hangs from the bar's edge: its surface starts exactly at
 /// `BAR_H` (top edge) or ends there (bottom edge), with no gap and no overlap
 /// (T27 drops the bar's flush rule across the sidebar width).
@@ -1776,7 +1798,21 @@ fn _unused(_: &WlSurface) {}
 
 #[cfg(test)]
 mod panel_placement_tests {
-    use super::panel_x;
+    use super::{out_zone, panel_x};
+
+    #[test]
+    fn the_picker_takes_only_its_own_outputs_bar_zone() {
+        // The picker covers its output edge to edge, so that one bar reserves
+        // nothing; every other monitor keeps the bar it had.
+        assert_eq!(out_zone(Some("DP-1"), "DP-1", 32), -1);
+        assert_eq!(out_zone(Some("DP-1"), "HDMI-A-1", 32), 32);
+        assert_eq!(
+            out_zone(Some("DP-1"), "HDMI-A-1", -1),
+            -1,
+            "an already auto-hidden bar stays hidden"
+        );
+        assert_eq!(out_zone(None, "DP-1", 32), 32, "no picker, every bar stays");
+    }
 
     #[test]
     fn the_panel_card_never_leaves_the_output_sideways() {

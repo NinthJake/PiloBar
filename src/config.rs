@@ -500,8 +500,10 @@ pub const WALLPAPER_MINUTES: u32 = 5;
 /// The empty named workspace the wallpaper picker puts the invoking monitor
 /// on while it is open (`app::picker_screen`): a named workspace has no
 /// number, nothing can be on it, and Hyprland destroys it as soon as the
-/// picker gives the monitor back.
-pub const PICKER_WORKSPACE: &str = "picker";
+/// picker gives the monitor back. The name is pilo's own — a user workspace
+/// or special simply called `picker` must never be one pilo moves, hides or
+/// clears.
+pub const PICKER_WORKSPACE: &str = "pilo-picker";
 /// The picker's full-bleed scrim under the card: black at this alpha, so the
 /// real wallpaper layer behind reads as a dimmed picture, the card stays the
 /// brightest thing on screen, and no desktop detail is legible.

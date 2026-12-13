@@ -15,7 +15,6 @@ use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::QueueHandle;
 
-use crate::app::picker_screen::PickerScreen;
 use crate::app::surface::{sid, Kind};
 use crate::app::{AppState, Change};
 use crate::config;
@@ -955,15 +954,20 @@ impl AppState {
             // empty named one behind it, and this output's bar away — only
             // this one, since the other monitors keep their bars. All of it is
             // put back by `leave_picker_screen` when the picker closes.
-            if self.picker_screen.is_none() {
-                let screen = PickerScreen::capture(&name, self.hidden);
-                if let Some(screen) = &screen {
-                    screen.take();
-                }
-                self.picker_screen = screen;
-            }
+            let bar_hidden = self.hidden;
+            self.picker_screen.capture(&name, bar_hidden);
             self.toggle_panel(Panel::Wallpaper, out, None);
-            if self.picker_screen.is_some() {
+            // `toggle_panel` always reveals the global bar. A bar that was
+            // auto-hidden when the picker opened is put back straight away:
+            // otherwise every other monitor's bar slides in, and the picker's
+            // own would slide half in under its own away slide.
+            if bar_hidden && self.picker_screen.is_held() {
+                self.hidden = true;
+                self.slide.set(1.0);
+                self.flare.set(0.0);
+                self.hide_at = None;
+            }
+            if self.picker_screen.is_held() {
                 if let Some(o) = self.outs.get_mut(out) {
                     o.picker_away.to(1.0);
                     o.bar.change = Change::Full;
