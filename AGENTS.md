@@ -101,6 +101,19 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   Each transition is *one* `hyprctl eval` (a called function holding
   `local m = hl.get_monitor(…); m:set_special_workspace(…); m:set_workspace(…)`),
   so no frame can render between the special and the workspace.
+  Choosing a picture — Enter, a click on the selected card, or
+  `pilo wallpaper next|set` while the picker is open — runs `app::picker_fill`:
+  the change is committed to the layer first, then the selected card grows to
+  the output rect (`panels::wallpaper::fill_at`: chrome and scrim gone in the
+  first third, the slant closing, the cover zoom easing from the carousel's
+  1.12 to the exact cover), drawn from **the layer's own decode** — the grow
+  waits for that decode, sharing the layer's work, instead of showing the 3:5
+  thumbnail blown up. The card is not dropped until the layer shows the chosen
+  picture, then it goes in that same frame (the pixels are the layer's), the
+  bar flows in on that one output with its exclusive zone, and only once it
+  settles does the monitor go back (T29's restore) and the picker go quiet. A
+  close during the sequence cancels it to the ordinary instant close; motion
+  off does the whole thing in one frame.
   Only the nearest thumbnails are kept in memory (`~/.cache/pilo/thumbs`
   holds the rest).
   `panels::wallpaper::layout` sizes the card from the output's **logical**
@@ -210,6 +223,11 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   it runs from `step()`. `Out::dirty_all` and the close path only set
   `dashboard.change` when `dashboard.conf` is `Some`, otherwise
   `frames_pending()` would stay true and the loop would never sleep.
+- **The picker's card is on a higher layer than the bar.** The overlay is
+  `Layer::Overlay` and the bar `Layer::Top`, so a full-screen card covers the
+  bar: the bar can only be seen flowing in once the card is dropped. The fill
+  drops it on the frame the wallpaper layer lands under it (the same pixels),
+  then reveals the bar, so the order stays grow → card gone → bar → switch.
 - **The dashboard needs the overlay backdrop to dismiss on an outside click.**
   Its 404 px surface only receives events inside its input region, so
   `panels::build` gives `Panel::Dashboard` a full-screen transparent

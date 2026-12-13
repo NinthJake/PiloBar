@@ -920,6 +920,11 @@ impl AppState {
     /// The wallpaper picker: list the folder, select what the focused
     /// monitor shows, and open the panel.
     pub fn open_wallpaper_picker(&mut self) -> Result<(), String> {
+        // The apply sequence is finishing the picker itself: it cannot be
+        // reopened on top of it.
+        if self.picker_fill.is_some() {
+            return Ok(());
+        }
         // A toggle that lands while the picker is still fading out reopens it
         // where it is: the takeover is held until the fade's last frame, so
         // the monitor is still the picker's — nothing is captured again and
@@ -1082,13 +1087,35 @@ impl AppState {
     }
 
     pub fn wall_apply_selected(&mut self) {
+        if self.picker_fill.is_some() {
+            return;
+        }
         let Some(path) = self.model.wallpapers.get(self.model.wall_sel).cloned() else {
             return;
         };
         let out = self.model.panel_out;
-        self.set_wallpaper(path, Some(out));
-        self.close_panel();
+        // Commit the change first: the layer decodes and fades to the picture
+        // while the card grows into it, so the pixels under the card are the
+        // card's own by the time it is full screen.
+        self.set_wallpaper(path.clone(), Some(out));
+        self.start_picker_fill(out, path);
         self.dirty_all();
+    }
+
+    /// A `pilo wallpaper next|set` that lands on the picker's own output fills
+    /// the screen like Enter does; the picture that was applied is the card
+    /// that grows, so the selection follows it.
+    fn picker_fill_from_cmd(&mut self, out: usize) {
+        if self.picker_fill.is_some() {
+            return;
+        }
+        if self.model.panel != Some(Panel::Wallpaper) || self.model.panel_out != out {
+            return;
+        }
+        let Some(path) = self.outs.get(out).and_then(|o| o.wall_state.want.clone()) else {
+            return;
+        };
+        self.start_picker_fill(out, path);
     }
 
     pub fn wall_auto_toggle(&mut self) {
@@ -1120,9 +1147,11 @@ impl AppState {
         match action {
             "next" => {
                 self.step_wallpaper(1, Some(focused));
+                self.picker_fill_from_cmd(focused);
             }
             "prev" => {
                 self.step_wallpaper(-1, Some(focused));
+                self.picker_fill_from_cmd(focused);
             }
             "set" => {
                 if args.len() < 2 {
@@ -1139,6 +1168,7 @@ impl AppState {
                     return Err(format!("error: no such file: {}", expanded.display()));
                 }
                 self.set_wallpaper(expanded, Some(focused));
+                self.picker_fill_from_cmd(focused);
             }
             "auto" => {
                 match args.get(1).copied() {

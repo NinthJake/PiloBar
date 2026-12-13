@@ -276,7 +276,8 @@ impl<'a> Buf<'a> {
 
     /// `px` (`sw`×`sh`) cover-cropped into `r` with rounded corners,
     /// bilinear, optionally clipped to a card and panned for the carousel.
-    /// `opacity` fades the picture into the panel behind it.
+    /// `zoom` leaves spare pixels for the pan (1.12 for the carousel); 1.0 is
+    /// the exact cover. `opacity` fades the picture into the panel behind it.
     #[allow(clippy::too_many_arguments)]
     pub fn blit_cover(
         &mut self,
@@ -288,6 +289,7 @@ impl<'a> Buf<'a> {
         sh: u32,
         pan: f32,
         skew: f32,
+        zoom: f32,
         opacity: f32,
     ) {
         if r.w == 0 || r.h == 0 || sw == 0 || sh == 0 || px.len() < (sw * sh) as usize {
@@ -299,8 +301,8 @@ impl<'a> Buf<'a> {
         // `min` is the cover scale (the source window fits inside the image),
         // never `max`, which would sample past the edge and smear the last
         // column. A little extra zoom leaves spare pixels on every side for
-        // the parallax to pan through.
-        let k = (sw as f32 / r.w as f32).min(sh as f32 / r.h as f32) / 1.12;
+        // the parallax to pan through; a zoom of 1 is the exact cover.
+        let k = (sw as f32 / r.w as f32).min(sh as f32 / r.h as f32) / zoom.clamp(0.1, 4.0);
         let spare_x = (sw as f32 - r.w as f32 * k).max(0.0);
         let spare_y = (sh as f32 - r.h as f32 * k).max(0.0);
         let ox = spare_x / 2.0 + pan.clamp(-1.0, 1.0) * spare_x / 2.0;
@@ -793,6 +795,7 @@ mod tests {
             4,
             0.0,
             0.0,
+            1.12,
             1.0,
         );
         assert_eq!(
@@ -815,8 +818,18 @@ mod tests {
         let sample = |pan: f32| {
             let mut fb = Framebuf::new(8, 4);
             fb.view().fill(0xFF_00_00_00);
-            fb.view()
-                .blit_cover(Rect::new(0, 0, 8, 4), 0.0, None, &src, 8, 4, pan, 0.0, 1.0);
+            fb.view().blit_cover(
+                Rect::new(0, 0, 8, 4),
+                0.0,
+                None,
+                &src,
+                8,
+                4,
+                pan,
+                0.0,
+                1.12,
+                1.0,
+            );
             fb.pixel(4, 2)
         };
         assert_ne!(sample(-0.9), sample(0.9), "pan must shift the picture");
@@ -836,6 +849,7 @@ mod tests {
             4,
             0.0,
             4.0,
+            1.12,
             1.0,
         );
         assert_eq!(
@@ -860,6 +874,7 @@ mod tests {
             4,
             0.0,
             0.0,
+            1.12,
             0.5,
         );
         let p = fb.pixel(5, 5);
