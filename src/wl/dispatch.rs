@@ -213,14 +213,25 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for AppState {
                 let s = out.sc();
                 // The bar's stretched Configure carries the output's width;
                 // the overlay's carries the full screen.
+                // Layer Configures carry surface-local (logical) sizes; the
+                // scale is applied to the buffer in `Surf::resized`.
                 if kind == Kind::Bar && out.screen_w == 0 && width > 0 {
-                    out.screen_w = (width as f32 / s).round() as u32;
+                    out.screen_w = width;
                 }
                 if kind == Kind::Overlay && width > 0 && height > 0 {
-                    out.screen_w = (width as f32 / s).round() as u32;
-                    out.screen_h = (height as f32 / s).round() as u32;
+                    out.screen_w = width;
+                    out.screen_h = height;
                 }
-                let w = if width > 0 { width } else { out.geom_w };
+                // A zero-width Configure takes the output's logical width (the
+                // Wall branch above keeps the physical geom for its own
+                // surface). `geom_w` is the physical mode width.
+                let w = if width > 0 {
+                    width
+                } else if out.screen_w > 0 {
+                    out.screen_w
+                } else {
+                    (out.geom_w as f32 / s).round() as u32
+                };
                 let h = if height > 0 { height } else { config::BAR_H };
                 if w == 0 || h == 0 {
                     return;
@@ -273,17 +284,13 @@ impl Dispatch<WlBuffer, BufKey> for AppState {
         if let wl_buffer::Event::Release = event {
             if data.surf == crate::settings_window::SID {
                 if let Some(w) = state.settings_win.as_mut() {
-                    if let Some(b) = w.surf.buffers.as_mut() {
-                        b.mark_free(data.slot);
-                    }
+                    w.surf.release_buffer(data.gen, data.slot);
                 }
                 return;
             }
             let (idx, kind) = unsid(data.surf);
             if let Some(o) = state.outs.get_mut(idx) {
-                if let Some(b) = o.surf_mut(kind).buffers.as_mut() {
-                    b.mark_free(data.slot);
-                }
+                o.surf_mut(kind).release_buffer(data.gen, data.slot);
             }
         }
     }

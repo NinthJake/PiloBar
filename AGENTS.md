@@ -30,17 +30,24 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `compositor::swap_workspace_into` issues move, move-back, focus, focus.
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
-  sidebar: expandable Wi-Fi (network list with inline passphrase field,
-  connect/disconnect, radio and scan) and Bluetooth (paired and nearby
-  devices, connect/pair, bounded scan, confirm prompt, radio) sections, volume
-  and microphone sliders, a ddcutil VCP 0x10 brightness slider for the
-  sidebar's monitor, and a persisted notification history
-  (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100).
+  sidebar: Wi-Fi and Bluetooth as M3 split buttons on one line (the leading
+  half toggles the radio, the trailing half expands the section with a chevron
+  turned on the frame clock; the label is the SSID or connected device),
+  brightness, volume and microphone as full-width slider pills
+  (`components::slider_pill`: fill clipped to the pill, handle tick, quarter
+  ticks, percentage, and a trailing `>` to the sound panel or the Settings
+  Displays page), and a persisted notification history
+  (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100). The sidebar is joined
+  to the bar: it starts at the bar's edge and uses the bar's own fill and
+  opacity with no top border, rounded only on the corners away from the bar.
   It has its own `Kind::Dashboard` layer surface (namespace `pilo-popup`),
   always `config::DASH_W` wide; its content slides in and its exclusive zone
   steps with the tween so Hyprland pushes tiled windows as it opens. Only one
   dashboard exists at a time (`model.panel` + `panel_out`), like other panels.
-  The network/sound panels stay reachable over IPC.
+  The layer takes on-demand keyboard while open: Tab/Shift-Tab move focus
+  through the available slider pills, arrows/PageUp/PageDown/Home/End change
+  the focused value, Escape releases the focus first and closes on a second
+  press. The network/sound panels stay reachable over IPC.
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared
@@ -52,9 +59,41 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `pilo wallpaper picker`): 3:5 portrait thumbnails from the worker, a large
   stage of tall slanted panels with the selected picture centre, smaller
   faded neighbours and a white parallelogram frame. Mouse wheel and arrows
-  move `wall_scroll`, a tween that drives the carousel; pictures pan inside
-  their skewed masks for parallax. Only the nearest
+  move `wall_scroll`, a velocity-carrying spring (a second step mid-settle
+  keeps its speed); pictures pan inside their skewed masks for parallax, and
+  each card follows its own damped size, fade and pan
+  (`panels::wallpaper::Carousel`, seven slots keyed by picture index modulo
+  7) so the band stretches and gathers. At rest every card is exactly the
+  static layout again. Only the nearest
   thumbnails are kept in memory (`~/.cache/pilo/thumbs` holds the rest).
+  `panels::wallpaper::layout` sizes the card from the output's **logical**
+  size (80%, never more) and shrinks the 0.68-of-the-card stage to the band
+  between the header and the name/footer rows, so a small logical screen (a
+  5K panel at scale 4 is 1280x720; a 1280x720 one at scale 2 is 640x360)
+  still holds the whole card. A floor on the sizing size would overflow it.
+- A wallpaper change decodes **one** picture, not two: `WallOut::shown_px`
+  keeps what is on screen (one full-size buffer per output) and the fade
+  blends from it. The crossfade is painted by the `pilo-blend` thread
+  (`services::wallpaper::Blender`): the loop reserves a shm slot
+  (`Surf::begin_raw`), the painter blends SSE2 rows straight into it
+  (`services::wallpaper::blend_into`), and `on_wall_blend` only attaches and
+  commits (`Surf::commit_raw`). One frame in flight per output, one per
+  `FADE_FRAME` (33 ms); the fade's last frame goes through the same path as a
+  t=256 copy. While a fullscreen client is on the workspace an output shows
+  (`CompState::fullscreen_on`: mapped, not hidden, `fullscreen != 0`, and
+  `Client::shown_on` compares its workspace with the monitor's
+  `activeWorkspace`/`specialWorkspace`) both the rotation and a pending change
+  are held and applied when the client leaves fullscreen: the picture behind it
+  is invisible and the change is pure cost.
+- A fade frame's ownership has three guards. A `wl_buffer.release` carries the
+  buffer generation it was made for (`BufKey.gen`), and only the current set
+  may free a slot; otherwise a late release after a resize frees the blend
+  thread's reserved slot. If the blend thread is missing or its send fails, the
+  change cuts straight to the picture (`cut_to_wall`) instead of waiting
+  forever. The final frame carries the picture it paints (the `shown` field of
+  `BlendInFlight`), so a change requested while it is in flight keeps
+  `shown`/`shown_px` on the picture that landed and the next change still
+  fades.
 - Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.
@@ -83,7 +122,13 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `surf.scale = 1` instead of the output scale and falls back to
   `geom_w/geom_h` when a full-screen anchor configures 0. It uses the
   `pilo-wallpaper` namespace; a wallpaper at rest keeps one compositor-held
-  buffer and `release_idle` punches the other shm slot.
+  buffer and `release_idle` punches the other shm slot. A fade frame holds a
+  slot **reserved** (`ShmBuffers::reserve`: busy, mapping handed to the
+  painter), so `present` can never draw into it while another thread paints;
+  `Surf::gen` is bumped whenever the buffers are replaced and a frame that
+  comes back with an old gen is dropped, never committed into a slot that now
+  means something else. Every reserved slot is released or committed, so the
+  two-slot pool cannot leak.
 - **`pilo wallpaper` targets the compositor-focused output**, not the one
   under the pointer: IPC can run while the pointer is on another screen.
 - **Carousel pictures are `Item::Image` with `clip`, `pan` and `opacity`.**
@@ -109,6 +154,19 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `overlay` for `panel_t`, `dashboard` when the dashboard is the open panel).
   Without that the first frame lands mid-animation and the panel freezes until
   an unrelated pointer event arrives.
+- **The dashboard is seated by the bar's exclusive zone, not by its margin.**
+  A top/bottom-anchored layer is already placed below/above the bar's zone, so
+  `dashboard_margins(zone)` is `BAR_H - max(0, zone)`: 0 while the bar
+  reserves `BAR_H`, `BAR_H` when it reserves nothing (`over_windows`,
+  auto-hidden). Adding `BAR_H` unconditionally doubled the gap (y=64 on a
+  32 px bar). Margins are surface-local/logical; buffers are logical x scale.
+- **The scene has no clip, so the slider pill's fill is born clipped.** The
+  fill is a `w*frac` rect whose left corners follow the pill and whose right
+  edge stays square; a plain rect would show a square corner at 0-100 %. The
+  handle tick is drawn 6 px inside the fill's right edge (it disappears at 0 %
+  and stays inside at 100 %). The whole pill is the drag target so the fill
+  tracks the pointer; the icon mute hit and the trailing `>` are appended
+  after it, so they win and never start a drag or change the value.
 - **The dashboard's exclusive zone is stepped per frame, and it marks an
   unmapped surface dirty only if it has a Configure.** `apply_dashboard_zone`
   commits the dashboard layer with the slide so Hyprland re-tiles windows;
@@ -204,6 +262,16 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
 - **Hyprland dispatchers are Lua.** Use
   `hyprctl dispatch 'hl.dsp.focus({ workspace = N })'`; window focus/close use
   `hl.dsp.focus({ window = "address:0x…" })` / `hl.dsp.window.close({...})`.
+- **`hidden` is not "off screen".** Hyprland reports `mapped`, `hidden` and
+  `visible` true for a window on a background workspace, or on a special
+  workspace (`special` or `special:<name>`) the monitor is not showing;
+  `CWindow::hidden` is only set for real hidden windows. On-screen is
+  `Client::shown_on` against the monitor's `activeWorkspace`/`specialWorkspace`
+  from `monitors -j`.
+- **`clients -j` gives a client's monitor as a number, not a name.** `query()`
+  resolves it through the monitor list (`monitor_name`) into `Client.monitor`,
+  the exact name the workspace switcher compares; `Client.monitor_id` keeps
+  the number for `fullscreen_on`.
 - **Hyprland warns about transient monitor overlaps.** Applying two positions
   that cross each other can emit a delayed "monitor layout is set up
   incorrectly" notification even when the final layout is valid. Move each
@@ -214,6 +282,8 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   returning output reuses the first free slot (`on_global`). Never remove an
   `Out` from the middle of `outs`: every surface id, `toast_out`,
   `model.panel_out` and wallpaper index would point at the wrong monitor.
+  `pilo status` lists connected slots only, so a tombstone never shows as an
+  empty monitor.
   Layers for an output that appears after startup are made on its first `Done`
   (`on_output_ready`), never at bind time, so the first buffer already has the
   output's scale; size comes from the first Configure.

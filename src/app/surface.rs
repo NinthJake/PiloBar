@@ -126,6 +126,10 @@ pub struct Surf {
     /// Intentionally unmapped: Configure events are acked but ignored, so a
     /// commit without a buffer cannot start a configure/unmap loop.
     pub unmapped: bool,
+    /// Bumped whenever `buffers` is replaced: a frame painted for an older set
+    /// of buffers is then recognised as stale instead of landing in a slot
+    /// that now means something else.
+    pub gen: u64,
 }
 
 impl std::fmt::Debug for Surf {
@@ -147,25 +151,6 @@ pub fn upi(v: i32, s: f32) -> i32 {
     (v as f32 * s).round() as i32
 }
 
-fn up_rects(rs: &[[i32; 4]], s: f32) -> Vec<[i32; 4]> {
-    if (s - 1.0).abs() < 1e-4 {
-        return rs.to_vec();
-    }
-    rs.iter()
-        .map(|r| {
-            let (x0, y0) = (
-                (r[0] as f32 * s).floor() as i32,
-                (r[1] as f32 * s).floor() as i32,
-            );
-            let (x1, y1) = (
-                ((r[0] + r[2]) as f32 * s).ceil() as i32,
-                ((r[1] + r[3]) as f32 * s).ceil() as i32,
-            );
-            [x0, y0, x1 - x0, y1 - y0]
-        })
-        .collect()
-}
-
 /// If the compositor withholds a frame callback this long (e.g. the output is
 /// off), draw anyway so state never gets stuck.
 pub const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
@@ -183,11 +168,13 @@ impl Surf {
             s.attach(None, 0, 0);
             s.commit();
         }
-        let (surface, layer, scale) = (self.surface.take(), self.layer.take(), self.scale);
+        let (surface, layer, scale, gen) =
+            (self.surface.take(), self.layer.take(), self.scale, self.gen);
         *self = Surf {
             surface,
             layer,
             scale,
+            gen,
             unmapped: true,
             change: Change::Nothing,
             ..Default::default()
@@ -213,8 +200,13 @@ impl Surf {
 
     pub fn resized(&mut self, w: u32, h: u32) {
         let s = self.sc();
-        self.conf_px = Some((w, h));
-        self.conf = Some(((w as f32 / s).round() as u32, (h as f32 / s).round() as u32));
+        // Layer and toplevel Configures carry the surface-local (logical)
+        // size. The buffer is that size in physical pixels, and `present`
+        // declares `scale` as the buffer scale so the compositor maps it
+        // back onto the logical surface. (Scale 1, e.g. the wallpaper and
+        // the settings window, keeps buffer == logical.)
+        self.conf = Some((w, h));
+        self.conf_px = Some(((w as f32 * s).round() as u32, (h as f32 * s).round() as u32));
         self.change = Change::Full;
         self.prev_items.clear();
         self.input = None;
@@ -223,6 +215,7 @@ impl Surf {
     pub fn reset(&mut self) {
         *self = Surf {
             scale: self.scale,
+            gen: self.gen,
             ..Surf::default()
         };
     }
@@ -265,18 +258,22 @@ impl Surf {
             self.change = Change::Nothing;
             return false;
         };
+        let Some((lw, lh)) = self.conf else {
+            self.change = Change::Nothing;
+            return false;
+        };
         let s = self.sc();
         let Some(surface) = self.surface.clone() else {
             return false;
         };
         let full = Rect::new(0, 0, w, h);
-        let changed = changed.map(|r| crate::ui::render::fb::scale_rect_out(r, s));
-        let input = up_rects(&input, s);
+        let changed_px = changed.map(|r| crate::ui::render::fb::scale_rect_out(r, s));
         if self.buffers.as_ref().is_none_or(|b| b.w != w || b.h != h) {
-            match ShmBuffers::alloc_n(shm, w, h, qh, id, 2) {
+            match ShmBuffers::alloc_n(shm, w, h, qh, id, 2, self.gen.wrapping_add(1)) {
                 Ok(b) => {
                     self.damage.reset(b.slots(), full);
                     self.buffers = Some(b);
+                    self.gen = self.gen.wrapping_add(1);
                 }
                 Err(e) => {
                     eprintln!("pilo: shm alloc failed: {e}");
@@ -289,8 +286,8 @@ impl Surf {
         let Some(slot) = buffers.free_slot() else {
             return false;
         };
-        let changed = Rect::intersect(changed.unwrap_or(full), full);
-        let repaint = Rect::intersect(self.damage.frame(slot, changed), full);
+        let changed_px = Rect::intersect(changed_px.unwrap_or(full), full);
+        let repaint = Rect::intersect(self.damage.frame(slot, changed_px), full);
         let clip = crate::ui::render::fb::unscale_rect_out(repaint, s);
         // The surface is transparent outside its shapes: clear the repaint
         // region before drawing, or pixels from the previous frame (an old
@@ -311,12 +308,16 @@ impl Surf {
             region.destroy();
             self.input = Some(input);
         }
+        // The scene is logical: the surface declares how many device pixels
+        // its buffer carries, and damage is in surface-local (logical) units.
+        surface.set_buffer_scale(s.round() as i32);
         surface.attach(Some(&wl), 0, 0);
+        let damage = changed.unwrap_or(Rect::new(0, 0, lw, lh));
         surface.damage(
-            changed.x as i32,
-            changed.y as i32,
-            changed.w as i32,
-            changed.h as i32,
+            damage.x as i32,
+            damage.y as i32,
+            damage.w as i32,
+            damage.h as i32,
         );
         if self.frame_cb.is_none() {
             self.frame_cb = Some(surface.frame(qh, id));
@@ -326,6 +327,141 @@ impl Surf {
         self.change = Change::Nothing;
         true
     }
+
+    /// Reserve a free shm slot for a frame that another thread paints (the
+    /// wallpaper fade). The slot's mapping travels with the reservation, so
+    /// the painter keeps it alive even if the surface is torn down meanwhile;
+    /// the frame loop only has to [`commit_raw`](Self::commit_raw) it.
+    pub fn begin_raw(
+        &mut self,
+        shm: &WlShm,
+        comp: &WlCompositor,
+        qh: &QueueHandle<AppState>,
+        id: u32,
+    ) -> Option<RawSlot> {
+        let (w, h) = self.conf_px?;
+        let surface = self.surface.clone()?;
+        if self.buffers.as_ref().is_none_or(|b| b.w != w || b.h != h) {
+            let b = match ShmBuffers::alloc_n(shm, w, h, qh, id, 2, self.gen.wrapping_add(1)) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("pilo: shm alloc failed: {e}");
+                    return None;
+                }
+            };
+            self.damage.reset(b.slots(), Rect::new(0, 0, w, h));
+            self.buffers = Some(b);
+            self.gen = self.gen.wrapping_add(1);
+        }
+        // A raw frame is painted edge to edge, so it needs no input region —
+        // but the surface must still have the empty one the wallpaper wants,
+        // or the desktop background would swallow every click.
+        if self.input.is_none() {
+            let region = comp.create_region(qh, ());
+            surface.set_input_region(Some(&region));
+            region.destroy();
+            self.input = Some(Vec::new());
+        }
+        let buffers = self.buffers.as_mut()?;
+        let slot = buffers.free_slot()?;
+        let (mem, off_px) = buffers.reserve(slot)?;
+        Some(RawSlot {
+            slot,
+            gen: self.gen,
+            mem,
+            off_px,
+            w,
+            h,
+        })
+    }
+
+    /// Attach and commit a slot [`begin_raw`](Self::begin_raw) reserved and a
+    /// worker painted. Returns false if the reservation went stale (the
+    /// surface was resized or torn down in the meantime); the slot is handed
+    /// back either way, so it can never stay reserved for good.
+    pub fn commit_raw(
+        &mut self,
+        gen: u64,
+        slot: usize,
+        qh: &QueueHandle<AppState>,
+        id: u32,
+    ) -> bool {
+        let done = self.commit_raw_inner(gen, slot, qh, id);
+        if !done {
+            self.release_raw(gen, slot);
+        }
+        done
+    }
+
+    fn commit_raw_inner(
+        &mut self,
+        gen: u64,
+        slot: usize,
+        qh: &QueueHandle<AppState>,
+        id: u32,
+    ) -> bool {
+        if gen != self.gen {
+            return false;
+        }
+        let Some((w, h)) = self.conf_px else {
+            return false;
+        };
+        let Some(surface) = self.surface.clone() else {
+            return false;
+        };
+        let Some(buffers) = self.buffers.as_ref() else {
+            return false;
+        };
+        if buffers.w != w || buffers.h != h || slot >= buffers.slots() {
+            return false;
+        }
+        // The wall surface is scale 1 and always painted in full: one damage
+        // rect for the whole output.
+        let wl = buffers.buffer(slot).clone();
+        surface.attach(Some(&wl), 0, 0);
+        surface.damage(0, 0, w as i32, h as i32);
+        if self.frame_cb.is_none() {
+            self.frame_cb = Some(surface.frame(qh, id));
+        }
+        self.frame_at = Some(Instant::now());
+        surface.commit();
+        self.change = Change::Nothing;
+        true
+    }
+
+    /// Give a reserved slot back unused (a stale frame).
+    pub fn release_raw(&mut self, gen: u64, slot: usize) {
+        if gen != self.gen {
+            return;
+        }
+        if let Some(b) = self.buffers.as_mut() {
+            b.mark_free(slot);
+        }
+    }
+
+    /// Handle a `wl_buffer.release` for a shm slot. Only the buffer set that
+    /// is current may free a slot: a late release from a set replaced by a
+    /// resize would otherwise free that index in the new set, which can be
+    /// the blend thread's reserved slot.
+    pub fn release_buffer(&mut self, gen: u64, slot: usize) {
+        if gen != self.gen {
+            return;
+        }
+        if let Some(b) = self.buffers.as_mut() {
+            b.mark_free(slot);
+        }
+    }
+}
+
+/// A shm slot reserved for another thread to paint.
+pub struct RawSlot {
+    pub slot: usize,
+    pub gen: u64,
+    /// The slot's shared mapping, and where the slot starts in it.
+    pub mem: std::sync::Arc<memmap2::MmapMut>,
+    pub off_px: usize,
+    pub w: u32,
+    pub h: u32,
 }
 
 pub struct Out {
@@ -528,3 +664,61 @@ pub fn buffer_owner(data: &crate::wl::shm::BufKey) -> (usize, Kind) {
 
 #[allow(dead_code)]
 fn _assert_fd<T: AsRawFd>() {}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::Surf;
+
+    /// The dashboard layer's open -> Escape close -> reopen cycle: closing
+    /// attaches nothing and forgets the Configure, so a reopen has to ask for
+    /// a fresh one before it can draw again.
+    #[test]
+    fn a_closed_layer_asks_for_a_configure_again_when_reopened() {
+        use crate::app::Change;
+        let mut s = Surf::default();
+        s.scale = 2.0;
+        s.resized(404, 688);
+        assert_eq!(s.conf, Some((404, 688)));
+        assert_eq!(s.conf_px, Some((808, 1376)));
+        assert!(!s.unmapped);
+        s.unmap(); // Escape closes the sidebar
+        assert!(s.unmapped);
+        assert_eq!(s.conf, None);
+        assert_eq!(s.conf_px, None);
+        assert!(
+            s.request_map(),
+            "a reopen must ask the compositor for a Configure"
+        );
+        assert!(!s.unmapped);
+        assert!(s.conf.is_none());
+        s.resized(404, 688); // the compositor's Configure arrives
+        assert_eq!(s.conf, Some((404, 688)));
+        assert_eq!(s.conf_px, Some((808, 1376)));
+        assert_eq!(s.change, Change::Full, "the reopened layer draws");
+    }
+
+    /// The invariant the 2x bug broke: a Configure is logical, the buffer is
+    /// logical x output scale, so the compositor maps it back one-to-one.
+    #[test]
+    fn the_buffer_is_the_logical_size_times_the_output_scale() {
+        for s in [1.0f32, 2.0] {
+            let mut surf = Surf::default();
+            surf.scale = s;
+            surf.resized(1920, 1080);
+            assert_eq!(surf.conf, Some((1920, 1080)), "Configure size is logical");
+            assert_eq!(
+                surf.conf_px,
+                Some(((1920.0 * s).round() as u32, (1080.0 * s).round() as u32)),
+                "buffer is the logical size x {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_one_keeps_the_buffer_and_the_scene_the_same_size() {
+        let mut surf = Surf::default();
+        surf.resized(380, 620);
+        assert_eq!(surf.conf, Some((380, 620)));
+        assert_eq!(surf.conf_px, Some((380, 620)));
+    }
+}

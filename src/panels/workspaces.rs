@@ -3,12 +3,13 @@
 //! was opened on and focuses it there.
 
 use crate::app::AppState;
-use crate::config::{self, alpha, scheme};
 use crate::model::{Target, WsCard, WsWindow};
 use crate::panels::{elide, header};
 use crate::services::compositor::CompState;
 use crate::ui::render::font::Family;
+use crate::ui::scene::style::Insets;
 use crate::ui::scene::{Align, Column, Frame, ImageNode, Node, Row, TextNode};
+use crate::ui::theme::{self, Layer};
 
 /// Card grid: two 290 px cards plus the 10 px gap fit the 600 px inner width.
 pub const CARD_W: u32 = 290;
@@ -112,8 +113,9 @@ fn window_icon(app: &AppState, w: &WsWindow) -> Node {
         .and_then(|ai| app.model.apps.get(ai))
         .and_then(|a| app.icons.get(&a.icon, 16))
         .or_else(|| app.icons.get(&w.class, 16));
+    let t = theme::t();
     match icon {
-        Some(px) => ImageNode::new(px).size(16).radius(4.0).into(),
+        Some(px) => ImageNode::new(px).size(16).radius(theme::SHAPE_XS).into(),
         None => {
             let letter = w
                 .class
@@ -124,64 +126,65 @@ fn window_icon(app: &AppState, w: &WsWindow) -> Node {
                 .to_string();
             Frame::new(
                 TextNode::new(letter)
-                    .size(config::FONT_MICRO)
+                    .size(theme::TYPE_LABEL_SMALL)
                     .family(Family::Mono)
-                    .color(scheme().fg)
+                    .color(t.on_primary_container)
                     .halign(crate::ui::scene::HAlign::Center),
             )
             .size(16, 16)
-            .radius(4.0)
-            .bg(alpha(scheme().steel, 0.22))
+            .radius(theme::SHAPE_XS)
+            .bg(t.primary_container)
             .into()
         }
     }
 }
 
 fn card(app: &AppState, c: &WsCard, selected: bool, idx: usize) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let hov = app.input.hover.as_ref() == Some(&Target::WsSelect(idx));
-    let border = if selected {
-        alpha(s.teal, 1.0)
-    } else if hov {
-        alpha(s.steel, 0.9)
+    let bg = if hov {
+        theme::state(t.on_surface, Layer::Hover, t.surface_container_high)
     } else {
-        alpha(s.line, 0.85)
-    };
-    let bg = if selected {
-        alpha(s.teal, 0.10)
-    } else if hov {
-        alpha(s.steel, 0.12)
-    } else {
-        alpha(s.line, 0.10)
+        t.surface_container_high
     };
 
+    let chip = Frame::new(
+        TextNode::new(c.label())
+            .size(theme::TYPE_TITLE_MEDIUM)
+            .family(Family::Mono)
+            .color(t.on_primary_container),
+    )
+    .insets(Insets::xh(8, 4))
+    .radius(theme::SHAPE_SM)
+    .bg(t.primary_container);
     let count = if c.count == 1 {
         "1 window".to_string()
     } else {
         format!("{} windows", c.count)
     };
+    let badge = Frame::new(
+        TextNode::new(count)
+            .size(theme::TYPE_LABEL_SMALL)
+            .family(Family::Sans)
+            .tracking(theme::TRACK_LABEL)
+            .color(t.on_secondary_container),
+    )
+    .insets(Insets::xh(8, 2))
+    .radius(theme::SHAPE_FULL)
+    .bg(t.secondary_container);
     let mut top = Row::new()
         .gap(8)
         .align(Align::Center)
-        .child(
-            TextNode::new(c.label())
-                .size(30.0)
-                .family(Family::Mono)
-                .color(if c.current || selected { s.teal } else { s.fg }),
-        )
-        .child(
-            TextNode::new(count)
-                .size(config::FONT_MICRO)
-                .family(Family::Sans)
-                .color(s.muted),
-        )
+        .child(chip)
+        .child(badge)
         .spacer();
     if c.current {
         top = top.child(
             TextNode::new("current")
-                .size(config::FONT_MICRO)
+                .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Sans)
-                .color(s.teal),
+                .tracking(theme::TRACK_LABEL)
+                .color(t.on_surface_variant),
         );
     }
 
@@ -199,35 +202,37 @@ fn card(app: &AppState, c: &WsCard, selected: bool, idx: usize) -> Node {
                         &w.title,
                         title_w,
                         &app.fonts,
-                        config::FONT_MICRO,
+                        theme::TYPE_LABEL_SMALL,
                     ))
-                    .size(config::FONT_MICRO)
+                    .size(theme::TYPE_LABEL_SMALL)
                     .family(Family::Sans)
-                    .color(s.fg),
+                    .color(t.on_surface),
                 ),
         );
     }
     if c.count > WINDOW_LINES {
         body = body.child(
             TextNode::new(format!("+{} more", c.count - WINDOW_LINES))
-                .size(config::FONT_MICRO)
+                .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Sans)
-                .color(s.muted),
+                .color(t.on_surface_variant),
         );
     }
 
-    Frame::new(body)
+    let mut f = Frame::new(body)
         .size(CARD_W, CARD_H)
         .pad(12)
-        .radius(10.0)
+        .radius(theme::SHAPE_LG)
         .bg(bg)
-        .border(if selected { 1.5 } else { 1.0 }, border)
-        .tag(Target::WsSelect(idx))
-        .into()
+        .tag(Target::WsSelect(idx));
+    if selected {
+        f = f.border(2.0, t.primary);
+    }
+    f.into()
 }
 
 pub fn build(app: &AppState, _inner: u32) -> Node {
-    let s = scheme();
+    let t = theme::t();
     let cards = &app.model.ws_cards;
     let sel = app.model.ws_sel.min(cards.len().saturating_sub(1));
     let mut col = Column::new()
@@ -237,9 +242,9 @@ pub fn build(app: &AppState, _inner: u32) -> Node {
     if cards.is_empty() {
         col = col.child(
             TextNode::new("No open windows")
-                .size(config::FONT_SMALL)
+                .size(theme::TYPE_BODY_MEDIUM)
                 .family(Family::Sans)
-                .color(s.muted),
+                .color(t.on_surface_variant),
         );
     }
     for (ci, chunk) in cards.chunks(COLUMNS).enumerate() {
@@ -253,9 +258,9 @@ pub fn build(app: &AppState, _inner: u32) -> Node {
     }
     col = col.child(
         TextNode::new("← → select · Enter moves it here and focuses · Esc close")
-            .size(config::FONT_MICRO)
+            .size(theme::TYPE_LABEL_SMALL)
             .family(Family::Sans)
-            .color(s.muted),
+            .color(t.on_surface_variant),
     );
     col.into()
 }

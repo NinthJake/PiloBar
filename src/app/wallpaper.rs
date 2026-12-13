@@ -17,15 +17,19 @@ use wayland_client::QueueHandle;
 
 use crate::app::surface::{sid, Kind};
 use crate::app::{AppState, Change};
+use crate::config;
 use crate::model::{IconPx, Panel};
 use crate::services::wallpaper::{self, Done, Job};
-use crate::ui::anim::{Ease, Tween};
+use crate::ui::anim::Tween;
 
 const FADE_S: f32 = 0.9;
-/// Fade frames are full-screen blends: 30 fps is plenty.
+/// Fade frames are full-screen blends painted on the wallpaper blend thread;
+/// 30 fps is plenty and every frame costs memory bandwidth.
 const FADE_FRAME: Duration = Duration::from_millis(33);
 /// Release the idle shm pages once the last frame has settled.
 const REST_AFTER: Duration = Duration::from_millis(800);
+/// While a fullscreen window holds a rotation, look again this often.
+const HOLD_RETRY: Duration = Duration::from_secs(1);
 /// Auto-rotate choices (minutes).
 pub const INTERVALS: [u32; 5] = [1, 3, 5, 15, 30];
 
@@ -67,17 +71,80 @@ impl Default for WallSettings {
 pub struct WallOut {
     /// What's on screen.
     pub shown: Option<PathBuf>,
+    /// The pixels of `shown`. Kept so the next change can fade from them
+    /// without a second full decode of a picture that is already on screen.
+    pub shown_px: Option<Arc<Vec<u32>>>,
     /// The change in progress.
     pub want: Option<PathBuf>,
     pub old_px: Option<Arc<Vec<u32>>>,
     pub new_px: Option<Arc<Vec<u32>>>,
+    /// The change has a picture on screen to fade from.
     pub need_old: bool,
+    /// The picture the worker is decoding right now (also set when that decode
+    /// failed, so a broken file is not retried every frame).
+    pub asked: Option<PathBuf>,
     pub fade: Option<Tween>,
     pub fade_frame: Option<Instant>,
+    /// A fade frame the blend thread is painting, and the shm slot it owns.
+    pub blend: Option<BlendInFlight>,
     /// Release the buffers once the last frame is shown.
     pub drop_at: Option<Instant>,
     /// Size the decode was for.
     pub size: (u32, u32),
+}
+
+/// Settle an output's state on the picture a finished change put on screen.
+/// `shown` is the final frame's picture when a blend landed; for a direct cut
+/// it is `None` and the pending change is the picture.
+///
+/// A change requested while the final frame was painted keeps its `want`: the
+/// frame that landed is the older picture, so `shown`/`shown_px` must describe
+/// that one or the next change has nothing to fade from.
+fn settle_wall_change(o: &mut WallOut, shown: Option<(PathBuf, Arc<Vec<u32>>)>) {
+    match shown {
+        Some((path, px)) => {
+            let current = o.want.as_ref() == Some(&path);
+            o.shown = Some(path);
+            o.shown_px = Some(px);
+            if current {
+                o.want = None;
+                o.new_px = None;
+                o.asked = None;
+                o.fade = None;
+                o.fade_frame = None;
+                o.need_old = false;
+                o.old_px = None;
+            } else {
+                // A newer change is still pending: it fades from the picture
+                // that actually landed, not the one request_wall saw before
+                // this frame.
+                o.old_px = o.shown_px.clone().filter(|_| o.need_old);
+            }
+        }
+        None => {
+            o.shown = o.want.take();
+            o.shown_px = o.new_px.take();
+            o.old_px = None;
+            o.fade = None;
+            o.fade_frame = None;
+            o.need_old = false;
+            o.asked = None;
+        }
+    }
+}
+
+/// A fade frame handed to the blend thread.
+pub struct BlendInFlight {
+    pub token: u64,
+    pub slot: usize,
+    pub gen: u64,
+    /// The frame that lands the new picture: the change is finished once it
+    /// is on screen.
+    pub final_frame: bool,
+    /// The picture the final frame paints. It is what is on screen when the
+    /// frame lands, even if a new change was requested mid-fade, so the next
+    /// change still has pixels to fade from.
+    pub shown: Option<(PathBuf, Arc<Vec<u32>>)>,
 }
 
 fn unix_now() -> u64 {
@@ -176,6 +243,15 @@ impl WallSettings {
     }
 }
 
+/// The copy of picture `i` the carousel aims for, nearest the place `cur` the
+/// camera targets now: the ring wraps, so stepping from the first picture to
+/// the last slides one place left instead of across the whole folder.
+fn wrap_target(i: usize, n: usize, cur: f32) -> f32 {
+    let mut target = i as f32;
+    target += ((cur - target) / n as f32).round() * n as f32;
+    target
+}
+
 /// Deterministic-enough pick for shuffle (no rand crate): time-seeded, with
 /// `salt` keeping monitors picking at the same instant apart.
 fn pick_other(n: usize, not: Option<usize>, salt: u64) -> usize {
@@ -201,6 +277,11 @@ impl AppState {
         self.wall_loader.as_ref().map(|l| l.fd())
     }
 
+    /// The fade painter's wake pipe.
+    pub fn wall_blend_fd(&self) -> Option<RawFd> {
+        self.wall_blend.as_ref().map(|b| b.fd())
+    }
+
     /// Decoded pictures arrived from the worker.
     pub fn on_wall_readable(&mut self) {
         let Some(loader) = self.wall_loader.as_ref() else {
@@ -221,16 +302,27 @@ impl AppState {
                     if o.size != (w, h) {
                         continue; // stale (the monitor changed size since)
                     }
-                    if o.want.as_ref() == Some(&path) && o.new_px.is_none() {
+                    if o.asked.as_ref() != Some(&path) || o.new_px.is_some() {
+                        continue; // not what this output is waiting for any more
+                    }
+                    let n = (w as usize) * (h as usize);
+                    if px.as_ref().is_some_and(|p| p.len() >= n) {
+                        o.asked = None;
                         o.new_px = px;
-                    } else if o.shown.as_ref() == Some(&path) && o.need_old {
-                        o.old_px = px;
+                    }
+                    // A failed decode keeps `asked` set: the picture stays
+                    // pending, but a broken file is not retried every frame.
+                    if o.need_old && o.old_px.as_ref().is_none_or(|p| p.len() < n) {
+                        // No cached old picture at this size: cut instead.
+                        o.need_old = false;
+                        o.old_px = None;
                     }
                     let ready = o.new_px.is_some() && (!o.need_old || o.old_px.is_some());
                     if ready {
                         let mut t = Tween::new(0.0, FADE_S);
                         t.to(1.0);
                         o.fade = o.need_old.then_some(t);
+                        o.fade_frame = None;
                         self.outs[out].wall.change = Change::Full;
                     }
                 }
@@ -414,6 +506,9 @@ impl AppState {
     }
 
     /// Ask the worker for what output `i` needs (once its size is known).
+    ///
+    /// The picture that is already on screen is kept in memory, so a change
+    /// only decodes the new one — the fade blends from `shown_px`.
     fn request_wall(&mut self, i: usize) {
         let Some((w, h)) = self.outs.get(i).and_then(|o| o.wall.conf_px) else {
             return;
@@ -424,30 +519,41 @@ impl AppState {
         let Some(loader) = self.wall_loader.as_ref() else {
             return;
         };
+        let held = self.wall_held(i);
         {
             let o = &mut self.outs[i].wall_state;
             o.size = (w, h);
             o.new_px = None;
-            o.old_px = None;
-            o.need_old = o.shown.as_ref().is_some_and(|s| *s != want);
+            o.asked = None;
+            o.need_old = o.shown.as_ref().is_some_and(|s| *s != want)
+                && o.shown_px.as_ref().is_some_and(|p| p.len() >= (w * h) as usize);
+            o.old_px = o.shown_px.clone().filter(|_| o.need_old);
         }
-        let old = self.outs[i].wall_state.shown.clone();
-        if self.outs[i].wall_state.need_old {
-            if let Some(old) = old {
-                loader.send(Job::Full {
-                    path: old,
-                    w,
-                    h,
-                    out: i,
-                });
-            }
+        // A visible fullscreen window hides the picture: hold the change, it is
+        // applied as soon as that window leaves fullscreen (see
+        // `step_wallpaper_anim`). Nothing is dropped.
+        if held {
+            return;
         }
+        self.outs[i].wall_state.asked = Some(want.clone());
         loader.send(Job::Full {
             path: want,
             w,
             h,
             out: i,
         });
+    }
+
+    /// A window covering output `i` completely: a change there is invisible.
+    fn wall_held(&self, i: usize) -> bool {
+        self.outs
+            .get(i)
+            .is_some_and(|o| o.connected && self.model.comp.fullscreen_on(&o.name))
+    }
+
+    /// Any output is held, so the shared rotation waits.
+    fn wall_rotation_held(&self) -> bool {
+        (0..self.outs.len()).any(|i| self.wall_held(i))
     }
 
     fn restart_wall_timer(&mut self) {
@@ -464,27 +570,29 @@ impl AppState {
     pub fn step_wallpaper_anim(&mut self, dt: f32) -> bool {
         let mut moved = false;
         let now = Instant::now();
+        let mut resume: Vec<usize> = Vec::new();
         for i in 0..self.outs.len() {
+            let held = self.wall_held(i);
             let out = &mut self.outs[i];
             let surf = &mut out.wall;
             let o = &mut out.wall_state;
-            let mut redraw = false;
             if let Some(t) = o.fade.as_mut() {
                 moved |= t.step(dt);
-                if o.fade_frame
-                    .is_none_or(|f| now.duration_since(f) >= FADE_FRAME)
-                    || !t.is_active()
-                {
-                    o.fade_frame = Some(now);
-                    redraw = true;
-                }
+            }
+            // A change held by a fullscreen window resumes here, as soon as
+            // the compositor says the window is gone. The picture stays in
+            // `want` meanwhile, so it is not dropped.
+            if !held
+                && o.new_px.is_none()
+                && o.blend.is_none()
+                && o.want.is_some()
+                && o.asked.as_ref() != o.want.as_ref()
+            {
+                resume.push(i);
             }
             let release = o.drop_at.is_some_and(|t| now >= t);
             if release {
                 o.drop_at = None;
-            }
-            if redraw {
-                surf.change = Change::Full;
             }
             if release {
                 match surf.buffers.as_ref() {
@@ -493,6 +601,9 @@ impl AppState {
                     None => {}
                 }
             }
+        }
+        for i in resume {
+            self.request_wall(i);
         }
 
         if self.wall.auto && self.wall_next_at.is_none() {
@@ -509,16 +620,74 @@ impl AppState {
             }
         }
         if self.wall_next_at.is_some_and(|t| now >= t) {
-            self.step_wallpaper(1, None);
+            if self.wall_rotation_held() {
+                // The picture behind a fullscreen window is invisible, and
+                // the change would cost whatever is rendering frames: hold
+                // the rotation, keep looking, and rotate as soon as it can be
+                // seen again.
+                self.wall_next_at = Some(now + HOLD_RETRY);
+            } else {
+                self.step_wallpaper(1, None);
+            }
         }
         moved
     }
 
     pub fn wallpaper_active(&self) -> bool {
         self.outs.iter().any(|o| {
-            o.wall_state.fade.as_ref().is_some_and(|t| t.is_active())
+            o.wall_state.fade.as_ref().is_some_and(|f| f.is_active())
+                || o.wall_state.blend.is_some()
                 || o.wall_state.drop_at.is_some()
         })
+    }
+
+    /// A fade frame the blend thread finished: attach and commit it. The frame
+    /// loop does nothing else for the fade — no pixel work, no damage diffing.
+    pub fn on_wall_blend(&mut self) {
+        let Some(blender) = self.wall_blend.as_ref() else {
+            return;
+        };
+        let done = blender.take();
+        for d in done {
+            let Some(out) = self.outs.get_mut(d.out) else {
+                continue;
+            };
+            let current = out
+                .wall_state
+                .blend
+                .as_ref()
+                .is_some_and(|b| b.token == d.token);
+            if !current {
+                // The fade moved on or was cut short: hand the slot back.
+                out.wall.release_raw(d.gen, d.slot);
+                continue;
+            }
+            let landed = out.wall_state.blend.take();
+            let fin = landed.as_ref().is_some_and(|b| b.final_frame);
+            let shown = landed.and_then(|b| b.shown);
+            match self.qh.as_ref() {
+                Some(qh) => {
+                    self.outs[d.out]
+                        .wall
+                        .commit_raw(d.gen, d.slot, qh, sid(d.out, Kind::Wall));
+                }
+                None => self.outs[d.out].wall.release_raw(d.gen, d.slot),
+            }
+            // The last frame is the picture itself: the change is over, even
+            // if the commit was stale (the surface must not wedge).
+            if fin {
+                self.finish_wall_change(d.out, shown);
+            }
+        }
+    }
+
+    /// The new picture is on screen: remember it as what the monitor shows and
+    /// let the idle shm pages go after a moment. `shown` is the picture the
+    /// final frame painted when a blend landed; without it (a direct cut) the
+    /// pending change is the new picture.
+    fn finish_wall_change(&mut self, i: usize, shown: Option<(PathBuf, Arc<Vec<u32>>)>) {
+        settle_wall_change(&mut self.outs[i].wall_state, shown);
+        self.outs[i].wall_state.drop_at = Some(Instant::now() + REST_AFTER);
     }
 
     /// Output `i`'s background surface: keep it sized to the output, show the
@@ -532,6 +701,7 @@ impl AppState {
         if !self.wall_seeded {
             self.seed_wallpapers();
         }
+        let now = Instant::now();
         for i in 0..self.outs.len() {
             let Some((w, h)) = self.outs[i].wall.conf_px else {
                 continue;
@@ -550,6 +720,7 @@ impl AppState {
                     .or_else(|| self.pick_wallpaper_for(i));
                 if let Some(p) = want {
                     self.outs[i].wall_state.shown = None; // no fade into a new size
+                    self.outs[i].wall_state.shown_px = None;
                     self.outs[i].wall_state.want = Some(p);
                     self.request_wall(i);
                 }
@@ -557,24 +728,43 @@ impl AppState {
                 continue;
             }
 
-            let (new, old, tt, done) = {
+            let (new, old, tt, fading) = {
                 let o = &self.outs[i].wall_state;
                 let Some(new) = o.new_px.clone() else {
                     self.outs[i].wall.change = Change::Nothing;
                     continue;
                 };
+                let fading = o.fade.as_ref().is_some_and(|f| f.is_active());
                 let t = o.fade.as_ref().map_or(1.0, |f| f.value());
-                let done = o.fade.as_ref().is_none_or(|f| !f.is_active());
                 (
                     new,
                     o.old_px.clone(),
                     (t.clamp(0.0, 1.0) * 256.0) as u32,
-                    done,
+                    fading,
                 )
             };
             let n = (w * h) as usize;
             if new.len() < n {
                 self.outs[i].wall.change = Change::Nothing;
+                continue;
+            }
+            if fading {
+                self.step_wall_fade(i, shm, comp, qh, &new, old.as_ref(), tt, false, now);
+                continue;
+            }
+            // Not fading any more: show the picture itself. A frame still
+            // being painted must land first, or its slot would stay reserved.
+            if self.outs[i].wall_state.blend.is_some() {
+                // Keep the loop ticking so a frame that never lands (a busy
+                // compositor) cannot leave the change half done.
+                self.outs[i].wall.change = Change::Full;
+                continue;
+            }
+            if self.outs[i].wall_state.fade.is_some() {
+                // The fade's last frame is a plain copy of the new picture —
+                // painted on the blend thread too, so the frame loop only
+                // commits it and the change is finished when it lands.
+                self.step_wall_fade(i, shm, comp, qh, &new, Some(&new), 256, true, now);
                 continue;
             }
             let committed = self.outs[i].wall.present(
@@ -585,26 +775,133 @@ impl AppState {
                 vec![],
                 None,
                 |b, _clip| {
-                    let px = &mut b.px[..n];
-                    match (&old, done) {
-                        (Some(old), false) if old.len() >= n => {
-                            for (k, p) in px.iter_mut().enumerate() {
-                                *p = lerp_px(old[k], new[k], tt);
-                            }
-                        }
-                        _ => px.copy_from_slice(&new[..n]),
-                    }
+                    b.px[..n].copy_from_slice(&new[..n]);
                 },
             );
-            if committed && done {
-                let o = &mut self.outs[i].wall_state;
-                o.shown = o.want.take();
-                o.old_px = None;
-                o.new_px = None;
-                o.fade = None;
-                o.need_old = false;
-                o.drop_at = Some(Instant::now() + REST_AFTER);
+            if committed {
+                self.finish_wall_change(i, None);
             }
+        }
+    }
+
+    /// One fade frame: reserve a slot, hand the two pictures and the opacity
+    /// to the blend thread, and let `on_wall_blend` commit it when it lands.
+    #[allow(clippy::too_many_arguments)]
+    fn step_wall_fade(
+        &mut self,
+        i: usize,
+        shm: &WlShm,
+        comp: &WlCompositor,
+        qh: &QueueHandle<AppState>,
+        new: &Arc<Vec<u32>>,
+        old: Option<&Arc<Vec<u32>>>,
+        t: u32,
+        last: bool,
+        now: Instant,
+    ) {
+        let o = &self.outs[i].wall_state;
+        // One frame in flight at a time, and at most 30 a second: every frame
+        // is a full-output memory pass, so more of them buys nothing.
+        if o.blend.is_some()
+            || (!last && o.fade_frame.is_some_and(|f| now.duration_since(f) < FADE_FRAME))
+        {
+            return;
+        }
+
+        let Some(old) = old else {
+            // Nothing to fade from (no cached picture): cut straight to it.
+            if let Some(f) = self.outs[i].wall_state.fade.as_mut() {
+                f.set(1.0);
+            }
+            return;
+        };
+        // Without a blend thread the frame can never land: show the picture
+        // directly instead of leaving the change half done.
+        if self.wall_blend.is_none() {
+            self.cut_to_wall(i, shm, comp, qh, new);
+            return;
+        }
+        let Some(r) = self.outs[i]
+            .wall
+            .begin_raw(shm, comp, qh, sid(i, Kind::Wall))
+        else {
+            // Both buffers are still with the compositor: leave the wall
+            // marked dirty so the loop comes back for this frame.
+            self.outs[i].wall.change = Change::Full;
+            return;
+        };
+        self.wall_blend_token += 1;
+        let token = self.wall_blend_token;
+        let shown = if last {
+            self.outs[i]
+                .wall_state
+                .want
+                .clone()
+                .map(|p| (p, new.clone()))
+        } else {
+            None
+        };
+        let job = crate::services::wallpaper::BlendJob {
+            out: i,
+            token,
+            gen: r.gen,
+            slot: r.slot,
+            mem: r.mem,
+            off_px: r.off_px,
+            w: r.w,
+            h: r.h,
+            old: old.clone(),
+            new: new.clone(),
+            t,
+        };
+        let sent = self.wall_blend.as_ref().is_some_and(|b| b.send(job));
+        if !sent {
+            // The thread died: free the slot and show the picture directly.
+            self.outs[i].wall.release_raw(r.gen, r.slot);
+            self.cut_to_wall(i, shm, comp, qh, new);
+            return;
+        }
+        self.outs[i].wall_state.blend = Some(BlendInFlight {
+            token,
+            slot: r.slot,
+            gen: r.gen,
+            final_frame: last,
+            shown,
+        });
+        self.outs[i].wall_state.fade_frame = Some(now);
+    }
+
+    /// Show `new` without a blend: the fallback when the blend thread is
+    /// missing or gone, so a change can never wedge half done.
+    fn cut_to_wall(
+        &mut self,
+        i: usize,
+        shm: &WlShm,
+        comp: &WlCompositor,
+        qh: &QueueHandle<AppState>,
+        new: &Arc<Vec<u32>>,
+    ) {
+        let Some((w, h)) = self.outs[i].wall.conf_px else {
+            return;
+        };
+        let n = (w * h) as usize;
+        if new.len() < n {
+            return;
+        }
+        let committed = self.outs[i].wall.present(
+            shm,
+            comp,
+            qh,
+            sid(i, Kind::Wall),
+            vec![],
+            None,
+            |b, _clip| b.px[..n].copy_from_slice(&new[..n]),
+        );
+        if committed {
+            self.finish_wall_change(i, None);
+        } else {
+            // No free slot yet: leave the wall dirty so the loop retries.
+            self.outs[i].wall.change = Change::Full;
         }
     }
 
@@ -641,6 +938,17 @@ impl AppState {
             .and_then(|c| self.model.wallpapers.iter().position(|p| *p == c))
             .unwrap_or(0);
         self.wall_scroll.set(self.model.wall_sel as f32);
+        // The cards start on today's static look: the picker's first frame
+        // must be the unchanged one.
+        let (sw, sh) = self
+            .outs
+            .get(out)
+            .map(|o| (o.screen_w, o.screen_h))
+            .unwrap_or((0, 0));
+        self.wall_cards.snap(
+            &crate::panels::wallpaper::layout(sw, sh),
+            self.wall_scroll.value(),
+        );
         if self.model.panel != Some(Panel::Wallpaper) {
             self.toggle_panel(Panel::Wallpaper, out, None);
         }
@@ -693,16 +1001,18 @@ impl AppState {
         // The carousel wraps: aim for the copy of this index nearest the
         // current position, so stepping from the first picture to the last
         // slides one place left instead of across the whole folder.
-        let cur = self.wall_scroll.target();
-        let mut target = i as f32;
-        target += ((cur - target) / n as f32).round() * n as f32;
+        let target = wrap_target(i, n, self.wall_scroll.target());
         if i == self.model.wall_sel && (self.wall_scroll.target() - target).abs() < 0.01 {
             return;
         }
         self.model.wall_sel = i;
-        self.wall_scroll.set_duration(0.26);
-        self.wall_scroll.set_ease(Ease::OutCubic);
-        self.wall_scroll.to(target);
+        if config::motion_on() {
+            // The camera keeps the speed it already has, so a step pressed
+            // mid-settle carries on instead of restarting from rest.
+            self.wall_scroll.to(target);
+        } else {
+            self.wall_scroll.set(target);
+        }
         self.request_wall_thumbs();
         self.dirty_all();
     }
@@ -853,23 +1163,33 @@ fn taken_has(v: &[usize], k: usize) -> bool {
     v.contains(&k)
 }
 
-/// Packed lerp of opaque premultiplied pixels, t in 0..=256.
-fn lerp_px(a: u32, b: u32, t: u32) -> u32 {
-    let rb = ((a & 0x00ff00ff) * (256 - t) + (b & 0x00ff00ff) * t) >> 8 & 0x00ff00ff;
-    let g = (((a >> 8) & 0xff) * (256 - t) + ((b >> 8) & 0xff) * t) >> 8 & 0xff;
-    0xFF00_0000 | rb | g << 8
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn fade_lerps_opaque_pixels() {
+        use crate::services::wallpaper::lerp_px;
         assert_eq!(lerp_px(0xFF000000, 0xFFFFFFFF, 0), 0xFF000000);
         assert_eq!(lerp_px(0xFF000000, 0xFFFFFFFF, 256), 0xFFFFFFFF);
         let mid = lerp_px(0xFF000000, 0xFFFFFFFF, 128);
         assert!(((mid >> 16) & 255).abs_diff(128) <= 1 && (mid >> 24) == 255);
+    }
+
+    #[test]
+    fn the_carousel_wraps_to_the_nearest_copy() {
+        // On the first of ten: the last is one place to the left.
+        assert_eq!(wrap_target(9, 10, 0.0), -1.0);
+        assert_eq!(wrap_target(1, 10, 0.0), 1.0);
+        // On the last: the first is one place to the right.
+        assert_eq!(wrap_target(0, 10, 9.0), 10.0);
+        // Mid-run the target it already has decides, not the settled one, so
+        // a second step keeps travelling the same way round the ring.
+        assert_eq!(wrap_target(9, 10, -3.0), -1.0);
+        assert_eq!(wrap_target(0, 10, 12.0), 10.0);
+        // And a plain move inside the ring stays where it is.
+        assert_eq!(wrap_target(4, 10, 2.0), 4.0);
+        assert_eq!(wrap_target(1, 1, 0.0), 0.0);
     }
 
     #[test]
@@ -893,5 +1213,57 @@ mod tests {
         w.per_monitor = true;
         assert_eq!(w.current_for("OUT-A"), Some("/w/b.jpg".into()));
         assert_eq!(w.current_for("OUT-B"), Some("/w/a.jpg".into()));
+    }
+
+    #[test]
+    fn a_change_during_the_final_frame_keeps_the_picture_on_screen() {
+        let old = Arc::new(vec![0xFFAA0000u32; 4]);
+        let stale = Arc::new(vec![0xFF00CC00u32; 4]);
+        let painted = Arc::new(vec![0xFF00BB00u32; 4]);
+        let mut o = WallOut {
+            shown: Some("old.jpg".into()),
+            shown_px: Some(old),
+            want: Some("next.jpg".into()),
+            need_old: true,
+            old_px: Some(stale),
+            ..Default::default()
+        };
+        // The frame lands painting "painted.jpg", not the newer want.
+        settle_wall_change(&mut o, Some(("painted.jpg".into(), painted.clone())));
+        assert_eq!(o.shown, Some(PathBuf::from("painted.jpg")));
+        assert_eq!(
+            o.shown_px.as_deref(),
+            Some(&*painted),
+            "the pixels on screen are kept for the next fade"
+        );
+        assert_eq!(
+            o.old_px.as_deref(),
+            Some(&*painted),
+            "the next fade starts from the picture that landed"
+        );
+        assert_eq!(
+            o.want,
+            Some(PathBuf::from("next.jpg")),
+            "the newer change stays pending"
+        );
+    }
+
+    #[test]
+    fn the_final_frame_settles_the_change_it_painted() {
+        let px = Arc::new(vec![0xFF112233u32; 4]);
+        let mut o = WallOut {
+            shown: Some("old.jpg".into()),
+            want: Some("new.jpg".into()),
+            new_px: Some(px.clone()),
+            fade: Some(Tween::new(0.0, 1.0)),
+            need_old: true,
+            ..Default::default()
+        };
+        settle_wall_change(&mut o, Some(("new.jpg".into(), px.clone())));
+        assert_eq!(o.shown, Some(PathBuf::from("new.jpg")));
+        assert_eq!(o.shown_px.as_deref(), Some(&*px));
+        assert!(o.want.is_none());
+        assert!(o.new_px.is_none());
+        assert!(o.fade.is_none());
     }
 }

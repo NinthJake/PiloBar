@@ -256,6 +256,12 @@ impl AppState {
             return;
         }
         if let Some(hit) = self.active_hit() {
+            if let Some(i) = Self::slider_focus_index(&hit.target) {
+                if self.model.dashboard.slider_focus != Some(i) {
+                    self.model.dashboard.slider_focus = Some(i);
+                    self.dirty_all();
+                }
+            }
             self.input.pressed = Some((hit.target.clone(), hit.rect, button, self.input.pos));
             self.input.dragging_volume = matches!(hit.target, Target::VolSlider);
             self.input.dragging_mic = matches!(hit.target, Target::MicSlider);
@@ -309,6 +315,11 @@ impl AppState {
 
     pub fn on_scroll(&mut self, value: f64) {
         if self.input.settings {
+            // The settings window's drawer scrolls with the wheel when the
+            // window is too short for every page.
+            if let Some(w) = self.settings_win.as_mut() {
+                w.on_scroll(value);
+            }
             return;
         }
         let up = value < 0.0;
@@ -320,7 +331,13 @@ impl AppState {
             self.ws_nav(if up { -1 } else { 1 });
             return;
         }
-        if self.input.hover == Some(Target::DashHistory) {
+        let history_hover = matches!(
+            self.input.hover,
+            Some(Target::DashHistory)
+                | Some(Target::DashHistoryRow(_))
+                | Some(Target::DashClearOne(_))
+        );
+        if history_hover {
             let n = self.model.dashboard.history.len();
             if n > 0 {
                 let rows = self.model.dashboard.history_rows.get().max(1);
@@ -366,6 +383,23 @@ impl AppState {
                 return;
             }
             _ => {}
+        }
+        // Anything else in the dashboard scrolls its section column when the
+        // column is taller than the space above the pinned history.
+        if self.model.panel == Some(Panel::Dashboard)
+            && self.input.active.is_some_and(|(_, k)| k == Kind::Dashboard)
+        {
+            let max = self.model.dashboard.fixed_scroll_max.get();
+            if max > 0 {
+                let cur = self.model.dashboard.fixed_scroll.get() as i32;
+                let step = if up { -40 } else { 40 };
+                self.model
+                    .dashboard
+                    .fixed_scroll
+                    .set((cur + step).clamp(0, max as i32) as u32);
+                self.dirty_all();
+            }
+            return;
         }
         match self.input.hover.clone() {
             Some(Target::Sound) => {
@@ -474,6 +508,30 @@ impl AppState {
             rect.w as f32,
             rect.y as f32,
         )
+    }
+
+    /// The pill a dashboard target belongs to (0 brightness, 1 volume,
+    /// 2 microphone).
+    fn slider_focus_index(t: &Target) -> Option<usize> {
+        match t {
+            Target::DashBright | Target::DashSliderAction(0) => Some(0),
+            Target::VolSlider | Target::VolMute | Target::DashSliderAction(1) => Some(1),
+            Target::MicSlider | Target::MicMute | Target::DashSliderAction(2) => Some(2),
+            _ => None,
+        }
+    }
+
+    /// A history entry that is still on screen as a toast is closed through the
+    /// normal path, so the sending app gets its `CloseNotification`. A toast
+    /// that already expired is simply not there: no second close.
+    fn close_history_toast(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        if let Some(pos) = self.model.toasts.iter().position(|t| t.id == id) {
+            crate::notifications::close(id);
+            self.model.toasts.remove(pos);
+        }
     }
 
     pub fn click(&mut self, target: Target, rect: Rect, button: u32) {
@@ -680,7 +738,52 @@ impl AppState {
                 // it landed on, on release.
                 services::brightness_set(&self.services, self.model.brightness.percent, true);
             }
-            Target::DashHistory => {}
+            Target::DashHistory | Target::DashHistoryRow(_) => {}
+            Target::DashSliderAction(i) => match i {
+                // Brightness: the Settings window on its Displays page.
+                0 => {
+                    self.close_panel();
+                    self.open_settings_page(7); // CATEGORIES[7] is "Displays"
+                }
+                // Volume and microphone: the sound panel.
+                1 | 2 => {
+                    let anchor = Some(self.anchor_for(rect));
+                    self.toggle_panel(Panel::Sound, idx, anchor);
+                }
+                _ => {}
+            },
+            Target::DashClearAll => {
+                let ids: Vec<u32> = self
+                    .model
+                    .dashboard
+                    .history
+                    .iter()
+                    .map(|h| h.id)
+                    .filter(|id| *id != 0)
+                    .collect();
+                for id in ids {
+                    self.close_history_toast(id);
+                }
+                crate::history::clear(&mut self.model.dashboard.history);
+                self.model.dashboard.history_scroll = 0;
+                crate::history::save(&self.model.dashboard.history);
+                self.dirty_all();
+            }
+            Target::DashClearOne(i) => {
+                // `i` is absolute in the history, not the row drawn at
+                // `history_scroll`; the UI adds that offset.
+                if i < self.model.dashboard.history.len() {
+                    let id = self.model.dashboard.history[i].id;
+                    crate::history::remove_at(&mut self.model.dashboard.history, i);
+                    self.close_history_toast(id);
+                    let rows = self.model.dashboard.history_rows.get().max(1);
+                    let max = self.model.dashboard.history.len().saturating_sub(rows);
+                    self.model.dashboard.history_scroll =
+                        self.model.dashboard.history_scroll.min(max);
+                    crate::history::save(&self.model.dashboard.history);
+                    self.dirty_all();
+                }
+            }
             Target::DashWifiRow(i) => {
                 let Some(net) = self.model.net.networks.get(i).cloned() else {
                     return;
@@ -896,12 +999,20 @@ impl AppState {
             return;
         }
         if key == Key::Escape {
-            // Escape leaves the password field first; only then the panel.
+            // Escape leaves the password field first, then the slider focus;
+            // only after that does it close the panel.
             if self.model.panel == Some(Panel::Dashboard)
                 && self.model.dashboard.wifi_edit.is_some()
             {
                 self.model.dashboard.wifi_edit = None;
                 self.model.dashboard.wifi_pass.clear();
+                self.dirty_all();
+                return;
+            }
+            if self.model.panel == Some(Panel::Dashboard)
+                && self.model.dashboard.slider_focus.is_some()
+            {
+                self.model.dashboard.slider_focus = None;
                 self.dirty_all();
                 return;
             }
@@ -923,25 +1034,103 @@ impl AppState {
     /// The dashboard only takes text while its Wi-Fi passphrase field is
     /// open; everything else goes through the targets.
     fn dashboard_key(&mut self, key: Key) {
-        let Some(ssid) = self.model.dashboard.wifi_edit.clone() else {
-            return;
-        };
-        match key {
-            Key::Enter => {
-                let pass = self.model.dashboard.wifi_pass.clone();
-                self.model.net.conn = crate::model::TaskState::start(&ssid);
-                self.model.dashboard.wifi_since = Some(Instant::now());
-                services::net_connect(&self.services, ssid, Some(pass));
-                self.model.dashboard.wifi_edit = None;
-                self.model.dashboard.wifi_pass.clear();
-                self.dirty_all();
-            }
-            k => {
-                if Self::edit_text(&mut self.model.dashboard.wifi_pass, k) {
+        if let Some(ssid) = self.model.dashboard.wifi_edit.clone() {
+            match key {
+                Key::Enter => {
+                    let pass = self.model.dashboard.wifi_pass.clone();
+                    self.model.net.conn = crate::model::TaskState::start(&ssid);
+                    self.model.dashboard.wifi_since = Some(Instant::now());
+                    services::net_connect(&self.services, ssid, Some(pass));
+                    self.model.dashboard.wifi_edit = None;
+                    self.model.dashboard.wifi_pass.clear();
                     self.dirty_all();
                 }
+                k => {
+                    if Self::edit_text(&mut self.model.dashboard.wifi_pass, k) {
+                        self.dirty_all();
+                    }
+                }
             }
+            return;
         }
+        // The slider pills take keyboard focus while the sidebar is open.
+        let shift = self.keyboard.shift();
+        match key {
+            Key::Tab => self.slider_focus_step(true),
+            Key::BackTab => self.slider_focus_step(false),
+            Key::Left | Key::Down => self.slider_nudge(-1.0, shift),
+            Key::Right | Key::Up => self.slider_nudge(1.0, shift),
+            Key::PageUp => self.slider_nudge(1.0, true),
+            Key::PageDown => self.slider_nudge(-1.0, true),
+            Key::Home => self.slider_edge(false),
+            Key::End => self.slider_edge(true),
+            _ => {}
+        }
+    }
+
+    /// Whether a pill exists for this focus slot (unavailable brightness or
+    /// microphone rows are not focusable).
+    fn slider_can_focus(&self, i: usize) -> bool {
+        match i {
+            0 => self.model.brightness.available,
+            2 => self.model.audio.mic_available,
+            _ => true,
+        }
+    }
+
+    /// Tab/Shift-Tab through the available pills, leaving the group after the
+    /// last one.
+    fn slider_focus_step(&mut self, forward: bool) {
+        let order: Vec<usize> = (0..3).filter(|i| self.slider_can_focus(*i)).collect();
+        if order.is_empty() {
+            return;
+        }
+        let cur = self.model.dashboard.slider_focus;
+        let next = match cur.and_then(|c| order.iter().position(|i| *i == c)) {
+            None => {
+                if forward {
+                    Some(order[0])
+                } else {
+                    order.last().copied()
+                }
+            }
+            Some(pos) if forward => order.get(pos + 1).copied(),
+            Some(0) => None,
+            Some(pos) => order.get(pos - 1).copied(),
+        };
+        if next != cur {
+            self.model.dashboard.slider_focus = next;
+            self.dirty_all();
+        }
+    }
+
+    /// Arrow/Page nudges of the focused pill: one step, or 10 % with
+    /// Shift/PageUp/PageDown.
+    fn slider_nudge(&mut self, dir: f32, big: bool) {
+        let Some(i) = self.model.dashboard.slider_focus else {
+            return;
+        };
+        if !self.slider_can_focus(i) {
+            return;
+        }
+        let r = crate::panels::dashboard::SLIDER_RANGES[i.min(2)];
+        let step = if big { 0.10 } else { r.step };
+        let cur = crate::panels::dashboard::slider_value(self, i);
+        crate::panels::dashboard::set_slider_value(self, i, cur + dir * step);
+        self.dirty_all();
+    }
+
+    /// Home/End.
+    fn slider_edge(&mut self, max: bool) {
+        let Some(i) = self.model.dashboard.slider_focus else {
+            return;
+        };
+        if !self.slider_can_focus(i) {
+            return;
+        }
+        let r = crate::panels::dashboard::SLIDER_RANGES[i.min(2)];
+        crate::panels::dashboard::set_slider_value(self, i, if max { r.max } else { r.min });
+        self.dirty_all();
     }
 
     fn workspaces_key(&mut self, key: Key) {

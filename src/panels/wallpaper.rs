@@ -2,18 +2,26 @@
 //! in the middle, neighbours shrinking and fading into the sides. Scrolling
 //! moves the band and pans each picture slightly (parallax); the white frame
 //! masks the edges of the photos.
+//!
+//! The band is not rigid: the camera is a velocity-carrying spring (a second
+//! wheel step mid-settle keeps its speed) and every card follows its own
+//! damped size, fade and pan, so the strip stretches and gathers while it
+//! moves. At rest each card is exactly what the static layout gives.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
-use crate::config::{self, alpha, glyph, scheme, Rgba};
+use crate::config::{self, Rgba};
 use crate::model::Target;
 use crate::panels::PanelScene;
+use crate::ui::anim::Anim;
+use crate::ui::components::{self, Button};
 use crate::ui::render::fb::Rect;
-use crate::ui::render::font::{Family, FontSet};
-use crate::ui::scene::{self, Frame, HAlign, Item, Node, RectNode, Row, Stack, TextNode, VAlign};
+use crate::ui::render::font::Family;
+use crate::ui::scene::{self, HAlign, Item, Node, Row, TextNode, VAlign};
+use crate::ui::theme;
 
 fn file_name(path: &Path) -> String {
     path.file_name()
@@ -102,31 +110,6 @@ fn put_text(
     items.extend(scene::layout(&node, area, &app.fonts));
 }
 
-fn chip(app: &AppState, label: &str, target: Target, active: bool) -> Stack {
-    let s = scheme();
-    let hov = app.input.hover == Some(target.clone());
-    let w = app.fonts.measure(Family::Sans, label, config::FONT_MICRO, 0.0) + 22;
-    Stack::new()
-        .child(RectNode::new().size(w, 30).tag(target))
-        .child(
-            Frame::new(
-                TextNode::new(label)
-                    .size(config::FONT_MICRO)
-                    .family(Family::Sans)
-                    .color(if active || hov { s.teal } else { s.fg }),
-            )
-            .size(w, 30)
-            .radius(7.0)
-            .bg(if active {
-                alpha(s.teal, 0.14)
-            } else if hov {
-                alpha(s.steel, 0.2)
-            } else {
-                alpha(s.line, 0.6)
-            }),
-        )
-}
-
 fn tagged(item: &Item) -> Option<(Rect, &Target)> {
     match item {
         Item::Rect {
@@ -145,20 +128,376 @@ fn tagged(item: &Item) -> Option<(Rect, &Target)> {
     }
 }
 
+/// The card and the carousel stage for an output of `sw` x `sh` logical
+/// pixels. The card is 80% of the screen, never more: a small logical screen
+/// (a 5K panel at scale 4 is 1280x720; a 1280x720 one at scale 2 is 640x360)
+/// must hold the whole picker instead of a card that runs off the bottom.
+/// The stage is 68% of the card's height, shrunk to the band between the
+/// header and the name/footer rows when the screen leaves less room than that,
+/// so the carousel look is unchanged wherever it already fitted.
+pub struct Picker {
+    pub sw: u32,
+    pub sh: u32,
+    pub card: Rect,
+    pub pad: u32,
+    pub inner: Rect,
+    pub cx: f32,
+    /// Vertical centre of the stage (not of the card: the stage shrinks
+    /// towards the middle of its band).
+    pub cy: f32,
+    pub base_h: f32,
+    pub base_w: f32,
+    pub base_skew: f32,
+    pub step: f32,
+}
+
+/// The header's two text rows end at `card.y + 74`; the stage starts below.
+const STAGE_TOP: f32 = 80.0;
+/// The name line hangs 20 px under the stage and is 22 px tall; under it the
+/// card's last 64 px hold the footer pills. The stage stops above all of
+/// that, so the filename's box never reaches into the footer row.
+const STAGE_BOTTOM: f32 = 20.0 + 22.0 + 64.0;
+
+impl Picker {
+    /// Height, width and skew of the carousel card `d` slots from the
+    /// selected one. The floors scale with the stage: an absolute one would
+    /// make the far cards bigger than the near ones on a small screen.
+    pub fn size_at(&self, d: f32) -> (u32, u32, i32) {
+        let a = d.abs();
+        let scale = (1.0 - 0.23 * a).clamp(0.30, 1.0);
+        let h = (self.base_h * scale)
+            .round()
+            .max(self.base_h * 0.18)
+            .max(16.0) as u32;
+        let w = (self.base_w * scale)
+            .round()
+            .max(self.base_w * 0.30)
+            .max(12.0) as u32;
+        let skew = (self.base_skew * scale).round().max(1.0) as i32;
+        (h, w, skew)
+    }
+
+    /// The selected picture's filename, under the stage. Where the natural
+    /// stage still reaches into the footer (a logical height under ~828) the
+    /// name is lifted to end on the footer's top edge; everywhere else it
+    /// keeps the plain 20 px offset.
+    pub fn name_y(&self) -> u32 {
+        let under_stage = (self.cy + self.base_h / 2.0 + 20.0) as u32;
+        under_stage.min(self.footer_y().saturating_sub(22))
+    }
+
+    /// The auto/interval/shuffle row, in the card's last 64 px.
+    pub fn footer_y(&self) -> u32 {
+        self.card.bottom().saturating_sub(64)
+    }
+}
+
+pub fn layout(sw: u32, sh: u32) -> Picker {
+    // An output that has not been configured yet reports 0: keep the numbers
+    // sane without growing past any real screen.
+    let (sw, sh) = (sw.max(320), sh.max(240));
+    let card_w = ((sw as f32 * 0.80).round() as u32).min(sw);
+    let card_h = ((sh as f32 * 0.80).round() as u32).min(sh);
+    let card = Rect::new((sw - card_w) / 2, (sh - card_h) / 2, card_w, card_h);
+    let pad = (card_w as f32 * 0.025).max(24.0) as u32;
+    let inner = Rect::new(
+        card.x + pad,
+        card.y,
+        card.w.saturating_sub(pad * 2),
+        card.h,
+    );
+
+    let top = card.y as f32 + STAGE_TOP;
+    let bottom = card.bottom() as f32 - STAGE_BOTTOM;
+    let room = (bottom - top).max(0.0);
+    let natural = card_h as f32 * 0.68;
+    let base_h = natural.min(room);
+    let cy = if room >= natural {
+        card.y as f32 + card_h as f32 * 0.5
+    } else {
+        (top + bottom) / 2.0
+    };
+    let base_w = base_h * 0.60;
+    Picker {
+        sw,
+        sh,
+        card,
+        pad,
+        inner,
+        cx: card.x as f32 + card_w as f32 / 2.0,
+        cy,
+        base_h,
+        base_w,
+        base_skew: base_h * 0.10,
+        step: base_w * 0.78,
+    }
+}
+
+// ------------------------------------------------------------ carousel --
+
+/// The stage holds seven cards: the selected picture and three either side.
+pub const SLOTS: usize = 7;
+
+/// The carousel camera: a velocity-carrying spring in slot units, so a wheel
+/// step or an arrow press mid-settle keeps its speed instead of restarting
+/// from zero. `MOTION_FAST` settles a step inside 0.6 s with no overshoot; the
+/// position lands exactly on the slot and the tail it stops on is a fraction
+/// of a pixel of travel.
+pub fn camera() -> Anim {
+    let s = theme::MOTION_FAST;
+    Anim::spring(0.0, s.k, s.zeta)
+        .with_eps(0.0005)
+        // A slot is a few hundred pixels wide, so a hundredth of one per
+        // second is well under a pixel a frame.
+        .with_vel_eps(0.01)
+}
+
+/// What a card shows: its size, its fade and its parallax pan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub w: f32,
+    pub h: f32,
+    pub opacity: f32,
+    pub pan: f32,
+}
+
+/// The fade a card `d` slots out has: it fades with the distance from the
+/// centre and towards the window's sides (the card's own rect decides).
+fn fade_at(d: f32, bbox: Rect, card: Rect) -> f32 {
+    (1.0 - 0.28 * d.abs()).clamp(0.0, 1.0) * side_fade(bbox, card)
+}
+
+fn pan_at(d: f32) -> f32 {
+    (d * 0.7).clamp(-1.0, 1.0)
+}
+
+/// Where a card goes, given the size it has been followed to. The bbox keeps
+/// the skew's extra width on the right, exactly as the parallelogram mask
+/// does; `x`/`y` are signed because a card near the edge can start outside
+/// the window (the scene has no clip, so such a card is not drawn at all).
+#[derive(Clone, Copy, Debug)]
+pub struct CardBox {
+    pub x: i32,
+    pub y: i32,
+    /// Width including the skew's overhang.
+    pub w: u32,
+    pub h: u32,
+    pub skew: i32,
+}
+
+impl CardBox {
+    /// The picture's width, without the skew's overhang.
+    pub fn pic_w(&self) -> u32 {
+        self.w.saturating_sub(self.skew.max(0) as u32)
+    }
+
+    /// The rect the card fills; only meaningful once `x`/`y` are on screen.
+    pub fn rect(&self) -> Rect {
+        Rect::new(self.x.max(0) as u32, self.y.max(0) as u32, self.w, self.h)
+    }
+}
+
+pub fn card_box(p: &Picker, d: f32, w: f32, h: f32) -> CardBox {
+    let (_, _, skew) = p.size_at(d);
+    let pic_w = w.max(0.0).round() as u32;
+    let pic_h = h.max(0.0).round() as u32;
+    let bbox_w = pic_w + skew.max(0) as u32;
+    let centre = p.cx + offset(d, p.step);
+    let x = (centre - bbox_w as f32 / 2.0).round() as i32;
+    let y = (p.cy - h / 2.0).round() as i32;
+    CardBox {
+        x,
+        y,
+        w: bbox_w,
+        h: pic_h,
+        skew,
+    }
+}
+
+/// The look the static layout gives a card `d` slots out — what every card
+/// settles back to, and what the picker shows with motion off.
+pub fn static_look(p: &Picker, d: f32) -> Look {
+    let (h, w, _) = p.size_at(d);
+    let bbox = card_box(p, d, w as f32, h as f32).rect();
+    Look {
+        w: w as f32,
+        h: h as f32,
+        opacity: fade_at(d, bbox, p.card),
+        pan: pan_at(d),
+    }
+}
+
+/// The seven cards on the stage: each one's picture index and its distance
+/// from the selected slot (in slots, -3.5..=3.5).
+fn window(scroll: f32) -> [(isize, f32); SLOTS] {
+    let base = scroll.round() as isize;
+    let mut out = [(0isize, 0.0f32); SLOTS];
+    for (k, slot) in out.iter_mut().enumerate() {
+        let index = base + k as isize - SLOTS as isize / 2;
+        *slot = (index, index as f32 - scroll);
+    }
+    out
+}
+
+/// One card's followed values. Each eases towards the target the static
+/// layout gives the card it currently shows, so a card grows into its size as
+/// it nears the centre instead of jumping between sizes when the ring rolls.
+#[derive(Clone, Copy, Debug)]
+struct Card {
+    /// The picture this entry follows. The ring hands an entry to the next
+    /// picture when it rolls; the handover starts from the new picture's own
+    /// static look (the pan's sign is the one thing that differs between the
+    /// two ends of the stage).
+    index: isize,
+    w: Anim,
+    h: Anim,
+    opacity: Anim,
+    pan: Anim,
+}
+
+impl Card {
+    fn new() -> Self {
+        let s = theme::MOTION_STANDARD;
+        // A fiftieth of a pixel (and half a pixel a second) is invisible, and
+        // lets the loop sleep.
+        let px = Anim::spring(0.0, s.k, s.zeta)
+            .with_eps(0.02)
+            .with_vel_eps(0.5);
+        let unit = Anim::spring(0.0, s.k, s.zeta).with_vel_eps(0.005);
+        Self {
+            // No picture is at `isize::MIN`, so a fresh entry snaps on its
+            // first advance.
+            index: isize::MIN,
+            w: px,
+            h: px,
+            opacity: unit,
+            pan: unit,
+        }
+    }
+
+    fn place(&mut self, index: isize, look: Look) {
+        self.index = index;
+        self.w.set(look.w);
+        self.h.set(look.h);
+        self.opacity.set(look.opacity);
+        self.pan.set(look.pan);
+    }
+
+    fn look(&self) -> Look {
+        Look {
+            w: self.w.value(),
+            h: self.h.value(),
+            opacity: self.opacity.value(),
+            pan: self.pan.value(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.w.is_active() || self.h.is_active() || self.opacity.is_active() || self.pan.is_active()
+    }
+}
+
+/// The followed values of the cards on the stage.
+///
+/// The stage shows seven *consecutive* picture indices, and seven consecutive
+/// integers have seven distinct residues modulo seven, so one entry per
+/// residue follows exactly one picture for as long as it is on the stage: an
+/// entry never changes hands while its card is visible. When the ring rolls,
+/// the picture leaving at `-3` and the one arriving at `+3` share a residue
+/// (both at |d| = 3.5, where the look is the same apart from the pan's sign),
+/// and the entry takes the arriving picture's own look.
+///
+/// A fixed array, stepped in place: no per-frame allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct Carousel {
+    cards: [Card; SLOTS],
+}
+
+impl Default for Carousel {
+    fn default() -> Self {
+        Self {
+            cards: [Card::new(); SLOTS],
+        }
+    }
+}
+
+impl Carousel {
+    fn entry(index: isize) -> usize {
+        index.rem_euclid(SLOTS as isize) as usize
+    }
+
+    /// The look picture `index` has been followed to.
+    pub fn look(&self, index: isize) -> Look {
+        self.cards[Self::entry(index)].look()
+    }
+
+    /// Snap every card to the static layout at `scroll`: the picker opened
+    /// and must show the unchanged look on its first frame.
+    pub fn snap(&mut self, p: &Picker, scroll: f32) {
+        for (index, d) in window(scroll) {
+            let look = static_look(p, d);
+            self.cards[Self::entry(index)].place(index, look);
+        }
+    }
+
+    /// Follow the layout at `scroll` for `dt`. Returns true while any card
+    /// changed this frame — including a card that has just landed on its
+    /// target: the frame that settles must be painted, or the surface keeps
+    /// the last half-settled frame (a sub-pixel offset can be the rounding of
+    /// a card's top edge by one pixel).
+    pub fn advance(&mut self, p: &Picker, scroll: f32, dt: f32, motion: bool) -> bool {
+        let mut moved = false;
+        for (index, d) in window(scroll) {
+            let (h, w, _) = p.size_at(d);
+            let c = &mut self.cards[Self::entry(index)];
+            let before = c.look();
+            if c.index != index {
+                // The ring rolled and this entry now follows another
+                // picture: start it from that picture's own look.
+                c.place(index, static_look(p, d));
+            }
+            if motion {
+                c.w.to(w as f32);
+                c.h.to(h as f32);
+                c.w.step(dt);
+                c.h.step(dt);
+            } else {
+                c.w.set(w as f32);
+                c.h.set(h as f32);
+            }
+            // The fade follows the card's own rect: one still growing fades
+            // like the card it shows now.
+            let bbox = card_box(p, d, c.w.value(), c.h.value()).rect();
+            let fade = fade_at(d, bbox, p.card);
+            if motion {
+                c.opacity.to(fade);
+                c.pan.to(pan_at(d));
+                c.opacity.step(dt);
+                c.pan.step(dt);
+                // `moved` is decided by the values at the end of the frame.
+            } else {
+                c.opacity.set(fade);
+                c.pan.set(pan_at(d));
+            }
+            moved |= c.look() != before;
+        }
+        moved
+    }
+
+    /// Whether any card is still moving (the frame loop must keep going).
+    pub fn is_active(&self) -> bool {
+        self.cards.iter().any(Card::is_active)
+    }
+}
+
 pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let out = app.outs.get(out_idx)?;
-    let (sw, sh) = (out.screen_w.max(640), out.screen_h.max(480));
-    let s = scheme();
-    let card_w = (sw as f32 * 0.80).round() as u32;
-    let card_h = (sh as f32 * 0.80).round() as u32;
-    let card = Rect::new(
-        sw.saturating_sub(card_w) / 2,
-        sh.saturating_sub(card_h) / 2,
-        card_w,
-        card_h,
-    );
-    let pad = (card_w as f32 * 0.025).max(24.0) as u32;
-    let inner = Rect::new(card.x + pad, card.y, card.w.saturating_sub(pad * 2), card.h);
+    let p = layout(out.screen_w, out.screen_h);
+    let (sw, sh) = (p.sw, p.sh);
+    let tk = theme::t();
+    let card = p.card;
+    let pad = p.pad;
+    let inner = p.inner;
 
     let mut items: Vec<Item> = Vec::new();
     // Backdrop: clicking outside the card closes the picker.
@@ -171,9 +510,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     items.push(Item::Rect {
         rect: card,
         style: scene::Style::default()
-            .bg(alpha(s.bg, 0.98))
-            .radius(24.0)
-            .border(1.5, alpha(s.line, 0.95)),
+            .bg(config::alpha(tk.surface_container_low, 0.98))
+            .radius(theme::SHAPE_XL)
+            .border(1.0, tk.outline_variant),
         tag: Some(Target::PanelBody),
     });
 
@@ -184,8 +523,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             app,
             "No wallpapers in this folder",
             Rect::new(inner.x, card.y + card.h / 2, inner.w, 30),
-            config::FONT_HEAD,
-            s.muted,
+            theme::TYPE_TITLE_MEDIUM,
+            tk.on_surface_variant,
             Family::Sans,
             HAlign::Center,
         );
@@ -212,8 +551,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         "WALLPAPERS",
         Rect::new(inner.x, card.y + 26, inner.w.saturating_sub(180), 30),
-        config::FONT_TITLE,
-        s.fg,
+        theme::TYPE_TITLE_LARGE,
+        tk.on_surface,
         Family::Sans,
         HAlign::Left,
     );
@@ -222,8 +561,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         &format!("{} / {count}", sel + 1),
         Rect::new(inner.right().saturating_sub(180), card.y + 26, 180, 30),
-        config::FONT_CAPTION,
-        s.muted,
+        theme::TYPE_LABEL_SMALL,
+        tk.on_surface_variant,
         Family::Mono,
         HAlign::Right,
     );
@@ -233,13 +572,13 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         &fit(
             &current_name,
             inner.w.saturating_sub(360),
-            config::FONT_CAPTION,
+            theme::TYPE_LABEL_SMALL,
             Family::Mono,
             app,
         ),
         Rect::new(inner.x, card.y + 54, inner.w.saturating_sub(360), 20),
-        config::FONT_CAPTION,
-        s.muted,
+        theme::TYPE_LABEL_SMALL,
+        tk.on_surface_variant,
         Family::Mono,
         HAlign::Left,
     );
@@ -248,51 +587,45 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         "Scroll or ← → to browse · Enter to apply · Esc to close",
         Rect::new(inner.x, card.y + 54, inner.w, 20),
-        config::FONT_MICRO,
-        s.muted,
+        theme::TYPE_LABEL_SMALL,
+        tk.on_surface_variant,
         Family::Sans,
         HAlign::Right,
     );
 
     // ---------------------------------------------------------- carousel --
     let scroll = app.wall_scroll.value();
-    let cx = card.x as f32 + card.w as f32 / 2.0;
-    let cy = card.y as f32 + card.h as f32 * 0.50;
+    let motion = config::motion_on();
     // Tall, slim, slightly slanted panels: the wallpaper fills the height
     // and the mask cuts its sides.
-    let base_h = card.h as f32 * 0.68;
-    let base_w = base_h * 0.60;
-    let base_skew = base_h * 0.10;
-    let step = base_w * 0.78;
-    let base = scroll.round() as isize;
-    let mut slots: Vec<(f32, usize)> = Vec::new();
-    for j in -3..=3 {
-        let i = (base + j).rem_euclid(count as isize) as usize;
-        if slots.iter().any(|(_, si)| *si == i) {
+    let mut slots: Vec<(f32, usize, isize)> = Vec::new();
+    for (index, d) in window(scroll) {
+        let i = index.rem_euclid(count as isize) as usize;
+        if slots.iter().any(|(_, si, _)| *si == i) {
             continue;
         }
-        slots.push(((base + j) as f32 - scroll, i));
+        slots.push((d, i, index));
     }
     // Far cards first; the selected one lands on top.
     slots.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
 
-    for (d, i) in slots {
+    for (d, i, index) in slots {
         let Some(px) = app.wall_thumbs.get(&app.model.wallpapers[i]) else {
             continue;
         };
         let a = d.abs();
-        let scale = (1.0 - 0.23 * a).clamp(0.30, 1.0);
-        let h = (base_h * scale).round().max(80.0) as u32;
-        let w = (base_w * scale).round().max(40.0) as u32;
-        let skew = (base_skew * scale).round().max(1.0) as i32;
-        let bbox_w = w + skew as u32;
-        let centre = cx + offset(d, step);
-        let x = (centre - bbox_w as f32 / 2.0).round() as i32;
-        let y = (cy - h as f32 / 2.0).round() as i32;
-        if x < 0 || y < 0 {
+        // Each card shows the size, fade and pan it has been followed to; at
+        // rest those are exactly the static layout's values.
+        let look = if motion {
+            app.wall_cards.look(index)
+        } else {
+            static_look(&p, d)
+        };
+        let box_ = card_box(&p, d, look.w, look.h);
+        if box_.x < 0 || box_.y < 0 {
             continue;
         }
-        let bbox = Rect::new(x as u32, y as u32, bbox_w, h);
+        let bbox = box_.rect();
         // Shapes have no clip of their own: a panel half outside the card
         // would paint its white frame onto the desktop. Keep complete panels
         // only; the side fade below takes the outermost ones to zero.
@@ -303,16 +636,18 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         {
             continue;
         }
-        let opacity = (1.0 - 0.28 * a).clamp(0.0, 1.0) * side_fade(bbox, card);
+        let opacity = look.opacity;
         if opacity <= 0.01 {
             continue;
         }
         let border = if a < 0.5 { 6.0 } else { 4.0 };
-        let white = [255, 255, 255, (opacity * 235.0) as u8];
-        // White parallelogram frame behind the picture.
-        let (bx, by) = (x as f32, y as f32);
-        let (bw, bh) = (w as f32, h as f32);
-        let (sk, b) = (skew as f32, border);
+        // The parallelogram frame is the theme's ink at the old white alpha;
+        // pure white would blind a light-accent theme.
+        let frame = config::alpha(tk.on_surface, opacity * 235.0 / 255.0);
+        // Frame behind the picture.
+        let (bx, by) = (bbox.x as f32, bbox.y as f32);
+        let (bw, bh) = (box_.pic_w() as f32, bbox.h as f32);
+        let (sk, b) = (box_.skew as f32, border);
         items.push(Item::Shape {
             points: Arc::new(vec![
                 (bx - b, by + bh + b),
@@ -320,7 +655,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                 (bx + sk + bw + b, by - b),
                 (bx + sk - b, by - b),
             ]),
-            color: white,
+            color: frame,
             tag: None,
         });
         let clip = Rect::intersect(bbox, card);
@@ -329,7 +664,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             radius: 0.0,
             src: px.clone(),
             clip: Some(clip),
-            pan: (d * 0.7).clamp(-1.0, 1.0),
+            pan: look.pan,
             skew: sk,
             opacity,
             tag: None,
@@ -348,7 +683,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         .get(sel)
         .map(|p| file_name(p))
         .unwrap_or_default();
-    let name_y = (cy + base_h / 2.0 + 20.0) as u32;
+    let name_y = p.name_y();
     put_text(
         &mut items,
         app,
@@ -360,8 +695,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             app,
         ),
         Rect::new(card.x + pad, name_y, card.w.saturating_sub(pad * 2), 22),
-        config::FONT_SIZE,
-        s.fg,
+        theme::TYPE_TITLE_MEDIUM,
+        tk.on_surface,
         Family::Sans,
         HAlign::Center,
     );
@@ -377,28 +712,58 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     } else {
         "Shuffle · off"
     };
+    let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
     let row = Row::new()
         .gap(8)
-        .child(chip(app, auto, Target::WallAuto, app.wall.auto))
-        .child(chip(
-            app,
+        .child(components::button(
+            if app.wall.auto {
+                Button::Tonal
+            } else {
+                Button::Text
+            },
+            auto,
+            Target::WallAuto,
+            hov(&Target::WallAuto),
+        ))
+        .child(components::button(
+            Button::Text,
             &format!("Interval · {} min", app.wall.minutes),
             Target::WallInterval,
-            false,
+            hov(&Target::WallInterval),
         ))
-        .child(chip(app, shuffle, Target::WallShuffle, app.wall.shuffle))
+        .child(components::button(
+            if app.wall.shuffle {
+                Button::Tonal
+            } else {
+                Button::Text
+            },
+            shuffle,
+            Target::WallShuffle,
+            hov(&Target::WallShuffle),
+        ))
         .spacer()
-        .child(
-            TextNode::new("Wheel or arrows move the carousel")
-                .size(config::FONT_MICRO)
+        .child({
+            let label_w = |text: &str| {
+                app.fonts
+                    .measure(Family::Sans, text, theme::TYPE_TITLE_MEDIUM, 0.0)
+                    + 32
+            };
+            let buttons = label_w(auto)
+                + label_w(&format!("Interval · {} min", app.wall.minutes))
+                + label_w(shuffle)
+                + 16;
+            let text = "Wheel or arrows move the carousel";
+            let avail = card.w.saturating_sub(pad * 2 + buttons);
+            TextNode::new(fit(text, avail, theme::TYPE_LABEL_SMALL, Family::Sans, app))
+                .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Sans)
-                .color(s.muted),
-        );
-    let footer_y = card.bottom().saturating_sub(64);
+                .color(tk.on_surface_variant)
+        });
+    let footer_y = p.footer_y();
     let row: Node = row.into();
     items.extend(scene::layout(
         &row,
-        Rect::new(card.x + pad, footer_y, card.w.saturating_sub(pad * 2), 30),
+        Rect::new(card.x + pad, footer_y, card.w.saturating_sub(pad * 2), 40),
         &app.fonts,
     ));
 
@@ -431,6 +796,228 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The look the carousel had before it moved on springs: the size, place,
+    /// fade and pan are pure functions of the distance from the centre.
+    fn old_layout(p: &Picker, d: f32) -> (Rect, f32, f32, i32) {
+        let a = d.abs();
+        let (h, w, skew) = p.size_at(d);
+        let bbox_w = w + skew as u32;
+        let centre = p.cx + offset(d, p.step);
+        let x = (centre - bbox_w as f32 / 2.0).round() as i32;
+        let y = (p.cy - h as f32 / 2.0).round() as i32;
+        let bbox = Rect::new(x as u32, y as u32, bbox_w, h);
+        let opacity = (1.0 - 0.28 * a).clamp(0.0, 1.0) * side_fade(bbox, p.card);
+        (bbox, opacity, (d * 0.7).clamp(-1.0, 1.0), skew)
+    }
+
+    fn assert_is_the_old_look(p: &Picker, c: &Carousel, d: f32, index: isize) {
+        let (bbox, opacity, pan, skew) = old_layout(p, d);
+        let look = c.look(index);
+        let placed = card_box(p, d, look.w, look.h).rect();
+        assert_eq!(placed, bbox, "rect at d = {d}");
+        assert_eq!(card_box(p, d, look.w, look.h).skew, skew, "skew at d = {d}");
+        assert_eq!(look.opacity, opacity, "opacity at d = {d}");
+        assert_eq!(look.pan, pan, "pan at d = {d}");
+    }
+
+    #[test]
+    fn the_camera_settles_on_the_slot_quickly_and_exactly() {
+        let p = layout(2560, 1440);
+        let mut cam = camera();
+        cam.to(1.0);
+        let mut t = 0.0;
+        let mut peak = 0.0f32;
+        while cam.is_active() && t < 5.0 {
+            cam.step(1.0 / 60.0);
+            t += 1.0 / 60.0;
+            peak = peak.max(cam.value());
+        }
+        assert!(!cam.is_active(), "the camera comes to rest");
+        assert_eq!(cam.value(), 1.0, "it rests exactly on the slot");
+        assert!(t <= 0.6, "a step settles within 0.6 s, took {t}s");
+        assert!(
+            (peak - 1.0) * p.step <= 2.0,
+            "overshoot stays under a couple of pixels: {} slots",
+            peak - 1.0
+        );
+    }
+
+    #[test]
+    fn a_step_mid_settle_keeps_its_speed_and_direction() {
+        let mut cam = camera();
+        cam.to(1.0);
+        for _ in 0..10 {
+            cam.step(1.0 / 60.0);
+        }
+        let before = cam.value();
+        let speed = cam.velocity();
+        assert!(speed > 1.0, "it is already moving: {speed} slots/s");
+        // A second wheel step while the first is still settling.
+        cam.to(2.0);
+        assert_eq!(cam.value(), before, "a retarget never jumps");
+        assert_eq!(cam.velocity(), speed, "the speed is carried over");
+        let mut last = before;
+        for _ in 0..120 {
+            cam.step(1.0 / 60.0);
+            assert!(
+                cam.value() >= last - 1e-6,
+                "no reverse blip: {} after {}",
+                cam.value(),
+                last
+            );
+            last = cam.value();
+        }
+        assert!(!cam.is_active(), "and it settles");
+        assert_eq!(cam.value(), 2.0, "on the slot it was sent to");
+    }
+
+    #[test]
+    fn a_snapped_carousel_is_the_old_static_layout() {
+        for (sw, sh) in [(2560, 1440), (640, 360), (1280, 750)] {
+            let p = layout(sw, sh);
+            let mut c = Carousel::default();
+            for scroll in [0.0, 7.0] {
+                c.snap(&p, scroll);
+                let base = scroll as isize;
+                for index in base - 3..=base + 3 {
+                    assert_is_the_old_look(&p, &c, index as f32 - scroll, index);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wheel_run_settles_back_onto_the_static_layout() {
+        let p = layout(2560, 1440);
+        let mut cam = camera();
+        let mut c = Carousel::default();
+        c.snap(&p, 0.0);
+        // Four steps, each a few frames after the last: the camera keeps its
+        // speed, the cards keep following their own look.
+        let mut frames = 0;
+        for target in 1..=4 {
+            for _ in 0..6 {
+                cam.step(1.0 / 60.0);
+                c.advance(&p, cam.value(), 1.0 / 60.0, true);
+                frames += 1;
+            }
+            cam.to(target as f32);
+        }
+        loop {
+            cam.step(1.0 / 60.0);
+            let moved = c.advance(&p, cam.value(), 1.0 / 60.0, true);
+            frames += 1;
+            assert!(frames < 600, "the picker goes quiet");
+            if !cam.is_active() && !moved {
+                break;
+            }
+        }
+        assert_eq!(cam.value(), 4.0, "the camera rests on its slot");
+        assert!(!c.is_active());
+        // Never at rest off-slot, and at rest exactly what the old layout
+        // drew: each card is the picture it shows, at its distance.
+        for index in 1..=7 {
+            assert_is_the_old_look(&p, &c, index as f32 - 4.0, index);
+        }
+    }
+
+    #[test]
+    fn a_settled_picker_asks_for_no_more_frames() {
+        // The app sleeps on `!cam.is_active() && !advance(...)`: once the
+        // camera and every card are still, a frame must ask for nothing, so
+        // the settling frame costs exactly one repaint and then the picker
+        // idles.
+        fn frame(cam: &mut Anim, c: &mut Carousel, p: &Picker) -> bool {
+            let before = cam.value();
+            let mut moved = cam.step(1.0 / 60.0);
+            moved |= cam.value() != before;
+            moved | c.advance(p, cam.value(), 1.0 / 60.0, true)
+        }
+        let p = layout(2560, 1440);
+        let mut cam = camera();
+        let mut c = Carousel::default();
+        c.snap(&p, 0.0);
+        cam.to(1.0);
+        let mut frames = 0;
+        while frame(&mut cam, &mut c, &p) {
+            frames += 1;
+            assert!(frames < 300, "the carousel settles");
+        }
+        assert!(!cam.is_active() && !c.is_active(), "nothing is left moving");
+        assert!(
+            !frame(&mut cam, &mut c, &p),
+            "a settled picker asks for no further frames"
+        );
+        for index in -2..=2 {
+            assert_is_the_old_look(&p, &c, index as f32 - 1.0, index);
+        }
+    }
+
+    #[test]
+    fn every_frame_that_changes_a_card_is_painted() {
+        // A card that lands exactly on its target still changes on that
+        // frame: if the frame isn't painted, the surface keeps the last
+        // half-settled one, where a sub-pixel size offset can round a card's
+        // top edge a whole pixel the other way (seen on a live output).
+        let p = layout(2560, 1440);
+        let mut cam = camera();
+        let mut c = Carousel::default();
+        c.snap(&p, 0.0);
+        cam.to(1.0);
+        let mut frames = 0;
+        loop {
+            cam.step(1.0 / 60.0);
+            let before: Vec<Look> = (-3..=4).map(|i| c.look(i)).collect();
+            let moved = c.advance(&p, cam.value(), 1.0 / 60.0, true);
+            let after: Vec<Look> = (-3..=4).map(|i| c.look(i)).collect();
+            frames += 1;
+            assert!(frames < 300, "the carousel settles");
+            if after != before {
+                assert!(moved, "a frame that changed a card must be painted");
+            }
+            if !moved && !cam.is_active() {
+                break;
+            }
+        }
+        for index in -2..=2 {
+            assert_is_the_old_look(&p, &c, index as f32 - 1.0, index);
+        }
+    }
+
+    #[test]
+    fn a_card_entering_the_stage_starts_from_its_own_look() {
+        let p = layout(2560, 1440);
+        let mut c = Carousel::default();
+        c.snap(&p, 0.0);
+        // The ring rolls at scroll 0.5: the picture leaving at -3 and the one
+        // arriving at +4 share an entry (both at |d| = 3.5).
+        let scroll = 0.51;
+        c.advance(&p, scroll, 1.0 / 60.0, true);
+        let entering = c.look(4);
+        assert!(
+            entering.pan > 0.9,
+            "the arriving card pans its own way, not the leaver's: {}",
+            entering.pan
+        );
+        assert_is_the_old_look(&p, &c, 4.0 - scroll, 4);
+    }
+
+    #[test]
+    fn with_motion_off_every_value_is_set_in_one_frame() {
+        let p = layout(2560, 1440);
+        let mut c = Carousel::default();
+        c.snap(&p, 0.0);
+        let moved = c.advance(&p, 2.0, 1.0 / 60.0, false);
+        assert!(moved, "the jump still has to be painted");
+        for index in -1..=5 {
+            assert_is_the_old_look(&p, &c, index as f32 - 2.0, index);
+        }
+        assert!(
+            !c.advance(&p, 2.0, 1.0 / 60.0, false),
+            "and nothing eases after it"
+        );
+    }
 
     #[test]
     fn spacing_gathers_far_cards_without_moving_the_nearest_pair() {
@@ -483,28 +1070,20 @@ mod tests {
 
     #[test]
     fn opacity_falls_off_from_the_centre_to_the_window_edge() {
-        let card = Rect::new(256, 144, 2048, 1152);
-        let cx = card.x as f32 + card.w as f32 / 2.0;
-        let cy = card.y as f32 + card.h as f32 / 2.0;
-        let base_h = card.h as f32 * 0.68;
-        let base_w = base_h * 0.6;
-        let base_skew = base_h * 0.10;
-        let step = base_w * 0.78;
+        let p = layout(2560, 1440);
+        assert_eq!(p.card, Rect::new(256, 144, 2048, 1152));
         let fade_at = |d: f32| {
             let a = d.abs();
-            let scale = (1.0 - 0.23 * a).clamp(0.30, 1.0);
-            let h = (base_h * scale).round().max(80.0) as u32;
-            let w = (base_w * scale).round().max(40.0) as u32;
-            let skew = (base_skew * scale).round().max(1.0) as i32;
+            let (h, w, skew) = p.size_at(d);
             let bbox_w = w + skew as u32;
-            let x = (cx + offset(d, step) - bbox_w as f32 / 2.0).round() as i32;
-            let y = (cy - h as f32 / 2.0).round() as i32;
+            let x = (p.cx + offset(d, p.step) - bbox_w as f32 / 2.0).round() as i32;
+            let y = (p.cy - h as f32 / 2.0).round() as i32;
             let bbox = Rect::new(x as u32, y as u32, bbox_w, h);
             assert!(
-                bbox.x >= card.x && bbox.right() <= card.right(),
+                bbox.x >= p.card.x && bbox.right() <= p.card.right(),
                 "the card at d = {d} is fully inside the window"
             );
-            (1.0 - 0.28 * a).clamp(0.0, 1.0) * side_fade(bbox, card)
+            (1.0 - 0.28 * a).clamp(0.0, 1.0) * side_fade(bbox, p.card)
         };
         assert!(fade_at(0.0) > 0.99, "the selected card is opaque");
         assert!(
@@ -525,5 +1104,110 @@ mod tests {
             *vals.last().unwrap() < 0.1,
             "the outermost card is nearly gone at the edge"
         );
+    }
+
+    #[test]
+    fn the_card_and_its_stage_fit_the_logical_screen() {
+        // A 5K panel at scale 4 and a 1280x720 one at scale 2 both report a
+        // 1280x720 logical output; a 1280x720 panel at scale 2 is 640x360.
+        for (sw, sh) in [
+            (1280, 720),
+            (2560, 1440),
+            (640, 360),
+            (1024, 600),
+            (800, 480),
+            (640, 480),
+            // Natural stages that still reach the footer row.
+            (1280, 750),
+            (1280, 800),
+            (1366, 768),
+            (1280, 828),
+        ] {
+            let p = layout(sw, sh);
+            assert!(
+                p.card.x + p.card.w <= sw && p.card.y + p.card.h <= sh,
+                "the card fits {sw}x{sh}: {:?}",
+                p.card
+            );
+            // The header's two rows, then the stage, then its name line, then
+            // the footer: nothing spills out of the card.
+            assert!(
+                p.cy - p.base_h / 2.0 >= p.card.y as f32 + 74.0,
+                "the stage starts below the header at {sw}x{sh}"
+            );
+            assert!(
+                p.name_y() + 22 <= p.card.bottom(),
+                "the filename stays inside the card at {sw}x{sh}"
+            );
+            assert!(
+                p.footer_y() + 40 <= p.card.bottom(),
+                "the footer stays inside the card at {sw}x{sh}"
+            );
+            assert!(
+                p.name_y() + 22 <= p.footer_y(),
+                "the filename's box clears the pills at {sw}x{sh}"
+            );
+            assert!(
+                p.name_y() as f32 >= p.cy + p.base_h / 2.0,
+                "the filename never covers the picture at {sw}x{sh}"
+            );
+            match (sw, sh) {
+                // The reported band: 750 keeps the natural stage, 640x360 is
+                // clamped; both end the name on the footer's top edge.
+                (1280, 750) => {
+                    assert_eq!(p.card, Rect::new(128, 75, 1024, 600));
+                    assert_eq!((p.name_y(), p.footer_y()), (589, 611));
+                }
+                (640, 360) => {
+                    assert_eq!(p.card, Rect::new(64, 36, 512, 288));
+                    assert_eq!((p.name_y(), p.footer_y()), (238, 260));
+                }
+                _ => {}
+            }
+            // The selected picture and its two neighbours are what the card
+            // must show; farther ones are dropped when they no longer fit.
+            for d in [-1.0, 0.0, 1.0] {
+                let (h, w, skew) = p.size_at(d);
+                let bbox_w = w + skew as u32;
+                let x = (p.cx + offset(d, p.step) - bbox_w as f32 / 2.0).round() as i32;
+                let y = (p.cy - h as f32 / 2.0).round() as i32;
+                assert!(x >= p.card.x as i32, "card {d} starts inside at {sw}x{sh}");
+                assert!(
+                    x + bbox_w as i32 <= p.card.right() as i32,
+                    "card {d} ends inside at {sw}x{sh}"
+                );
+                assert!(
+                    y >= p.card.y as i32 && y + h as i32 <= p.card.bottom() as i32,
+                    "card {d} stays in the card vertically at {sw}x{sh}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_normal_screen_keeps_the_unchanged_stage() {
+        // The stage keeps its natural 68% wherever the band under the header
+        // still holds the name and footer rows (1440p and up); 1280x720 is
+        // 6 px short of that and is covered by the fit test as a clamped one.
+        for (sw, sh) in [(2560, 1440), (5120, 2880), (1920, 1080)] {
+            let p = layout(sw, sh);
+            assert!(
+                (p.base_h - p.card.h as f32 * 0.68).abs() < 1e-3,
+                "the stage keeps its 68% of the card at {sw}x{sh}"
+            );
+            assert!(
+                (p.cy - (p.card.y as f32 + p.card.h as f32 * 0.5)).abs() < 1e-3,
+                "the stage stays centred on the card at {sw}x{sh}"
+            );
+            // The 1x floors only guard a tiny stage: a normal one is bigger.
+            let (h, _, _) = p.size_at(3.0);
+            assert!(h > 80, "the far card keeps its scaled size at {sw}x{sh}");
+            // Tall enough that the name keeps its plain 20 px under the stage.
+            assert_eq!(
+                p.name_y(),
+                (p.cy + p.base_h / 2.0 + 20.0) as u32,
+                "the filename keeps its offset at {sw}x{sh}"
+            );
+        }
     }
 }

@@ -1,4 +1,12 @@
 //! The bar: chrome geometry, section placement, and the scene items.
+//!
+//! The flush bar is docked to the output edge and draws its 2 px rule along
+//! that edge. The dashboard is a right-edge surface on the overlay layer, so
+//! it sits above the bar but starts exactly at the bar's docked edge (no
+//! overlap); while it is open the rule therefore stops where the sidebar
+//! begins, so no line divides the two joined surfaces. Floating chrome
+//! (centred capsules and islands) never meets the edge-to-edge sidebar, so it
+//! keeps its gap and its whole rule.
 
 pub mod chrome;
 pub mod icons;
@@ -9,11 +17,12 @@ use std::sync::Arc;
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
-use crate::config::{self, alpha, scheme, Chrome, Edge, ShapeKind, BAR_H};
-use crate::model::Target;
+use crate::config::{self, alpha, Chrome, Edge, ShapeKind, BAR_H};
+use crate::model::{Panel, Target};
 use crate::settings::{self, Section};
 use crate::ui::render::fb::Rect;
 use crate::ui::scene::{self, Corners, Item, Node, Style};
+use crate::ui::theme;
 
 pub struct BarScene {
     pub items: Vec<Item>,
@@ -173,6 +182,16 @@ fn shift_item(mut it: Item, dx: i32, dy: i32) -> Option<Item> {
     Some(it)
 }
 
+/// Width of the flush bar's docked rule: the whole bar, or only up to the
+/// dashboard (anchored at the right edge) while it is open.
+fn flush_rule_width(w: u32, sidebar_open: bool) -> u32 {
+    if sidebar_open {
+        w.saturating_sub(config::DASH_W)
+    } else {
+        w
+    }
+}
+
 pub fn build(app: &AppState, idx: usize) -> BarScene {
     let out = &app.outs[idx];
     let w = if out.screen_w > 0 {
@@ -186,7 +205,7 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     if w == 0 {
         return BarScene::empty();
     }
-    let s = scheme();
+    let tokens = theme::t();
     let chrome = settings::chrome();
     let shape = settings::shape();
     let on_top = settings::edge() == Edge::Top;
@@ -241,7 +260,12 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     };
 
     let mut items: Vec<Item> = Vec::new();
-    let bg = alpha(s.bg, opacity);
+    // M3 surface role at the user's bar opacity; silhouettes stay pilo's.
+    let bg = alpha(tokens.surface_container_base(), opacity);
+    // The dashboard surface sits above the bar (overlay layer) but its margins
+    // start it at the bar's docked edge, so the bar's own rule would divide
+    // them. It is always docked to the same edge as the bar.
+    let sidebar_open = app.model.panel == Some(Panel::Dashboard) && app.model.panel_out == idx;
 
     match chrome {
         Chrome::Flush => {
@@ -253,11 +277,16 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
                 tag: None,
             });
             let y = if on_top { h - 2 } else { 0 };
-            items.push(Item::Rect {
-                rect: Rect::new(0, y, w, 2),
-                style: Style::default().bg(alpha(s.line, opacity)),
-                tag: None,
-            });
+            // The fill above still spans the whole bar; only the rule stops
+            // at the sidebar so the two surfaces read as one.
+            let rule_w = flush_rule_width(w, sidebar_open);
+            if rule_w > 0 {
+                items.push(Item::Rect {
+                    rect: Rect::new(0, y, rule_w, 2),
+                    style: Style::default().bg(alpha(tokens.outline_variant, opacity)),
+                    tag: None,
+                });
+            }
         }
         Chrome::Centered => {
             let x = left_x as f32;
@@ -401,4 +430,21 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     };
 
     BarScene { items, hits, input }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flush_rule_width;
+    use crate::config::DASH_W;
+
+    #[test]
+    fn the_flush_rule_stops_where_the_sidebar_begins() {
+        // Closed: the rule spans the bar exactly as before.
+        assert_eq!(flush_rule_width(2560, false), 2560);
+        // Open: it ends at screen_w - DASH_W, the sidebar's left edge.
+        assert_eq!(flush_rule_width(2560, true), 2560 - DASH_W);
+        // A bar narrower than the sidebar draws no rule at all.
+        assert_eq!(flush_rule_width(DASH_W, true), 0);
+        assert_eq!(flush_rule_width(DASH_W - 10, true), 0);
+    }
 }

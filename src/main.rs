@@ -46,6 +46,7 @@ enum Src {
     Services,
     Files,
     Wallpaper,
+    Blend,
     Notifications,
     Control,
 }
@@ -131,6 +132,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         srcs.push((Src::Files, app.file_fd(), libc::POLLIN));
         if let Some(fd) = app.wall_fd() {
             srcs.push((Src::Wallpaper, fd, libc::POLLIN));
+        }
+        if let Some(fd) = app.wall_blend_fd() {
+            srcs.push((Src::Blend, fd, libc::POLLIN));
         }
         if let Some(fd) = app.notif_fd() {
             srcs.push((Src::Notifications, fd, libc::POLLIN));
@@ -220,6 +224,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         if ready(Src::Wallpaper) {
             app.on_wall_readable();
+        }
+        if ready(Src::Blend) {
+            app.on_wall_blend();
         }
         if ready(Src::Notifications) {
             app.drain_notifications();

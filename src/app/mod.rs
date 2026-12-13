@@ -33,7 +33,7 @@ use crate::config::{self, Edge};
 use crate::model::{Model, Panel};
 use crate::services::compositor::{self, CompState};
 use crate::services::{self, Shared, Worker};
-use crate::ui::anim::{Ease, Tween};
+use crate::ui::anim::{Anim, Ease, Tween};
 use crate::ui::render::font::FontSet;
 
 use surface::{sid, Kind, Out, Surf};
@@ -92,6 +92,13 @@ pub struct AppState {
     pub flare: Tween,
     pub panel_t: Tween,
     pub panel_closing: bool,
+    /// `pilo bar close` met an open dashboard: the bar follows once the
+    /// sidebar has closed, so the join is never left without its bar.
+    pub hide_after_panel: bool,
+    /// The dashboard's split-button chevrons (0 closed, 1 open).
+    pub dash_open: [Anim; 2],
+    /// The sidebar sliders' displayed fill (0..1), eased to the model.
+    pub dash_slider: [Anim; 3],
 
     pub toast_out: usize,
     pub identify_until: Option<Instant>,
@@ -101,12 +108,20 @@ pub struct AppState {
     pub file_search: crate::file_search::FileSearch,
     pub wall: wallpaper::WallSettings,
     pub wall_loader: Option<crate::services::wallpaper::Loader>,
+    /// The fade painter: blends run there, the frame loop only commits.
+    pub wall_blend: Option<crate::services::wallpaper::Blender>,
+    pub wall_blend_token: u64,
     pub wall_next_at: Option<Instant>,
     pub wall_seeded: bool,
     pub wall_thumbs: HashMap<PathBuf, crate::model::IconPx>,
     pub wall_thumbs_pending: HashSet<PathBuf>,
-    /// Continuous carousel position (selected index, eased for scrolling).
-    pub wall_scroll: Tween,
+    /// Continuous carousel position (selected index, on a velocity-carrying
+    /// spring: a wheel step mid-settle keeps its speed).
+    pub wall_scroll: Anim,
+    /// The picker's seven cards, each following its own size, fade and pan.
+    pub wall_cards: crate::panels::wallpaper::Carousel,
+    /// Offscreen pixels for the dashboard's scrolled section column.
+    pub dash_off: Vec<u32>,
 }
 
 impl AppState {
@@ -151,6 +166,9 @@ impl AppState {
             flare: Tween::eased(1.0, config::DUR_REVEAL, Ease::OutBack),
             panel_t: Tween::eased(1.0, config::DUR_MED, Ease::OutBack),
             panel_closing: false,
+            hide_after_panel: false,
+            dash_open: [Anim::spring(0.0, 260.0, 1.0); 2],
+            dash_slider: [Anim::spring(0.0, 340.0, 1.0); 3],
             toast_out: 0,
             identify_until: None,
             icons: crate::bar::icons::IconStore::new(),
@@ -159,11 +177,15 @@ impl AppState {
             file_search: crate::file_search::FileSearch::new(),
             wall: wallpaper::WallSettings::load(),
             wall_loader: crate::services::wallpaper::Loader::spawn(),
+            wall_blend: crate::services::wallpaper::Blender::spawn(),
+            wall_blend_token: 0,
             wall_next_at: None,
             wall_seeded: false,
             wall_thumbs: HashMap::new(),
             wall_thumbs_pending: HashSet::new(),
-            wall_scroll: Tween::new(0.0, 0.26),
+            wall_scroll: crate::panels::wallpaper::camera(),
+            wall_cards: crate::panels::wallpaper::Carousel::default(),
+            dash_off: Vec::new(),
         }
     }
 
@@ -596,7 +618,11 @@ impl AppState {
         );
 
         out.overlay.unmapped = true;
-        let (tw, th) = (380u32, 540u32);
+        // 620 leaves a 604 px stack band with 8 px margins: four normal toast
+        // cards (one-line title, two-line body, 40 px action row) need ~572 px.
+        // Taller cards are dropped, never clipped, so this is the sensible
+        // ceiling; bar margin 40 + 620 = 660 still fits a 1280x720 output.
+        let (tw, th) = (380u32, 620u32);
         out.toast_size = (tw, th);
         out.toasts = make_layer(
             &comp,
@@ -679,7 +705,7 @@ impl AppState {
             Anchor::Top | Anchor::Right | Anchor::Bottom,
             0,
             KeyboardInteractivity::OnDemand,
-            (0, 0, 0, 0),
+            dashboard_margins(zone),
         );
         out.dashboard.unmapped = true;
         out.dashboard_zone = 0;
@@ -777,6 +803,10 @@ impl AppState {
             || self.panel_t.is_active()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
+            || (self.model.panel == Some(Panel::Wallpaper) && self.wall_cards.is_active())
+            || self.dash_open.iter().any(|a| a.is_active())
+            || self.dash_slider.iter().any(|a| a.is_active())
+            || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
     }
 
     /// A surface is waiting for a frame callback or has a pending change.
@@ -840,7 +870,74 @@ impl AppState {
         self.flare.step(dt);
         self.panel_t.step(dt);
         self.step_wallpaper_anim(dt);
-        if self.wall_scroll.step(dt) {
+        if let Some(w) = self.settings_win.as_mut() {
+            w.step(dt);
+        }
+        // The dashboard's split-button chevrons ease on the same frame clock;
+        // the sidebar has to be marked dirty while they move.
+        let mut dash_moved = false;
+        let open = [
+            if self.model.dashboard.wifi_open {
+                1.0
+            } else {
+                0.0
+            },
+            if self.model.dashboard.bt_open {
+                1.0
+            } else {
+                0.0
+            },
+        ];
+        for (anim, target) in self.dash_open.iter_mut().zip(open) {
+            anim.to(target);
+            dash_moved |= anim.step(dt);
+        }
+        // The sliders' fills ease to the model with a fast spring; with
+        // motion off they jump.
+        let fracs = [
+            (self.model.brightness.percent as f32 / 100.0).clamp(0.0, 1.0),
+            self.model.audio.volume.clamp(0.0, 1.0),
+            self.model.audio.mic_volume.clamp(0.0, 1.0),
+        ];
+        let motion = config::motion_on();
+        for (anim, target) in self.dash_slider.iter_mut().zip(fracs) {
+            if motion {
+                anim.to(target);
+                dash_moved |= anim.step(dt);
+            } else {
+                anim.set(target);
+            }
+        }
+        if dash_moved && self.model.panel == Some(Panel::Dashboard) {
+            if let Some(o) = self.outs.get_mut(self.model.panel_out) {
+                if o.dashboard.conf.is_some() {
+                    o.dashboard.change = Change::Full;
+                }
+            }
+        }
+        // A spring lands exactly on its target on the frame it settles; that
+        // frame changes the value and must still be painted, or the surface
+        // keeps the last frame, whose sub-pixel offset can round a card's
+        // edge the other way.
+        let cam_before = self.wall_scroll.value();
+        let mut wall_moved = self.wall_scroll.step(dt);
+        wall_moved |= self.wall_scroll.value() != cam_before;
+        // Each card follows its own size, fade and pan: a scroll or a resize
+        // only repaints while one of them is still catching up. Only the
+        // picker reads those looks, so with it closed they are left alone (and
+        // snapped again when it opens) instead of keeping the loop awake.
+        if self.model.panel == Some(Panel::Wallpaper) {
+            let (sw, sh) = self
+                .outs
+                .get(self.model.panel_out)
+                .map(|o| (o.screen_w, o.screen_h))
+                .unwrap_or((0, 0));
+            let picker = crate::panels::wallpaper::layout(sw, sh);
+            wall_moved |=
+                self.wall_cards
+                    .advance(&picker, self.wall_scroll.value(), dt, config::motion_on());
+        }
+        if wall_moved {
             if let Some(o) = self.outs.get_mut(self.model.panel_out) {
                 o.overlay.change = Change::Full;
             }
@@ -886,10 +983,19 @@ impl AppState {
         }
 
         if self.panel_closing && !self.panel_t.is_active() {
+            let was_dashboard = self.model.panel == Some(Panel::Dashboard);
             self.model.panel = None;
             self.panel_closing = false;
             self.apply_dashboard_zone();
             self.dirty_all();
+            if self.hide_after_panel {
+                self.hide_after_panel = false;
+                self.hide_bar_now();
+            } else if was_dashboard {
+                // The bar is on its own again: resume auto-hide on the normal
+                // delay instead of waiting for the pointer to leave it.
+                self.schedule_hide();
+            }
         }
 
         // A connect that never resolves must not leave the row spinning: the
@@ -954,6 +1060,15 @@ impl AppState {
             }
             out.bar_zone = zone;
             out.bar.change = Change::Full;
+            // The dashboard's own margin makes up what the bar no longer
+            // reserves (over_windows / auto-hidden).
+            let m = dashboard_margins(zone);
+            if let Some(layer) = &out.dashboard.layer {
+                layer.set_margin(m.0, m.1, m.2, m.3);
+            }
+            if let Some(s) = &out.dashboard.surface {
+                s.commit();
+            }
         }
     }
 
@@ -986,6 +1101,7 @@ impl AppState {
     }
 
     pub fn reveal(&mut self) {
+        self.hide_after_panel = false;
         if !self.hidden {
             return;
         }
@@ -995,6 +1111,33 @@ impl AppState {
         self.flare.set_ease(Ease::OutBack);
         self.flare.to(1.0);
         self.hide_at = None;
+        self.apply_zones();
+        self.dirty_all();
+    }
+
+    /// IPC `pilo bar close`/`bar toggle`. The bar and the dashboard are one
+    /// unit: if the dashboard is open it closes first and the bar follows once
+    /// the sidebar is gone, so the join is never shown without its bar.
+    pub fn hide_bar(&mut self) {
+        if !crate::settings::auto_hide() {
+            return;
+        }
+        if self.model.panel == Some(Panel::Dashboard) {
+            self.close_panel();
+            if self.model.panel.is_none() {
+                self.hide_bar_now();
+            } else {
+                self.hide_after_panel = true;
+            }
+            return;
+        }
+        self.hide_bar_now();
+    }
+
+    fn hide_bar_now(&mut self) {
+        self.hidden = true;
+        self.slide.to(1.0);
+        self.flare.to(0.0);
         self.apply_zones();
         self.dirty_all();
     }
@@ -1023,6 +1166,7 @@ impl AppState {
         self.model.panel_out = out_idx;
         self.model.panel_anchor = anchor;
         self.panel_closing = false;
+        self.hide_after_panel = false;
         if config::motion_on() {
             // Every open plays the enter animation, even when replacing an
             // already-open panel.
@@ -1045,9 +1189,25 @@ impl AppState {
         } else {
             self.panel_t.set(1.0);
         }
+        let was_hidden = self.hidden;
         self.hidden = false;
-        self.slide.to(0.0);
-        self.flare.to(1.0);
+        if panel == Panel::Dashboard {
+            // The sidebar is joined to the bar: it must never appear beside a
+            // bar that is still sliding in, so the reveal is a snap and the
+            // bar's strip is reserved again at once.
+            self.slide.set(0.0);
+            self.flare.set(1.0);
+            if was_hidden {
+                self.apply_zones();
+                // A snap has no tween to dirty the bars frame by frame.
+                for out in &mut self.outs {
+                    out.bar.change = Change::Full;
+                }
+            }
+        } else {
+            self.slide.to(0.0);
+            self.flare.to(1.0);
+        }
         self.hide_at = None;
         if let Some(out) = self.outs.get_mut(out_idx) {
             out.anchor = anchor;
@@ -1103,12 +1263,28 @@ impl AppState {
             // Start the history at the newest entry and read the brightness
             // of the monitor this sidebar was invoked from.
             self.model.dashboard.history_scroll = 0;
+            self.model.dashboard.fixed_scroll.set(0);
             self.model.dashboard.wifi_scroll = 0;
             self.model.dashboard.bt_pair_scroll = 0;
             self.model.dashboard.bt_near_scroll = 0;
             self.model.dashboard.wifi_edit = None;
             self.model.dashboard.wifi_pass.clear();
             self.model.dashboard.wifi_since = None;
+            // Opening should not animate the split-button chevrons.
+            self.dash_open[0].set(if self.model.dashboard.wifi_open {
+                1.0
+            } else {
+                0.0
+            });
+            self.dash_open[1].set(if self.model.dashboard.bt_open {
+                1.0
+            } else {
+                0.0
+            });
+            self.dash_slider[0].set((self.model.brightness.percent as f32 / 100.0).clamp(0.0, 1.0));
+            self.dash_slider[1].set(self.model.audio.volume.clamp(0.0, 1.0));
+            self.dash_slider[2].set(self.model.audio.mic_volume.clamp(0.0, 1.0));
+            self.model.dashboard.slider_focus = None;
             let connector = self
                 .outs
                 .get(out_idx)
@@ -1143,6 +1319,10 @@ impl AppState {
             self.panel_closing = false;
             self.apply_dashboard_zone();
             self.dirty_all();
+            if self.hide_after_panel {
+                self.hide_after_panel = false;
+                self.hide_bar_now();
+            }
             self.schedule_hide();
             return;
         }
@@ -1181,12 +1361,8 @@ impl AppState {
         };
         let sw = out.screen_w.max(w + 16);
         let sh = out.screen_h.max(h + 16);
-        let anchor = self.model.panel_anchor;
-        let x = match anchor {
-            Some((cx, _, _)) => (cx - w as f32 / 2.0).round() as i32,
-            None => (sw as i32 - w as i32) / 2,
-        };
-        let x = x.clamp(8, (sw as i32 - w as i32 - 8).max(8)) as u32;
+        let anchor = self.model.panel_anchor.map(|(cx, _, _)| cx);
+        let x = panel_x(anchor, sw, w);
         // The panel overlay spans the whole screen, so clear the bar's strip
         // (QML's popup overlay starts below the bar and adds 6px inside it).
         let y = if crate::settings::edge() == Edge::Top {
@@ -1299,6 +1475,24 @@ impl AppState {
         self.dirty_all();
     }
 
+    /// Open the Settings window on a page (the dashboard's brightness row).
+    pub fn open_settings_page(&mut self, page: usize) {
+        let (Some(qh), Some(comp), Some(xdg)) =
+            (self.qh.clone(), self.comp.clone(), self.xdg.clone())
+        else {
+            return;
+        };
+        if self.settings_win.is_none() {
+            self.settings_win = Some(crate::settings_window::SettingsWindow::create(
+                &comp, &xdg, &qh,
+            ));
+        }
+        if let Some(w) = self.settings_win.as_mut() {
+            w.show_page(page);
+        }
+        self.dirty_all();
+    }
+
     pub fn close_settings(&mut self) {
         if let Some(w) = self.settings_win.as_mut() {
             w.close();
@@ -1319,6 +1513,7 @@ impl AppState {
         }
         if edge_changed {
             self.recreate_bars(qh);
+            self.apply_dashboard_edge();
         }
         self.apply_zones();
         self.apply_motion();
@@ -1332,6 +1527,19 @@ impl AppState {
         if self.model.panel == Some(Panel::Launcher) {
             self.request_file_search();
             self.refresh_launcher_results();
+        }
+    }
+
+    /// Re-seat the dashboard against the bar after the edge changes.
+    pub fn apply_dashboard_edge(&mut self) {
+        let m = dashboard_margins(self.bar_zone());
+        for out in &mut self.outs {
+            if let Some(layer) = &out.dashboard.layer {
+                layer.set_margin(m.0, m.1, m.2, m.3);
+            }
+            if let Some(s) = &out.dashboard.surface {
+                s.commit();
+            }
         }
     }
 
@@ -1420,6 +1628,33 @@ impl AppState {
     }
 }
 
+/// The x of a `w`-wide panel card centred on the bar icon at `anchor`
+/// (output-local px), kept 8 px inside an `sw`-wide output. An icon near
+/// either edge clamps the card instead of letting it hang off the output.
+fn panel_x(anchor: Option<f32>, sw: u32, w: u32) -> u32 {
+    let x = match anchor {
+        Some(cx) => (cx - w as f32 / 2.0).round() as i32,
+        None => (sw as i32 - w as i32) / 2,
+    };
+    x.clamp(8, (sw as i32 - w as i32 - 8).max(8)) as u32
+}
+
+/// The dashboard hangs from the bar's edge: its surface starts exactly at
+/// `BAR_H` (top edge) or ends there (bottom edge), with no gap and no overlap
+/// (T27 drops the bar's flush rule across the sidebar width).
+///
+/// The compositor already offsets a top/bottom-anchored layer surface by the
+/// bar's exclusive zone, so the margin only makes up the difference when the
+/// bar reserves nothing (`over_windows`, or the bar auto-hidden). Margins are
+/// surface-local (logical) pixels; the zone is logical too.
+fn dashboard_margins(zone: i32) -> (i32, i32, i32, i32) {
+    let m = (config::BAR_H as i32 - zone.max(0)).max(0);
+    match crate::settings::edge() {
+        Edge::Top => (m, 0, 0, 0),
+        Edge::Bottom => (0, 0, m, 0),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_layer(
     comp: &WlCompositor,
@@ -1471,3 +1706,21 @@ pub fn toasts_wanted(app: &AppState, idx: usize) -> bool {
 
 #[allow(dead_code)]
 fn _unused(_: &WlSurface) {}
+
+#[cfg(test)]
+mod panel_placement_tests {
+    use super::panel_x;
+
+    #[test]
+    fn the_panel_card_never_leaves_the_output_sideways() {
+        // The leftmost taskbar icon: the card would start at -110 unclamped.
+        assert_eq!(panel_x(Some(50.0), 2560, 320), 8);
+        // The rightmost one: it would end past the edge unclamped.
+        assert_eq!(panel_x(Some(2540.0), 2560, 320), 2232);
+        // Centred on a middle icon, and the unanchored case.
+        assert_eq!(panel_x(Some(1280.0), 2560, 320), 1120);
+        assert_eq!(panel_x(None, 2560, 320), 1120);
+        // Even an output narrower than the card gets the 8 px left margin.
+        assert_eq!(panel_x(Some(100.0), 300, 320), 8);
+    }
+}

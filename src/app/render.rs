@@ -4,7 +4,7 @@ use wayland_client::QueueHandle;
 
 use crate::app::surface::{sid, Kind};
 use crate::app::{overlay_wanted, toasts_wanted, AppState, Change};
-use crate::ui::render::fb::Rect;
+use crate::ui::render::fb::{Buf, Rect};
 use crate::ui::scene::{damage, CpuRenderer, Item};
 
 struct Job {
@@ -14,6 +14,8 @@ struct Job {
     hits: Vec<crate::app::surface::Hit>,
     input: Vec<[i32; 4]>,
     changed: Option<Rect>,
+    /// The dashboard's section column, when it has to be scrolled.
+    scroll: Option<crate::panels::dashboard::DashScroll>,
 }
 
 impl AppState {
@@ -97,6 +99,7 @@ impl AppState {
                             hits: scene.hits,
                             input: scene.input,
                             changed,
+                            scroll: None,
                         });
                     }
                 }
@@ -125,6 +128,7 @@ impl AppState {
                                     self.outs[i].screen_h as i32,
                                 ]],
                                 changed: None,
+                                scroll: None,
                             });
                         }
                     }
@@ -148,6 +152,7 @@ impl AppState {
                                 hits: scene.hits,
                                 input: scene.input,
                                 changed: None,
+                                scroll: scene.scroll,
                             });
                         }
                     }
@@ -176,6 +181,7 @@ impl AppState {
                                 self.outs[i].screen_h as i32,
                             ]],
                             changed: None,
+                            scroll: None,
                         });
                     }
                 } else if surf.buffers.is_some() || surf.conf_px.is_some() {
@@ -198,6 +204,7 @@ impl AppState {
                                 hits: scene.hits,
                                 input: scene.input,
                                 changed: None,
+                                scroll: None,
                             });
                         }
                     }
@@ -229,6 +236,7 @@ impl AppState {
         }
 
         for job in jobs {
+            let dash_off = &mut self.dash_off;
             let committed = {
                 let out = &mut self.outs[job.idx];
                 let surf = out.surf_mut(job.kind);
@@ -241,7 +249,40 @@ impl AppState {
                     job.changed,
                     |buf, clip| {
                         let mut clipped = buf.clipped(clip);
-                        CpuRenderer::new(fonts).render(&job.items, &mut clipped);
+                        let Some(sc) = job.scroll else {
+                            CpuRenderer::new(fonts).render(&job.items, &mut clipped);
+                            return;
+                        };
+                        // The section column scrolls: items[1..fixed_end] live
+                        // in content coordinates and the scene has no viewport
+                        // clip, so render them offscreen and blit the band.
+                        CpuRenderer::new(fonts).render(&job.items[..1], &mut clipped);
+                        let s = clipped.s;
+                        let pw = (sc.viewport.w as f32 * s).round() as u32;
+                        let ph = (sc.content_h as f32 * s).round() as u32;
+                        if pw > 0 && ph > 0 {
+                            let need = pw as usize * ph as usize;
+                            if dash_off.len() < need {
+                                dash_off.resize(need, 0);
+                            }
+                            dash_off[..need].fill(0);
+                            {
+                                let mut ob =
+                                    Buf::new(&mut dash_off[..need], pw, ph, pw).with_scale(s);
+                                CpuRenderer::new(fonts)
+                                    .render(&job.items[1..sc.fixed_end], &mut ob);
+                            }
+                            let src = Buf::new(&mut dash_off[..need], pw, ph, pw);
+                            let band = Rect::new(
+                                0,
+                                (sc.scroll as f32 * s).round() as u32,
+                                (sc.viewport.w as f32 * s).round() as u32,
+                                (sc.viewport.h as f32 * s).round() as u32,
+                            );
+                            let dy = (sc.viewport.y as f32 * s).round() as i32;
+                            clipped.blit_over(0, dy, &src, band);
+                        }
+                        CpuRenderer::new(fonts).render(&job.items[sc.fixed_end..], &mut clipped);
                     },
                 )
             };

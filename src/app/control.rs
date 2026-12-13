@@ -112,24 +112,14 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
                 "ok".into()
             }
             "close" => {
-                if crate::settings::auto_hide() {
-                    app.hidden = true;
-                    app.slide.to(1.0);
-                    app.flare.to(0.0);
-                    app.apply_zones();
-                    app.dirty_all();
-                }
+                app.hide_bar();
                 "ok".into()
             }
             _ => {
                 if app.hidden {
                     app.reveal();
-                } else if crate::settings::auto_hide() {
-                    app.hidden = true;
-                    app.slide.to(1.0);
-                    app.flare.to(0.0);
-                    app.apply_zones();
-                    app.dirty_all();
+                } else {
+                    app.hide_bar();
                 }
                 "ok".into()
             }
@@ -314,6 +304,9 @@ fn status(app: &AppState) -> String {
         })),
         "wallpaper": {
             "selected": app.model.wall_sel,
+            // The carousel's live position, on its spring: while it moves it
+            // is between two slots. At rest it is the copy of `selected` the
+            // ring aimed for, which after a wrap is -1 or n, not the index.
             "scroll": app.wall_scroll.value(),
             "auto": app.wall.auto,
             "minutes": app.wall.minutes,
@@ -323,21 +316,68 @@ fn status(app: &AppState) -> String {
             "monitors": app.wall.monitors,
         },
         "toasts": app.model.toasts.len(),
+        // A slot without a live `wl_output` is an internal tombstone that
+        // keeps every surface id stable (see `app::outs`); it is not a
+        // monitor, so `status` lists connected slots only.
         "outputs": app
             .outs
             .iter()
-            .map(|o| {
-                serde_json::json!({
-                    "name": o.name,
-                    "connected": o.connected,
-                    "size": [o.geom_w, o.geom_h],
-                    "scale": o.scale,
-                    "bar": o.bar.surface.is_some(),
-                    "wallpaper": o.wall.surface.is_some(),
-                })
+            .filter_map(|o| {
+                output_status(
+                    &o.name,
+                    o.connected,
+                    (o.geom_w, o.geom_h),
+                    o.scale,
+                    o.bar.surface.is_some(),
+                    o.wall.surface.is_some(),
+                )
             })
             .collect::<Vec<_>>(),
         "windows": app.model.comp.clients.iter().filter(|c| c.mapped && !c.hidden).count(),
     });
     value.to_string()
+}
+
+/// One `outputs` entry for `pilo status`. A disconnected slot keeps its index
+/// so surface ids never move, but it is a tombstone, not a monitor: it gets no
+/// entry, so an unplug leaves no `{"name":""}` behind.
+fn output_status(
+    name: &str,
+    connected: bool,
+    size: (u32, u32),
+    scale: f32,
+    bar: bool,
+    wallpaper: bool,
+) -> Option<serde_json::Value> {
+    connected.then(|| {
+        serde_json::json!({
+            "name": name,
+            "connected": true,
+            "size": [size.0, size.1],
+            "scale": scale,
+            "bar": bar,
+            "wallpaper": wallpaper,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_status;
+
+    #[test]
+    fn a_disconnected_slot_is_not_an_output() {
+        assert_eq!(output_status("", false, (0, 0), 1.0, false, false), None);
+    }
+
+    #[test]
+    fn a_connected_slot_reports_its_name_and_surfaces() {
+        let row = output_status("DP-1", true, (2560, 1440), 1.0, true, true)
+            .expect("a connected output is listed");
+        assert_eq!(row["name"], "DP-1");
+        assert_eq!(row["connected"], true);
+        assert_eq!(row["size"], serde_json::json!([2560, 1440]));
+        assert_eq!(row["bar"], true);
+        assert_eq!(row["wallpaper"], true);
+    }
 }

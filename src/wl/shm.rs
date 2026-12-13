@@ -23,6 +23,10 @@ pub struct BufKey {
     /// Owning surface id (`app::surface::sid`).
     pub surf: u32,
     pub slot: usize,
+    /// The surface's buffer generation when this set was made (`Surf::gen`):
+    /// a late release from a replaced set must not free the same slot index
+    /// in the new one.
+    pub gen: u64,
 }
 
 pub struct Slot {
@@ -51,6 +55,7 @@ impl ShmBuffers {
         qh: &QueueHandle<AppState>,
         surf: u32,
         n: usize,
+        gen: u64,
     ) -> Result<Self, Box<dyn Error>> {
         let n = n.clamp(1, 2);
         let stride_b = w * 4; // bytes per row
@@ -78,7 +83,7 @@ impl ShmBuffers {
                 stride_b as i32,
                 Format::Argb8888,
                 qh,
-                BufKey { surf, slot },
+                BufKey { surf, slot, gen },
             )
         };
         let mem = Arc::new(mmap);
@@ -140,6 +145,15 @@ impl ShmBuffers {
     /// The Wayland buffer proxy for a slot (cheap clone for attaching).
     pub fn buffer(&self, slot: usize) -> &WlBuffer {
         &self.slots[slot].wl
+    }
+
+    /// Take a slot for another thread to paint: marks it busy and hands out
+    /// its mapping and pixel offset. The mapping is an `Arc`, so the painter
+    /// keeps it alive even if the buffers are dropped underneath.
+    pub fn reserve(&mut self, slot: usize) -> Option<(Arc<MmapMut>, usize)> {
+        let s = self.slots.get_mut(slot)?;
+        s.free = false;
+        Some((s.mem.clone(), s.off_px))
     }
 
     /// A drawing view into a slot's pixels. Caller must mark it busy after.
