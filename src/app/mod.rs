@@ -915,7 +915,13 @@ impl AppState {
                 }
             }
         }
+        // A spring lands exactly on its target on the frame it settles; that
+        // frame changes the value and must still be painted, or the surface
+        // keeps the last frame, whose sub-pixel offset can round a card's
+        // edge the other way.
+        let cam_before = self.wall_scroll.value();
         let mut wall_moved = self.wall_scroll.step(dt);
+        wall_moved |= self.wall_scroll.value() != cam_before;
         // Each card follows its own size, fade and pan: a scroll or a resize
         // only repaints while one of them is still catching up. Only the
         // picker reads those looks, so with it closed they are left alone (and
