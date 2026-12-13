@@ -26,12 +26,28 @@ pub enum Job {
         h: u32,
         out: usize,
     },
+    /// Decode `path` at `w`×`h` for the picker to press Enter on without
+    /// waiting (T30). Same work as `Full`, kept apart so it never disturbs the
+    /// change the layer has in flight.
+    Preview {
+        path: PathBuf,
+        w: u32,
+        h: u32,
+        out: usize,
+    },
     /// Square thumbnails for the picker, in order.
     Thumbs(Vec<PathBuf>),
 }
 
 pub enum Done {
     Full {
+        path: PathBuf,
+        out: usize,
+        px: Option<Arc<Vec<u32>>>,
+        w: u32,
+        h: u32,
+    },
+    Preview {
         path: PathBuf,
         out: usize,
         px: Option<Arc<Vec<u32>>>,
@@ -548,6 +564,25 @@ impl Loader {
                                 .map(|img| Arc::new(cover_scale(&img.rgba, img.w, img.h, w, h)));
                             if done_tx
                                 .send(Done::Full {
+                                    path,
+                                    out,
+                                    px,
+                                    w,
+                                    h,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            poke();
+                        }
+                        Job::Preview { path, w, h, out } => {
+                            let px = std::fs::read(&path)
+                                .ok()
+                                .and_then(|bytes| decode(&bytes))
+                                .map(|img| Arc::new(cover_scale(&img.rgba, img.w, img.h, w, h)));
+                            if done_tx
+                                .send(Done::Preview {
                                     path,
                                     out,
                                     px,

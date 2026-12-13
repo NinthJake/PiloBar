@@ -304,6 +304,71 @@ fn hypr_json(args: &[&str]) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// Every monitor's name, the workspace selector it shows right now and the
+/// special workspace it has open (empty when none).
+///
+/// Read live rather than from [`CompState`]: the picker's restore must put
+/// back what the monitor really showed, and a polled copy can be a second
+/// old right when the user has just switched.
+pub fn monitor_screens() -> Option<Vec<(String, String, String)>> {
+    let Value::Array(ms) = hypr_json(&["-j", "monitors", "all"])? else {
+        return None;
+    };
+    Some(
+        ms.iter()
+            .filter_map(|m| {
+                let name = m["name"].as_str()?;
+                let ws_name = m["activeWorkspace"]["name"].as_str().unwrap_or_default();
+                let id = m["activeWorkspace"]["id"].as_i64().unwrap_or(0) as i32;
+                if ws_name.is_empty() && id == 0 {
+                    return None;
+                }
+                Some((
+                    name.to_string(),
+                    workspace_selector(id, ws_name),
+                    m["specialWorkspace"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// The workspace a monitor shows, as the selector a dispatcher takes, and the
+/// special workspace it already has open (empty when none).
+pub fn monitor_screen(name: &str) -> Option<(String, String)> {
+    monitor_screens()?
+        .into_iter()
+        .find(|(m, _, _)| m == name)
+        .map(|(_, ws, special)| (ws, special))
+}
+
+/// The lowest numbered workspace that already belongs to `monitor`: where a
+/// monitor the picker left on its empty workspace goes back to.
+pub fn first_normal_workspace(monitor: &str) -> Option<String> {
+    let Value::Array(ws) = hypr_json(&["-j", "workspaces"])? else {
+        return None;
+    };
+    lowest_normal(&Value::Array(ws), monitor)
+}
+
+/// [`first_normal_workspace`]'s rule, over a `hyprctl -j workspaces` listing:
+/// the lowest positive id on that monitor (named and special workspaces have
+/// negative ids, so they are never where a monitor goes back to).
+fn lowest_normal(listing: &Value, monitor: &str) -> Option<String> {
+    let Value::Array(ws) = listing else {
+        return None;
+    };
+    ws.iter()
+        .filter(|w| w["monitor"].as_str() == Some(monitor))
+        .filter_map(|w| w["id"].as_i64())
+        .filter(|id| *id > 0)
+        .min()
+        .map(|id| id.to_string())
+}
+
 fn query(state: &Arc<Mutex<CompState>>) {
     let workspaces = hypr_json(&["-j", "workspaces"]);
     let clients = hypr_json(&["-j", "clients"]);
@@ -603,5 +668,28 @@ mod tests {
         assert_eq!(monitor_name(&s.monitors, 0), "DP-1");
         assert_eq!(monitor_name(&s.monitors, 2), "DP-2");
         assert_eq!(monitor_name(&s.monitors, 99), "", "unknown id, no name");
+    }
+
+    #[test]
+    fn the_first_normal_workspace_is_the_lowest_numbered_one_it_owns() {
+        // Shaped like `hyprctl -j workspaces`: named and special workspaces
+        // carry negative ids and never count.
+        let listing = serde_json::json!([
+            { "id": 5, "name": "5", "monitor": "DP-1" },
+            { "id": 3, "name": "3", "monitor": "DP-1" },
+            { "id": -98, "name": "pilo-picker", "monitor": "DP-1" },
+            { "id": 1, "name": "1", "monitor": "DP-2" },
+            { "id": 2, "name": "2" }
+        ]);
+        assert_eq!(lowest_normal(&listing, "DP-1").as_deref(), Some("3"));
+        assert_eq!(
+            lowest_normal(&listing, "DP-3"),
+            None,
+            "an unplugged monitor owns nothing: the caller falls back to 1"
+        );
+        assert_eq!(
+            lowest_normal(&serde_json::json!({ "not": "a list" }), "DP-1"),
+            None
+        );
     }
 }

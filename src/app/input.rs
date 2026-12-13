@@ -144,7 +144,12 @@ impl AppState {
         self.input.pos = (x as f32, y as f32);
         match kind {
             Kind::Bar => {
-                self.reveal();
+                // While the picker owns a screen, a hover must not bring the
+                // bar back: `leave_picker_screen` puts back exactly the bar
+                // state that was there (reveal if it was up, hidden if not).
+                if !self.picker_screen.hides_bar() {
+                    self.reveal();
+                }
                 self.hide_at = None;
             }
             Kind::Overlay => {
@@ -1153,6 +1158,11 @@ impl AppState {
     }
 
     fn wallpaper_key(&mut self, key: Key) {
+        // The apply sequence is not interrupted by the picker's own keys: only
+        // Escape (handled before this) can stop it.
+        if self.picker_fill.is_some() {
+            return;
+        }
         let n = self.model.wallpapers.len();
         if n == 0 {
             return;

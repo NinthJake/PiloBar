@@ -23,7 +23,10 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
                 return format!("error: unknown panel {name}");
             };
             if panel == Panel::Wallpaper {
-                if app.model.panel == Some(Panel::Wallpaper) {
+                // A toggle during the closing fade is a reopen, not another
+                // close: the picker still holds the monitor until the fade
+                // ends, so `open_wallpaper_picker` only turns the fade back.
+                if app.model.panel == Some(Panel::Wallpaper) && !app.panel_closing {
                     app.close_panel();
                     return "ok".into();
                 }

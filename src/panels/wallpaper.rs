@@ -490,6 +490,66 @@ impl Carousel {
     }
 }
 
+/// The picker's full-bleed scrim: the output, edge to edge, at
+/// [`config::PICKER_SCRIM`] over `ink`. It doubles as the click-outside
+/// backdrop, so a click anywhere off the card closes the picker. `share`
+/// scales its alpha: the fill fades it out as the card covers the screen.
+pub fn scrim(sw: u32, sh: u32, ink: Rgba, share: f32) -> Item {
+    Item::Rect {
+        rect: Rect::new(0, 0, sw, sh),
+        style: scene::Style::default().bg(config::alpha(
+            ink,
+            config::PICKER_SCRIM * share.clamp(0.0, 1.0),
+        )),
+        tag: Some(Target::ClosePanel),
+    }
+}
+
+/// The carousel's cover zoom: the extra 12% that leaves pixels for the pan.
+pub const CARD_ZOOM: f32 = 1.12;
+
+/// One frame of the picker's fill (T30): the chosen picture growing from its
+/// card to the whole output while the chrome and the scrim leave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fill {
+    /// The picture's box, the skew's overhang included — the carousel's own
+    /// box at `t = 0`, so the first frame is the card exactly as it was.
+    pub rect: Rect,
+    /// The parallelogram's top-edge shift, 0 at the end.
+    pub skew: f32,
+    /// The cover zoom: the card's [`CARD_ZOOM`] settles to the exact cover,
+    /// so the last frame is the wallpaper layer's own picture to the pixel.
+    pub zoom: f32,
+    /// 1 at the start, 0 after the first third: the card panel, its frame,
+    /// the header and footer, the name and the other cards.
+    pub chrome: f32,
+    /// The scrim's share of its usual alpha.
+    pub scrim: f32,
+}
+
+/// The pure grow: `t` 0..1 from the selected card's static look to the whole
+/// output. The rect keeps the picture's cover mapping at every step (no
+/// stretch, no letterbox); only the zoom eases to the exact cover, so the
+/// fill can be handed to the wallpaper layer without a seam.
+pub fn fill_at(p: &Picker, t: f32) -> Fill {
+    let t = t.clamp(0.0, 1.0);
+    let (h, w, skew) = p.size_at(0.0);
+    let from = card_box(p, 0.0, w as f32, h as f32).rect();
+    let to = Rect::new(0, 0, p.sw, p.sh);
+    Fill {
+        rect: lerp_rect(from, to, t),
+        skew: skew.max(0) as f32 * (1.0 - t),
+        zoom: CARD_ZOOM + (1.0 - CARD_ZOOM) * t,
+        chrome: (1.0 - t * 3.0).clamp(0.0, 1.0),
+        scrim: 1.0 - t,
+    }
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    let l = |x: u32, y: u32| (x as f32 + (y as f32 - x as f32) * t).round().max(0.0) as u32;
+    Rect::new(l(a.x, b.x), l(a.y, b.y), l(a.w, b.w), l(a.h, b.h))
+}
+
 pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let out = app.outs.get(out_idx)?;
     let p = layout(out.screen_w, out.screen_h);
@@ -498,14 +558,16 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let card = p.card;
     let pad = p.pad;
     let inner = p.inner;
+    // The fill (T30) only ever runs on the picker's own output.
+    let fill = app.picker_fill.as_ref().filter(|f| f.out == out_idx);
+    let geom = fill.map(|f| fill_at(&p, f.seq.t()));
 
     let mut items: Vec<Item> = Vec::new();
-    // Backdrop: clicking outside the card closes the picker.
-    items.push(Item::Rect {
-        rect: Rect::new(0, 0, sw, sh),
-        style: scene::Style::default(),
-        tag: Some(Target::ClosePanel),
-    });
+    // Full-bleed scrim under the picker: the real wallpaper layer is behind
+    // the output, so the picker only dims it — the card stays the brightest
+    // thing on screen, and the desktop's detail is no longer legible. It is
+    // also the click-outside backdrop that closes the picker.
+    items.push(scrim(sw, sh, tk.scrim, geom.map_or(1.0, |f| f.scrim)));
     // The large window.
     items.push(Item::Rect {
         rect: card,
@@ -610,6 +672,10 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     slots.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
 
     for (d, i, index) in slots {
+        // The fill draws the selected card itself, last and full-size.
+        if fill.is_some() && index == scroll.round() as isize {
+            continue;
+        }
         let Some(px) = app.wall_thumbs.get(&app.model.wallpapers[i]) else {
             continue;
         };
@@ -666,6 +732,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             clip: Some(clip),
             pan: look.pan,
             skew: sk,
+            zoom: CARD_ZOOM,
             opacity,
             tag: None,
         });
@@ -767,8 +834,54 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         &app.fonts,
     ));
 
+    // -------------------------------------------------------------- fill --
+    // The chosen picture grows out of its card to the whole output: the card
+    // panel and everything around it have faded by the first third, and the
+    // picture is drawn last and full-size, so its last frame is exactly the
+    // wallpaper layer's picture underneath it.
+    if let (Some(fl), Some(f)) = (fill, geom) {
+        scene::fade_items(&mut items[1..], f.chrome);
+        // The layer's own decode of the chosen picture is the source: at full
+        // size those are the layer's pixels, and the same (unzoomed) cover
+        // window makes the hand-over invisible. The 3:5 thumbnail only stands
+        // in on the first frame, before the decode arrives.
+        let src = app
+            .picker_picture(out_idx, &fl.path)
+            .or_else(|| app.wall_thumbs.get(&fl.path).cloned());
+        if let Some(px) = src {
+            let (bx, by) = (f.rect.x as f32, f.rect.y as f32);
+            // The frame hugs the picture, not the skew's overhang.
+            let bw = f.rect.w as f32 - f.skew;
+            let bh = f.rect.h as f32;
+            let b = 6.0;
+            items.push(Item::Shape {
+                points: Arc::new(vec![
+                    (bx - b, by + bh + b),
+                    (bx + bw + b, by + bh + b),
+                    (bx + f.skew + bw + b, by - b),
+                    (bx + f.skew - b, by - b),
+                ]),
+                color: config::alpha(tk.on_surface, f.chrome * 235.0 / 255.0),
+                tag: None,
+            });
+            items.push(Item::Image {
+                rect: f.rect,
+                radius: 0.0,
+                src: px,
+                // A clip keeps the picture on the cover path, where the zoom
+                // is honoured; the rect is its own clip, so it masks nothing.
+                clip: Some(f.rect),
+                pan: 0.0,
+                skew: f.skew,
+                zoom: f.zoom,
+                opacity: 1.0,
+                tag: None,
+            });
+        }
+    }
+
     // Open animation (the panel tween also fades the pictures via opacity).
-    if config::motion_on() {
+    if config::motion_on() && fill.is_none() {
         let raw = app.panel_t.value();
         let t = raw.clamp(0.0, 1.0);
         let sc = 0.94 + 0.06 * raw.clamp(0.0, 1.15);
@@ -789,6 +902,11 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                 target: target.clone(),
             });
         }
+    }
+    // While the fill runs the only thing a click can do is stop it: the
+    // chrome's buttons are fading and the picture is not a target.
+    if fill.is_some() {
+        hits.retain(|h| matches!(h.target, Target::ClosePanel));
     }
     Some(PanelScene { items, hits })
 }
@@ -819,6 +937,77 @@ mod tests {
         assert_eq!(card_box(p, d, look.w, look.h).skew, skew, "skew at d = {d}");
         assert_eq!(look.opacity, opacity, "opacity at d = {d}");
         assert_eq!(look.pan, pan, "pan at d = {d}");
+    }
+
+    #[test]
+    fn the_fill_grows_the_card_to_the_whole_output() {
+        let p = layout(2560, 1440);
+        let (h, w, skew) = p.size_at(0.0);
+        let start = card_box(&p, 0.0, w as f32, h as f32).rect();
+        let f0 = fill_at(&p, 0.0);
+        assert_eq!(f0.rect, start, "frame zero is the card the user sees");
+        assert_eq!(f0.skew, skew as f32);
+        assert_eq!(f0.zoom, CARD_ZOOM, "the carousel's cover, unchanged");
+        assert_eq!((f0.chrome, f0.scrim), (1.0, 1.0));
+        let half = fill_at(&p, 0.5);
+        assert!(half.rect.x < start.x && half.rect.y < start.y);
+        assert!(half.rect.right() > start.right() && half.rect.bottom() > start.bottom());
+        assert!(
+            half.rect.w < p.sw && half.rect.h < p.sh,
+            "half-way the card is still inside the output"
+        );
+        assert!(half.skew < f0.skew && half.skew > 0.0, "the slant leaves");
+        let end = fill_at(&p, 1.0);
+        assert_eq!(
+            end.rect,
+            Rect::new(0, 0, p.sw, p.sh),
+            "the output, edge to edge"
+        );
+        assert_eq!(end.skew, 0.0, "no parallelogram left to mask");
+        assert_eq!(end.zoom, 1.0, "the exact cover: the layer's own pixels");
+        assert_eq!((end.chrome, end.scrim), (0.0, 0.0), "picture only");
+    }
+
+    /// `blit_cover`'s source window at zoom 1, as a reference: the `min` of
+    /// the two ratios, so the window fills the destination and is cropped
+    /// inside the source.
+    fn cover_window(sw: u32, sh: u32, dw: u32, dh: u32) -> (f32, f32) {
+        let k = (sw as f32 / dw as f32).min(sh as f32 / dh as f32);
+        (dw as f32 * k, dh as f32 * k)
+    }
+
+    #[test]
+    fn the_fill_ends_on_the_layers_own_picture_with_no_bars() {
+        let p = layout(1920, 1080);
+        let end = fill_at(&p, 1.0);
+        assert_eq!((end.rect.w, end.rect.h), (p.sw, p.sh));
+        // The layer decodes the picture at the output's size: at zoom 1 the
+        // window is that whole buffer, so the card's last frame is the same
+        // pixels the layer paints.
+        assert_eq!(
+            cover_window(3840, 2160, end.rect.w, end.rect.h),
+            (3840.0, 2160.0)
+        );
+        // Whatever the picture's aspect, the window is inside the source and
+        // maps onto the whole output without distortion: cover, never
+        // letterbox and never stretch.
+        for (sw, sh) in [(4000u32, 2000u32), (2000, 4000), (1000, 1000)] {
+            let (w, h) = cover_window(sw, sh, end.rect.w, end.rect.h);
+            assert!(
+                w <= sw as f32 + 0.5 && h <= sh as f32 + 0.5,
+                "{sw}x{sh}: the window {w}x{h} runs past the source"
+            );
+            let (sx, sy) = (end.rect.w as f32 / w, end.rect.h as f32 / h);
+            assert!((sx - sy).abs() < 1e-4, "{sw}x{sh}: distorted");
+        }
+    }
+
+    #[test]
+    fn the_chrome_is_gone_after_the_first_third_of_the_fill() {
+        let p = layout(2560, 1440);
+        assert_eq!(fill_at(&p, 1.0 / 3.0).chrome, 0.0);
+        assert!(fill_at(&p, 0.2).chrome > 0.0);
+        assert!(fill_at(&p, 0.5).scrim > 0.0, "the scrim goes with the move");
     }
 
     #[test]
@@ -870,6 +1059,32 @@ mod tests {
         }
         assert!(!cam.is_active(), "and it settles");
         assert_eq!(cam.value(), 2.0, "on the slot it was sent to");
+    }
+
+    #[test]
+    fn the_scrim_covers_the_whole_output_with_the_config_alpha() {
+        // The scene is in logical pixels and the surface's buffer is those
+        // times the output scale, so an output-sized rect is edge to edge at
+        // every scale.
+        for (sw, sh) in [(2560, 1440), (1280, 720), (640, 360), (1920, 1080)] {
+            let item = scrim(sw, sh, [0, 0, 0, 255], 1.0);
+            let Item::Rect { rect, style, tag } = item else {
+                panic!("the scrim is a rect");
+            };
+            assert_eq!(rect, Rect::new(0, 0, sw, sh), "at {sw}x{sh}");
+            assert_eq!(
+                tag,
+                Some(Target::ClosePanel),
+                "the scrim is the click-outside backdrop"
+            );
+            let bg = style.bg.expect("the scrim paints");
+            assert_eq!(
+                bg[3],
+                (config::PICKER_SCRIM * 255.0).round() as u8,
+                "its alpha is the config value"
+            );
+            assert_eq!(&bg[..3], &[0, 0, 0], "black over the wallpaper");
+        }
     }
 
     #[test]
