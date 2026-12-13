@@ -132,6 +132,9 @@ pub struct AppState {
     /// The apply sequence (T30): the chosen card growing to the output, the
     /// layer landing under it, the bar, then the monitor going back.
     pub picker_fill: Option<PickerFill>,
+    /// A picker prefetch the worker is decoding, so it is asked for once:
+    /// (output, picture, width, height).
+    pub wall_preview_asked: Option<(usize, PathBuf, u32, u32)>,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
 }
@@ -199,6 +202,7 @@ impl AppState {
             wall_cards: crate::panels::wallpaper::Carousel::default(),
             picker_screen: Takeover::default(),
             picker_fill: None,
+            wall_preview_asked: None,
             dash_off: Vec::new(),
         };
         // A previous pilo may have been killed while the picker owned a
@@ -965,6 +969,9 @@ impl AppState {
                 o.overlay.change = Change::Full;
             }
         }
+        // The picker comes to rest on a picture: fetch its full-size decode
+        // now, so Enter can grow the card at once (T30).
+        self.step_wall_preview();
 
         // Tweens are driven here, so the surfaces they move must be marked
         // dirty on every step — otherwise a frame lands mid-animation and

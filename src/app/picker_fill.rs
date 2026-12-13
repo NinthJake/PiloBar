@@ -229,6 +229,14 @@ fn may_start(
     !active && !closing && panel == Some(Panel::Wallpaper) && panel_out == out
 }
 
+/// The card index of the picture an apply names, if it is one of the picker's
+/// own: only then is there a card to grow. A picture outside the picker's
+/// folder has none, so an IPC `set` of it leaves the picker exactly as it was
+/// (no fill, nothing half-started).
+fn picker_card(wallpapers: &[PathBuf], path: &Path) -> Option<usize> {
+    wallpapers.iter().position(|p| p == path)
+}
+
 impl AppState {
     /// Enter (or `pilo wallpaper next|set`) on the picker: the change is
     /// already committed to the layer, so the card can grow into it.
@@ -250,9 +258,8 @@ impl AppState {
         }
         // The grow starts from the card the user sees: the picture must be one
         // of the picker's, and the carousel settles on it at rest so the first
-        // fill frame is that card. Anything else (an IPC `set` outside the
-        // folder) has no card to grow and is left to the ordinary paths.
-        let Some(sel) = self.model.wallpapers.iter().position(|p| *p == path) else {
+        // fill frame is that card.
+        let Some(sel) = picker_card(&self.model.wallpapers, &path) else {
             return;
         };
         self.model.wall_sel = sel;
@@ -276,8 +283,12 @@ impl AppState {
             seq: Fill::new(motion),
         });
         self.dirty_all();
-        // With motion off the whole sequence is this one call.
+        // With motion off the whole sequence is this one call. With motion on
+        // the first call leaves the wait (the prefetched picture is already
+        // there) and the second moves the card, so the frame Enter is handled
+        // in already paints it growing — never a still frame after the press.
         self.step_picker_fill(0.0);
+        self.step_picker_fill(1.0 / 60.0);
     }
 
     /// One step of the fill. Returns whether a sequence is still running.
@@ -310,8 +321,14 @@ impl AppState {
                 && ws.blend.is_none()
                 && ws.fade.as_ref().is_none_or(|f| !f.is_active());
             // `new_px` is the decode of the change in flight; `shown` covers
-            // the case where the picture was already on screen.
-            let source = landed || (ws.want.as_ref() == Some(&path) && ws.new_px.is_some());
+            // the case where the picture was already on screen; a preview
+            // that landed after Enter is the same picture at the same size.
+            let preview = ws
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.path == path && (p.w, p.h) == ws.size);
+            let source =
+                landed || preview || (ws.want.as_ref() == Some(&path) && ws.new_px.is_some());
             let bar = !self.outs[out].picker_away.is_active()
                 && !self.slide.is_active()
                 && !self.flare.is_active();
@@ -436,6 +453,21 @@ impl AppState {
         let o = self.outs.get(out)?;
         let ws = &o.wall_state;
         let (w, h) = ws.size;
+        // The picker's prefetch: the same cover-scale of the same picture at
+        // the change's size, so it is the change's pixels before it starts.
+        if let Some(p) = ws
+            .preview
+            .as_ref()
+            .filter(|p| p.path == path && (p.w, p.h) == (w, h))
+        {
+            if p.px.len() >= (w * h) as usize {
+                return Some(IconPx {
+                    w,
+                    h,
+                    px: p.px.clone(),
+                });
+            }
+        }
         if w == 0 || h == 0 {
             return None;
         }
@@ -511,6 +543,21 @@ mod tests {
         // Nothing runs a second time.
         assert_eq!(f.step(DT, ready(true, true, true)), Action::None);
         assert_eq!(f.phase(), Phase::Closed);
+    }
+
+    #[test]
+    fn a_prefetched_picture_moves_the_card_on_the_first_frame() {
+        let mut f = Fill::new(true);
+        assert_eq!(f.step(0.0, ready(true, false, false)), Action::None);
+        assert_eq!(
+            f.phase(),
+            Phase::Grow,
+            "no wait: the picture was already decoded"
+        );
+        assert_eq!(f.t(), 0.0);
+        f.step(1.0 / 60.0, ready(true, false, false));
+        assert!(f.t() > 0.0, "the card is moving on the next frame");
+        assert!(f.take_moved(), "and that frame is painted");
     }
 
     #[test]
@@ -596,6 +643,15 @@ mod tests {
         assert_eq!(f.step(DT, ready(true, true, false)), Action::Bar);
         assert!(f.bar_shown(), "the bar takes its strip as it flows in");
         assert!(f.card_off(), "and the card is gone by then");
+    }
+
+    #[test]
+    fn a_picture_outside_the_pickers_folder_has_no_card_to_grow() {
+        let list = vec![PathBuf::from("/w/a.jpg"), PathBuf::from("/w/b.jpg")];
+        assert_eq!(picker_card(&list, Path::new("/w/b.jpg")), Some(1));
+        // `pilo wallpaper set` of a picture the picker does not show: it is
+        // applied to the layer, and the picker stays where it was.
+        assert_eq!(picker_card(&list, Path::new("/elsewhere/c.jpg")), None);
     }
 
     #[test]

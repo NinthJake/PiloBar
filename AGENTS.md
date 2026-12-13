@@ -106,14 +106,20 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   the change is committed to the layer first, then the selected card grows to
   the output rect (`panels::wallpaper::fill_at`: chrome and scrim gone in the
   first third, the slant closing, the cover zoom easing from the carousel's
-  1.12 to the exact cover), drawn from **the layer's own decode** — the grow
-  waits for that decode, sharing the layer's work, instead of showing the 3:5
-  thumbnail blown up. The card is not dropped until the layer shows the chosen
+  1.12 to the exact cover), drawn from **the layer's own decode** — never the
+  3:5 thumbnail blown up. The picker prefetches the selected picture as soon
+  as the carousel comes to rest (`Job::Preview` into `WallOut::preview`), so
+  Enter starts the grow at once; an applied preview becomes the change's
+  `new_px` (no second decode) and is dropped with the picker. The card is not
+  dropped until the layer shows the chosen
   picture, then it goes in that same frame (the pixels are the layer's), the
   bar flows in on that one output with its exclusive zone, and only once it
   settles does the monitor go back (T29's restore) and the picker go quiet. A
-  close during the sequence cancels it to the ordinary instant close; motion
-  off does the whole thing in one frame.
+  bar that was auto-hidden stays hidden: an apply never reveals it (T29's
+  rule). Only a `set` of a picture outside the picker's folder has no card to
+  grow, so it leaves the picker as it was. A close during the sequence cancels
+  it to the ordinary instant close; motion off does the whole thing in one
+  frame.
   Only the nearest thumbnails are kept in memory (`~/.cache/pilo/thumbs`
   holds the rest).
   `panels::wallpaper::layout` sizes the card from the output's **logical**

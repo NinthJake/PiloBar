@@ -79,6 +79,10 @@ pub struct WallOut {
     pub want: Option<PathBuf>,
     pub old_px: Option<Arc<Vec<u32>>>,
     pub new_px: Option<Arc<Vec<u32>>>,
+    /// The picker's prefetched decode of the picture it has selected, at this
+    /// output's size (T30): pressing Enter starts the fill from it instead of
+    /// waiting for the change's own decode.
+    pub preview: Option<WallPreview>,
     /// The change has a picture on screen to fade from.
     pub need_old: bool,
     /// The picture the worker is decoding right now (also set when that decode
@@ -92,6 +96,14 @@ pub struct WallOut {
     pub drop_at: Option<Instant>,
     /// Size the decode was for.
     pub size: (u32, u32),
+}
+
+/// A decoded picture the picker can grow into at once.
+pub struct WallPreview {
+    pub path: PathBuf,
+    pub w: u32,
+    pub h: u32,
+    pub px: Arc<Vec<u32>>,
 }
 
 /// Settle an output's state on the picture a finished change put on screen.
@@ -297,34 +309,88 @@ impl AppState {
                     w,
                     h,
                 } => {
-                    let Some(o) = self.outs.get_mut(out).map(|o| &mut o.wall_state) else {
-                        continue;
+                    let ready = {
+                        let Some(o) = self.outs.get_mut(out).map(|o| &mut o.wall_state) else {
+                            continue;
+                        };
+                        if o.size != (w, h) {
+                            continue; // stale (the monitor changed size since)
+                        }
+                        if o.asked.as_ref() != Some(&path) || o.new_px.is_some() {
+                            continue; // not what this output is waiting for any more
+                        }
+                        let n = (w as usize) * (h as usize);
+                        if px.as_ref().is_some_and(|p| p.len() >= n) {
+                            o.asked = None;
+                            o.new_px = px;
+                        }
+                        // A failed decode keeps `asked` set: the picture stays
+                        // pending, but a broken file is not retried every frame.
+                        if o.need_old && o.old_px.as_ref().is_none_or(|p| p.len() < n) {
+                            // No cached old picture at this size: cut instead.
+                            o.need_old = false;
+                            o.old_px = None;
+                        }
+                        o.new_px.is_some() && (!o.need_old || o.old_px.is_some())
                     };
-                    if o.size != (w, h) {
-                        continue; // stale (the monitor changed size since)
-                    }
-                    if o.asked.as_ref() != Some(&path) || o.new_px.is_some() {
-                        continue; // not what this output is waiting for any more
-                    }
-                    let n = (w as usize) * (h as usize);
-                    if px.as_ref().is_some_and(|p| p.len() >= n) {
-                        o.asked = None;
-                        o.new_px = px;
-                    }
-                    // A failed decode keeps `asked` set: the picture stays
-                    // pending, but a broken file is not retried every frame.
-                    if o.need_old && o.old_px.as_ref().is_none_or(|p| p.len() < n) {
-                        // No cached old picture at this size: cut instead.
-                        o.need_old = false;
-                        o.old_px = None;
-                    }
-                    let ready = o.new_px.is_some() && (!o.need_old || o.old_px.is_some());
                     if ready {
-                        let mut t = Tween::new(0.0, FADE_S);
-                        t.to(1.0);
-                        o.fade = o.need_old.then_some(t);
-                        o.fade_frame = None;
-                        self.outs[out].wall.change = Change::Full;
+                        self.begin_wall_fade(out);
+                    }
+                }
+                Done::Preview {
+                    path,
+                    out,
+                    px,
+                    w,
+                    h,
+                } => {
+                    if self
+                        .wall_preview_asked
+                        .as_ref()
+                        .is_some_and(|(o, p, pw, ph)| {
+                            *o == out && *p == path && *pw == w && *ph == h
+                        })
+                    {
+                        self.wall_preview_asked = None;
+                    }
+                    // A change entered while this prefetch was decoding waits
+                    // on it instead of decoding the picture twice: the preview
+                    // becomes the change's own picture.
+                    let started = {
+                        let Some(o) = self.outs.get_mut(out) else {
+                            continue;
+                        };
+                        let p = &mut o.wall_state;
+                        let waiting = p.want.as_ref() == Some(&path)
+                            && p.size == (w, h)
+                            && p.new_px.is_none()
+                            && p.asked.as_ref() == Some(&path);
+                        if waiting {
+                            match px {
+                                Some(px) => {
+                                    p.new_px = Some(px);
+                                    p.asked = None;
+                                    p.new_px.is_some() && (!p.need_old || p.old_px.is_some())
+                                }
+                                None => false,
+                            }
+                        } else {
+                            // Only while the picker is open on a monitor of
+                            // that size: a preview is memory the picker asked
+                            // for.
+                            if o.wall.conf_px == Some((w, h))
+                                && self.model.panel == Some(Panel::Wallpaper)
+                                && self.model.panel_out == out
+                            {
+                                if let Some(px) = px {
+                                    p.preview = Some(WallPreview { path, w, h, px });
+                                }
+                            }
+                            false
+                        }
+                    };
+                    if started {
+                        self.begin_wall_fade(out);
                     }
                 }
                 Done::Thumb { path, px } => {
@@ -536,6 +602,37 @@ impl AppState {
         if held {
             return;
         }
+        // The picker already decoded exactly this picture at this size: use
+        // that buffer as the change's picture instead of decoding it again,
+        // and start the fade now (T30's Enter starts moving at once).
+        let reused = {
+            let o = &mut self.outs[i].wall_state;
+            match o.preview.take() {
+                Some(p) if p.path == want && (p.w, p.h) == (w, h) => {
+                    o.new_px = Some(p.px);
+                    true
+                }
+                other => {
+                    o.preview = other;
+                    false
+                }
+            }
+        };
+        if reused {
+            self.begin_wall_fade(i);
+            return;
+        }
+        // The same picture is being decoded for the picker right now: wait for
+        // that job rather than queueing a second decode of it. The Preview
+        // handler puts it in `new_px` when it lands.
+        let previewing = self
+            .wall_preview_asked
+            .as_ref()
+            .is_some_and(|(o, p, pw, ph)| *o == i && *p == want && (*pw, *ph) == (w, h));
+        if previewing {
+            self.outs[i].wall_state.asked = Some(want);
+            return;
+        }
         self.outs[i].wall_state.asked = Some(want.clone());
         loader.send(Job::Full {
             path: want,
@@ -543,6 +640,80 @@ impl AppState {
             h,
             out: i,
         });
+    }
+
+    /// The change's picture is decoded: start its crossfade from what is on
+    /// screen, or let the render cut to it when there is nothing to fade from.
+    fn begin_wall_fade(&mut self, i: usize) {
+        let started = {
+            let o = &mut self.outs[i].wall_state;
+            let ready = o.new_px.is_some() && (!o.need_old || o.old_px.is_some());
+            if ready {
+                let mut t = Tween::new(0.0, FADE_S);
+                t.to(1.0);
+                o.fade = o.need_old.then_some(t);
+                o.fade_frame = None;
+            }
+            ready
+        };
+        if started {
+            self.outs[i].wall.change = Change::Full;
+        }
+    }
+
+    /// The picker has come to rest on a picture: decode it once on the worker
+    /// at the picker's output size, so Enter grows the card at once instead of
+    /// waiting for the change to fetch it (T30). The carousel still moving
+    /// means no prefetch, so a run of wheel steps never decodes every stop.
+    pub fn step_wall_preview(&mut self) {
+        if self.model.panel != Some(Panel::Wallpaper) || self.picker_fill.is_some() {
+            if self.model.panel != Some(Panel::Wallpaper) {
+                self.drop_wall_preview();
+            }
+            return;
+        }
+        if self.wall_scroll.is_active() || self.wall_cards.is_active() {
+            return;
+        }
+        let out = self.model.panel_out;
+        let Some(path) = self.model.wallpapers.get(self.model.wall_sel).cloned() else {
+            return;
+        };
+        let Some((w, h)) = self.outs.get(out).and_then(|o| o.wall.conf_px) else {
+            return;
+        };
+        let have = self.outs.get(out).is_some_and(|o| {
+            o.wall_state
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.path == path && p.w == w && p.h == h)
+        });
+        let asking = self
+            .wall_preview_asked
+            .as_ref()
+            .is_some_and(|(o, p, pw, ph)| *o == out && *p == path && *pw == w && *ph == h);
+        if have || asking {
+            return;
+        }
+        let Some(loader) = self.wall_loader.as_ref() else {
+            return;
+        };
+        loader.send(Job::Preview {
+            path: path.clone(),
+            w,
+            h,
+            out,
+        });
+        self.wall_preview_asked = Some((out, path, w, h));
+    }
+
+    /// Forget the picker's prefetched picture: it is a full-size buffer the
+    /// picker asked for and only the open picker uses.
+    fn drop_wall_preview(&mut self) {
+        self.wall_preview_asked = None;
+        for o in &mut self.outs {
+            o.wall_state.preview = None;
+        }
     }
 
     /// A window covering output `i` completely: a change there is invisible.
@@ -964,6 +1135,8 @@ impl AppState {
             self.wall_scroll.value(),
         );
         if self.model.panel != Some(Panel::Wallpaper) {
+            // A prefetched picture belongs to the previous picker session.
+            self.drop_wall_preview();
             // The picker takes the monitor: its own special workspace over an
             // empty named one behind it, and this output's bar away — only
             // this one, since the other monitors keep their bars. All of it is
@@ -1211,6 +1384,7 @@ impl AppState {
                 self.wall.monitors.clear();
                 self.wall.current = None;
                 self.wall_seeded = false;
+                self.drop_wall_preview();
                 self.wall.save();
                 for i in 0..self.outs.len() {
                     self.outs[i].wall_state.want = None;
