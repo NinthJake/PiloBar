@@ -1694,12 +1694,16 @@ pub fn bt_prompt_answer(shared: &Shared, accept: bool) {
 }
 
 /// `[NEW] Device AA:BB:CC:DD:EE:FF Name` (or a `[CHG]` update while the scan
-/// is running) from a `scan on` session.
+/// is running) from a `scan on` session. `bluetoothctl` 5.88 colours these
+/// lines even when stdout is a pipe, and the escape that colours the tag eats
+/// its opening bracket, so a real line reads `NEW] Device …` once stripped.
 fn parse_scan_device(line: &str) -> Option<String> {
-    let t = line.trim();
+    let clean = strip_ansi(line);
+    let t = clean.trim();
+    let t = t.strip_prefix('[').unwrap_or(t);
     let t = t
-        .strip_prefix("[NEW]")
-        .or_else(|| t.strip_prefix("[CHG]"))?
+        .strip_prefix("NEW]")
+        .or_else(|| t.strip_prefix("CHG]"))?
         .trim();
     let rest = t.strip_prefix("Device ")?;
     let addr = rest.split_whitespace().next()?;
@@ -1846,6 +1850,24 @@ mod tests {
             Some("AA:BB:CC:DD:EE:FF".into())
         );
         assert_eq!(parse_scan_device("[DEL] Device AA:BB:CC:DD:EE:FF"), None);
+    }
+
+    #[test]
+    fn coloured_scan_lines_still_name_the_device() {
+        // bluetoothctl 5.88 wraps the tag in an SGR sequence even on a pipe,
+        // so the line has no literal "[NEW]" in it.
+        assert_eq!(
+            parse_scan_device("\u{1b}[0;92mNEW\u{1b}[0m] Device 7C:66:EF:51:A5:57 DualSense"),
+            Some("7C:66:EF:51:A5:57".into())
+        );
+        assert_eq!(
+            parse_scan_device("\u{1b}[0;93mCHG\u{1b}[0m] Device AA:BB:CC:DD:EE:FF RSSI: -60"),
+            Some("AA:BB:CC:DD:EE:FF".into())
+        );
+        assert_eq!(
+            parse_scan_device("\u{1b}[0;91mDEL\u{1b}[0m] Device AA:BB:CC:DD:EE:FF"),
+            None
+        );
     }
 
     #[test]

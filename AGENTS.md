@@ -146,7 +146,8 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `read_bt` replaces the device list but the worker preserves the task,
   scan and prompt fields owned by those threads. "Nearby" is not BlueZ's
   whole unpaired cache: the scan thread parses `[NEW]`/`[CHG] Device …`
-  lines into `Shared::bt_found` and only those addresses are shown, so a
+  lines (after `strip_ansi` — 5.88 colours them even on a pipe) into
+  `Shared::bt_found` and only those addresses are shown, so a
   stale cache entry cannot be tapped. Battery `info` runs only for paired
   connected devices. Wi-Fi/Bluetooth lists show 5/4 rows and scroll with the
   wheel when longer.
