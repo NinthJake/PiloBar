@@ -1052,6 +1052,11 @@ impl AppState {
     }
 
     pub fn wall_nav(&mut self, delta: isize) {
+        // The apply sequence is not interrupted by the picker's own wheel: the
+        // card is already growing into the chosen picture.
+        if self.picker_fill.is_some() {
+            return;
+        }
         let n = self.model.wallpapers.len();
         if n == 0 {
             return;

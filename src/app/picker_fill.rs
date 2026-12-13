@@ -42,6 +42,9 @@ pub enum Phase {
 pub enum Action {
     /// Nothing yet.
     None,
+    /// The picture is decoded but the layer has not shown it (a stalled fade):
+    /// show it directly, or the card would hand over to the wrong pixels.
+    Cut,
     /// Reveal the bar on the picker's output (its slide and its zone).
     Bar,
     /// The layer is under the card: give the monitor back and close.
@@ -76,6 +79,8 @@ pub struct Fill {
     grow: Anim,
     /// Seconds spent in the current wait (Source, Land, Bar).
     waited: f32,
+    /// How many times the Land wait has asked for a cut in the layer's fade.
+    cuts: u8,
     /// The grow changed the value on the last step, so the overlay must be
     /// painted again — the frame that lands changes the value too.
     moved: bool,
@@ -99,6 +104,7 @@ impl Fill {
             phase: Phase::Source,
             grow,
             waited: 0.0,
+            cuts: 0,
             moved: false,
         }
     }
@@ -169,10 +175,23 @@ impl Fill {
             Phase::Land => {
                 // The card covers the screen and the layer is still fading
                 // under it: dropping the card now would show the old picture.
-                if r.landed || self.waited > WAIT_S {
+                if r.landed {
                     self.phase = Phase::Bar;
                     self.waited = 0.0;
                     Action::Bar
+                } else if self.waited > WAIT_S {
+                    if r.source && self.cuts < 2 {
+                        // The picture is decoded but the layer has not shown
+                        // it: cut straight to it, then look again. Never drop
+                        // the card onto pixels that are not its own.
+                        self.waited = 0.0;
+                        self.cuts += 1;
+                        Action::Cut
+                    } else {
+                        self.phase = Phase::Bar;
+                        self.waited = 0.0;
+                        Action::Bar
+                    }
                 } else {
                     Action::None
                 }
@@ -320,6 +339,13 @@ impl AppState {
                     }
                 }
             }
+            Action::Cut => {
+                // A stalled fade: show the change's picture directly, so the
+                // card still hands over to its own pixels. If a blend frame is
+                // in flight there is nothing to cut yet; the sequence asks
+                // again.
+                self.picker_wall_cut(out);
+            }
             Action::Bar => {
                 // The layer's picture is under the card: the card goes now,
                 // in the frame the layer landed (the two are the same pixels),
@@ -331,6 +357,24 @@ impl AppState {
             Action::Abort => self.finish_picker_fill(out, false),
         }
         self.picker_fill.is_some()
+    }
+
+    /// A stalled layer fade: forget it and show the change's picture directly
+    /// on the next frame, so the card can still hand over to its own pixels.
+    /// False when there is nothing to cut to yet (a blend frame in flight).
+    fn picker_wall_cut(&mut self, out: usize) -> bool {
+        let Some(o) = self.outs.get_mut(out) else {
+            return false;
+        };
+        let ws = &mut o.wall_state;
+        if ws.new_px.is_none() || ws.blend.is_some() {
+            return false;
+        }
+        ws.fade = None;
+        ws.old_px = None;
+        o.wall.change = crate::app::Change::Full;
+        self.dirty_all();
+        true
     }
 
     /// The card has become the wallpaper: drop the picker's overlay while the
@@ -496,18 +540,47 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_that_never_lands_does_not_hold_the_picker() {
+    fn a_layer_that_never_lands_asks_for_a_cut_before_dropping_the_card() {
+        // The picture is decoded but the layer never shows it (a stalled
+        // fade): the sequence asks for a cut twice, then closes anyway.
+        let mut f = Fill::new(true);
+        f.step(DT, ready(true, false, false));
+        assert_eq!(f.phase(), Phase::Grow);
+        let mut actions = Vec::new();
+        let mut n = 0;
+        while n < 20_000 {
+            let a = f.step(DT, ready(true, false, false));
+            if a != Action::None {
+                actions.push(a);
+            }
+            n += 1;
+            if f.phase() == Phase::Bar {
+                break;
+            }
+        }
+        assert_eq!(actions, vec![Action::Cut, Action::Cut, Action::Bar]);
+        assert_eq!(f.phase(), Phase::Bar);
+        assert!(
+            n as f32 * DT > 3.0 * WAIT_S - 0.1,
+            "three waits, one per attempt: {}s",
+            n as f32 * DT
+        );
+    }
+
+    #[test]
+    fn a_layer_with_nothing_to_cut_to_gives_up_after_one_wait() {
+        // No decode: there is no picture to cut to, so the card hands over to
+        // whatever the layer shows rather than waiting forever.
         let mut f = Fill::new(true);
         f.step(DT, ready(true, false, false));
         let mut action = Action::None;
         let mut n = 0;
         while action == Action::None && n < 10_000 {
-            action = f.step(DT, ready(true, false, false));
+            action = f.step(DT, ready(false, false, false));
             n += 1;
         }
-        // Grow (bounded by the spring) then Land (bounded by WAIT_S).
-        assert_eq!(action, Action::Bar, "after {n} steps");
-        assert!(n as f32 * DT < 6.0);
+        assert_eq!(action, Action::Bar);
+        assert!(n as f32 * DT < WAIT_S + 1.0);
     }
 
     #[test]
