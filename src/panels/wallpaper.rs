@@ -253,7 +253,7 @@ pub fn camera() -> Anim {
 }
 
 /// What a card shows: its size, its fade and its parallax pan.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub w: f32,
     pub h: f32,
@@ -440,13 +440,17 @@ impl Carousel {
         }
     }
 
-    /// Follow the layout at `scroll` for `dt`. Returns true while any card is
-    /// still catching up.
+    /// Follow the layout at `scroll` for `dt`. Returns true while any card
+    /// changed this frame — including a card that has just landed on its
+    /// target: the frame that settles must be painted, or the surface keeps
+    /// the last half-settled frame (a sub-pixel offset can be the rounding of
+    /// a card's top edge by one pixel).
     pub fn advance(&mut self, p: &Picker, scroll: f32, dt: f32, motion: bool) -> bool {
         let mut moved = false;
         for (index, d) in window(scroll) {
             let (h, w, _) = p.size_at(d);
             let c = &mut self.cards[Self::entry(index)];
+            let before = c.look();
             if c.index != index {
                 // The ring rolled and this entry now follows another
                 // picture: start it from that picture's own look.
@@ -470,11 +474,12 @@ impl Carousel {
                 c.pan.to(pan_at(d));
                 c.opacity.step(dt);
                 c.pan.step(dt);
-                moved |= c.is_active();
+                // `moved` is decided by the values at the end of the frame.
             } else {
                 c.opacity.set(fade);
                 c.pan.set(pan_at(d));
             }
+            moved |= c.look() != before;
         }
         moved
     }
@@ -918,6 +923,69 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_picker_asks_for_no_more_frames() {
+        // The app sleeps on `!cam.is_active() && !advance(...)`: once the
+        // camera and every card are still, a frame must ask for nothing, so
+        // the settling frame costs exactly one repaint and then the picker
+        // idles.
+        fn frame(cam: &mut Anim, c: &mut Carousel, p: &Picker) -> bool {
+            let before = cam.value();
+            let mut moved = cam.step(1.0 / 60.0);
+            moved |= cam.value() != before;
+            moved | c.advance(p, cam.value(), 1.0 / 60.0, true)
+        }
+        let p = layout(2560, 1440);
+        let mut cam = camera();
+        let mut c = Carousel::default();
+        c.snap(&p, 0.0);
+        cam.to(1.0);
+        let mut frames = 0;
+        while frame(&mut cam, &mut c, &p) {
+            frames += 1;
+            assert!(frames < 300, "the carousel settles");
+        }
+        assert!(!cam.is_active() && !c.is_active(), "nothing is left moving");
+        assert!(
+            !frame(&mut cam, &mut c, &p),
+            "a settled picker asks for no further frames"
+        );
+        for index in -2..=2 {
+            assert_is_the_old_look(&p, &c, index as f32 - 1.0, index);
+        }
+    }
+
+    #[test]
+    fn every_frame_that_changes_a_card_is_painted() {
+        // A card that lands exactly on its target still changes on that
+        // frame: if the frame isn't painted, the surface keeps the last
+        // half-settled one, where a sub-pixel size offset can round a card's
+        // top edge a whole pixel the other way (seen on a live output).
+        let p = layout(2560, 1440);
+        let mut cam = camera();
+        let mut c = Carousel::default();
+        c.snap(&p, 0.0);
+        cam.to(1.0);
+        let mut frames = 0;
+        loop {
+            cam.step(1.0 / 60.0);
+            let before: Vec<Look> = (-3..=4).map(|i| c.look(i)).collect();
+            let moved = c.advance(&p, cam.value(), 1.0 / 60.0, true);
+            let after: Vec<Look> = (-3..=4).map(|i| c.look(i)).collect();
+            frames += 1;
+            assert!(frames < 300, "the carousel settles");
+            if after != before {
+                assert!(moved, "a frame that changed a card must be painted");
+            }
+            if !moved && !cam.is_active() {
+                break;
+            }
+        }
+        for index in -2..=2 {
+            assert_is_the_old_look(&p, &c, index as f32 - 1.0, index);
+        }
+    }
+
+    #[test]
     fn a_card_entering_the_stage_starts_from_its_own_look() {
         let p = layout(2560, 1440);
         let mut c = Carousel::default();
@@ -941,10 +1009,14 @@ mod tests {
         let mut c = Carousel::default();
         c.snap(&p, 0.0);
         let moved = c.advance(&p, 2.0, 1.0 / 60.0, false);
-        assert!(!moved, "nothing eases");
+        assert!(moved, "the jump still has to be painted");
         for index in -1..=5 {
             assert_is_the_old_look(&p, &c, index as f32 - 2.0, index);
         }
+        assert!(
+            !c.advance(&p, 2.0, 1.0 / 60.0, false),
+            "and nothing eases after it"
+        );
     }
 
     #[test]
