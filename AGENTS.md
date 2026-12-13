@@ -59,8 +59,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `pilo wallpaper picker`): 3:5 portrait thumbnails from the worker, a large
   stage of tall slanted panels with the selected picture centre, smaller
   faded neighbours and a white parallelogram frame. Mouse wheel and arrows
-  move `wall_scroll`, a tween that drives the carousel; pictures pan inside
-  their skewed masks for parallax. Only the nearest
+  move `wall_scroll`, a velocity-carrying spring (a second step mid-settle
+  keeps its speed); pictures pan inside their skewed masks for parallax, and
+  each card follows its own damped size, fade and pan
+  (`panels::wallpaper::Carousel`, seven slots keyed by picture index modulo
+  7) so the band stretches and gathers. At rest every card is exactly the
+  static layout again. Only the nearest
   thumbnails are kept in memory (`~/.cache/pilo/thumbs` holds the rest).
   `panels::wallpaper::layout` sizes the card from the output's **logical**
   size (80%, never more) and shrinks the 0.68-of-the-card stage to the band

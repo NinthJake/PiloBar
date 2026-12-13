@@ -115,8 +115,11 @@ pub struct AppState {
     pub wall_seeded: bool,
     pub wall_thumbs: HashMap<PathBuf, crate::model::IconPx>,
     pub wall_thumbs_pending: HashSet<PathBuf>,
-    /// Continuous carousel position (selected index, eased for scrolling).
-    pub wall_scroll: Tween,
+    /// Continuous carousel position (selected index, on a velocity-carrying
+    /// spring: a wheel step mid-settle keeps its speed).
+    pub wall_scroll: Anim,
+    /// The picker's seven cards, each following its own size, fade and pan.
+    pub wall_cards: crate::panels::wallpaper::Carousel,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
 }
@@ -180,7 +183,8 @@ impl AppState {
             wall_seeded: false,
             wall_thumbs: HashMap::new(),
             wall_thumbs_pending: HashSet::new(),
-            wall_scroll: Tween::new(0.0, 0.26),
+            wall_scroll: crate::panels::wallpaper::camera(),
+            wall_cards: crate::panels::wallpaper::Carousel::default(),
             dash_off: Vec::new(),
         }
     }
@@ -799,6 +803,7 @@ impl AppState {
             || self.panel_t.is_active()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
+            || (self.model.panel == Some(Panel::Wallpaper) && self.wall_cards.is_active())
             || self.dash_open.iter().any(|a| a.is_active())
             || self.dash_slider.iter().any(|a| a.is_active())
             || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
@@ -910,7 +915,23 @@ impl AppState {
                 }
             }
         }
-        if self.wall_scroll.step(dt) {
+        let mut wall_moved = self.wall_scroll.step(dt);
+        // Each card follows its own size, fade and pan: a scroll or a resize
+        // only repaints while one of them is still catching up. Only the
+        // picker reads those looks, so with it closed they are left alone (and
+        // snapped again when it opens) instead of keeping the loop awake.
+        if self.model.panel == Some(Panel::Wallpaper) {
+            let (sw, sh) = self
+                .outs
+                .get(self.model.panel_out)
+                .map(|o| (o.screen_w, o.screen_h))
+                .unwrap_or((0, 0));
+            let picker = crate::panels::wallpaper::layout(sw, sh);
+            wall_moved |=
+                self.wall_cards
+                    .advance(&picker, self.wall_scroll.value(), dt, config::motion_on());
+        }
+        if wall_moved {
             if let Some(o) = self.outs.get_mut(self.model.panel_out) {
                 o.overlay.change = Change::Full;
             }

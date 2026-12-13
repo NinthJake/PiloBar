@@ -21,6 +21,11 @@ pub struct Anim {
     /// Settle tolerance (value units): 0.0005 suits 0..1 values; pixel-valued
     /// springs use ~0.02 px so the loop doesn't redraw invisible motion.
     eps: f32,
+    /// Settle tolerance for the *speed* (value units per second). A value can
+    /// still be a fraction of a pixel off while it travels less than a pixel
+    /// per frame; stopping then is invisible, and it keeps a long tail of
+    /// microscopic frames off the loop clock.
+    vel_eps: f32,
 }
 
 impl Default for Anim {
@@ -38,6 +43,7 @@ impl Anim {
             k: 260.0,
             zeta: 1.0,
             eps: 0.0005,
+            vel_eps: 0.0005,
         }
     }
 
@@ -65,6 +71,12 @@ impl Anim {
         self.target
     }
 
+    /// Current speed, in value units per second. A spring keeps it across a
+    /// retarget, which is what makes a second wheel step mid-settle carry on.
+    pub fn velocity(&self) -> f32 {
+        self.vel
+    }
+
     /// Animate toward a new target.
     pub fn to(&mut self, target: f32) {
         self.target = target;
@@ -77,14 +89,25 @@ impl Anim {
         self.vel = 0.0;
     }
 
-    /// Settle tolerance for this value's units (see `eps`).
+    /// Settle tolerance for this value's units (see `eps`). The speed's
+    /// tolerance follows it unless [`with_vel_eps`](Self::with_vel_eps) says
+    /// otherwise.
     pub fn with_eps(mut self, eps: f32) -> Self {
         self.eps = eps;
+        self.vel_eps = eps;
+        self
+    }
+
+    /// Settle tolerance for the speed, in value units per second, when it
+    /// should differ from the position's: a value that is a fraction of a
+    /// pixel off but travelling less than a pixel per frame is at rest.
+    pub fn with_vel_eps(mut self, vel_eps: f32) -> Self {
+        self.vel_eps = vel_eps;
         self
     }
 
     pub fn is_active(&self) -> bool {
-        (self.value - self.target).abs() > self.eps || self.vel.abs() > self.eps
+        (self.value - self.target).abs() > self.eps || self.vel.abs() > self.vel_eps
     }
 
     /// Advance by `dt` seconds. Returns true if still animating.
@@ -106,7 +129,15 @@ impl Anim {
             self.vel += a * h;
             self.value += self.vel * h;
         }
-        self.is_active()
+        if self.is_active() {
+            true
+        } else {
+            // Land on the target on the frame it settles: a resting value is
+            // then exactly what `set` would give, with no residual offset.
+            self.value = self.target;
+            self.vel = 0.0;
+            false
+        }
     }
 }
 

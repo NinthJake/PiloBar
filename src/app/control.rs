@@ -304,6 +304,9 @@ fn status(app: &AppState) -> String {
         })),
         "wallpaper": {
             "selected": app.model.wall_sel,
+            // The carousel's live position, on its spring: while it moves it
+            // is between two slots. At rest it is the copy of `selected` the
+            // ring aimed for, which after a wrap is -1 or n, not the index.
             "scroll": app.wall_scroll.value(),
             "auto": app.wall.auto,
             "minutes": app.wall.minutes,

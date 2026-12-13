@@ -17,9 +17,10 @@ use wayland_client::QueueHandle;
 
 use crate::app::surface::{sid, Kind};
 use crate::app::{AppState, Change};
+use crate::config;
 use crate::model::{IconPx, Panel};
 use crate::services::wallpaper::{self, Done, Job};
-use crate::ui::anim::{Ease, Tween};
+use crate::ui::anim::Tween;
 
 const FADE_S: f32 = 0.9;
 /// Fade frames are full-screen blends painted on the wallpaper blend thread;
@@ -240,6 +241,15 @@ impl WallSettings {
             let _ = std::fs::rename(tmp, path);
         }
     }
+}
+
+/// The copy of picture `i` the carousel aims for, nearest the place `cur` the
+/// camera targets now: the ring wraps, so stepping from the first picture to
+/// the last slides one place left instead of across the whole folder.
+fn wrap_target(i: usize, n: usize, cur: f32) -> f32 {
+    let mut target = i as f32;
+    target += ((cur - target) / n as f32).round() * n as f32;
+    target
 }
 
 /// Deterministic-enough pick for shuffle (no rand crate): time-seeded, with
@@ -928,6 +938,17 @@ impl AppState {
             .and_then(|c| self.model.wallpapers.iter().position(|p| *p == c))
             .unwrap_or(0);
         self.wall_scroll.set(self.model.wall_sel as f32);
+        // The cards start on today's static look: the picker's first frame
+        // must be the unchanged one.
+        let (sw, sh) = self
+            .outs
+            .get(out)
+            .map(|o| (o.screen_w, o.screen_h))
+            .unwrap_or((0, 0));
+        self.wall_cards.snap(
+            &crate::panels::wallpaper::layout(sw, sh),
+            self.wall_scroll.value(),
+        );
         if self.model.panel != Some(Panel::Wallpaper) {
             self.toggle_panel(Panel::Wallpaper, out, None);
         }
@@ -980,16 +1001,18 @@ impl AppState {
         // The carousel wraps: aim for the copy of this index nearest the
         // current position, so stepping from the first picture to the last
         // slides one place left instead of across the whole folder.
-        let cur = self.wall_scroll.target();
-        let mut target = i as f32;
-        target += ((cur - target) / n as f32).round() * n as f32;
+        let target = wrap_target(i, n, self.wall_scroll.target());
         if i == self.model.wall_sel && (self.wall_scroll.target() - target).abs() < 0.01 {
             return;
         }
         self.model.wall_sel = i;
-        self.wall_scroll.set_duration(0.26);
-        self.wall_scroll.set_ease(Ease::OutCubic);
-        self.wall_scroll.to(target);
+        if config::motion_on() {
+            // The camera keeps the speed it already has, so a step pressed
+            // mid-settle carries on instead of restarting from rest.
+            self.wall_scroll.to(target);
+        } else {
+            self.wall_scroll.set(target);
+        }
         self.request_wall_thumbs();
         self.dirty_all();
     }
@@ -1151,6 +1174,22 @@ mod tests {
         assert_eq!(lerp_px(0xFF000000, 0xFFFFFFFF, 256), 0xFFFFFFFF);
         let mid = lerp_px(0xFF000000, 0xFFFFFFFF, 128);
         assert!(((mid >> 16) & 255).abs_diff(128) <= 1 && (mid >> 24) == 255);
+    }
+
+    #[test]
+    fn the_carousel_wraps_to_the_nearest_copy() {
+        // On the first of ten: the last is one place to the left.
+        assert_eq!(wrap_target(9, 10, 0.0), -1.0);
+        assert_eq!(wrap_target(1, 10, 0.0), 1.0);
+        // On the last: the first is one place to the right.
+        assert_eq!(wrap_target(0, 10, 9.0), 10.0);
+        // Mid-run the target it already has decides, not the settled one, so
+        // a second step keeps travelling the same way round the ring.
+        assert_eq!(wrap_target(9, 10, -3.0), -1.0);
+        assert_eq!(wrap_target(0, 10, 12.0), 10.0);
+        // And a plain move inside the ring stays where it is.
+        assert_eq!(wrap_target(4, 10, 2.0), 4.0);
+        assert_eq!(wrap_target(1, 1, 0.0), 0.0);
     }
 
     #[test]
