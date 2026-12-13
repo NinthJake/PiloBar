@@ -14,13 +14,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::QueueHandle;
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity;
 
 use crate::app::surface::{sid, Kind};
 use crate::app::{AppState, Change};
 use crate::config;
 use crate::model::{IconPx, Panel};
 use crate::services::wallpaper::{self, Done, Job};
-use crate::ui::anim::Tween;
+use crate::ui::anim::{Ease, Tween};
 
 const FADE_S: f32 = 0.9;
 /// Fade frames are full-screen blends painted on the wallpaper blend thread;
@@ -919,6 +920,14 @@ impl AppState {
     /// The wallpaper picker: list the folder, select what the focused
     /// monitor shows, and open the panel.
     pub fn open_wallpaper_picker(&mut self) -> Result<(), String> {
+        // A toggle that lands while the picker is still fading out reopens it
+        // where it is: the takeover is held until the fade's last frame, so
+        // the monitor is still the picker's — nothing is captured again and
+        // the card never shrinks to nothing and back.
+        if self.model.panel == Some(Panel::Wallpaper) && self.panel_closing {
+            self.reopen_wallpaper_picker();
+            return Ok(());
+        }
         let paths = wallpaper::list(&self.wall.dir);
         if paths.is_empty() {
             return Err(format!(
@@ -950,10 +959,65 @@ impl AppState {
             self.wall_scroll.value(),
         );
         if self.model.panel != Some(Panel::Wallpaper) {
+            // The picker takes the monitor: its own special workspace over an
+            // empty named one behind it, and this output's bar away — only
+            // this one, since the other monitors keep their bars. All of it is
+            // put back by `leave_picker_screen` when the picker closes.
+            let bar_hidden = self.hidden;
+            self.picker_screen.capture(&name, bar_hidden);
             self.toggle_panel(Panel::Wallpaper, out, None);
+            // `toggle_panel` always reveals the global bar. A bar that was
+            // auto-hidden when the picker opened is put back straight away:
+            // otherwise every other monitor's bar slides in, and the picker's
+            // own would slide half in under its own away slide.
+            if bar_hidden && self.picker_screen.is_held() {
+                self.hidden = true;
+                self.slide.set(1.0);
+                self.flare.set(0.0);
+                self.hide_at = None;
+            }
+            if self.picker_screen.is_held() {
+                if let Some(o) = self.outs.get_mut(out) {
+                    o.picker_away.to(1.0);
+                    o.bar.change = Change::Full;
+                }
+                self.apply_zones();
+            }
         }
         self.request_wall_thumbs();
         Ok(())
+    }
+
+    /// Turn the closing fade back where it is, for a toggle that lands while
+    /// the picker is still fading out. The takeover never left (it is released
+    /// at the fade's last frame), so the monitor and the bar stay exactly as
+    /// the open left them; only the fade and the keyboard come back.
+    fn reopen_wallpaper_picker(&mut self) {
+        self.panel_closing = false;
+        self.hide_after_panel = false;
+        self.panel_t.set_ease(Ease::OutCubic);
+        self.panel_t
+            .set_duration(config::motion_scale() * config::DUR_MED);
+        self.panel_t.to(1.0);
+        // A close takes the keyboard away from the overlay for the fade; the
+        // picker is the panel again, so it takes it back (Escape, the arrows
+        // and the wheel are the picker's).
+        for (i, out) in self.outs.iter().enumerate() {
+            if let Some(layer) = &out.overlay.layer {
+                layer.set_keyboard_interactivity(if i == self.model.panel_out {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::None
+                });
+            }
+            if let Some(s) = &out.overlay.surface {
+                s.commit();
+            }
+        }
+        // The close dropped the thumbnails; the cards need them back before
+        // the panel is at full size again.
+        self.request_wall_thumbs();
+        self.dirty_all();
     }
 
     /// Ask for thumbnails around the selection (the picker only keeps a

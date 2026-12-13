@@ -64,8 +64,45 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   each card follows its own damped size, fade and pan
   (`panels::wallpaper::Carousel`, seven slots keyed by picture index modulo
   7) so the band stretches and gathers. At rest every card is exactly the
-  static layout again. Only the nearest
-  thumbnails are kept in memory (`~/.cache/pilo/thumbs` holds the rest).
+  static layout again. While it is open the picker owns the invoking
+  monitor (`app::picker_screen`): that output shows a special workspace and
+  sits on an empty named one under it, both named `pilo-picker-<pid>`
+  (`config::PICKER_WORKSPACE` is the prefix, plus the process id, so no user
+  workspace or special — not `picker`, not even exactly `pilo-picker` — is
+  ever moved or cleared). Both are
+  needed — Hyprland draws the active workspace *below* a shown special, so the
+  special alone leaves the user's windows on screen and the empty named
+  workspace is what takes them away. Only that output's bar goes: its own
+  `Out::picker_away` slide (maxed with the auto-hide slide) takes it away and
+  its exclusive zone to -1, while every other monitor keeps its bar, its strip
+  and its input. A bar that was auto-hidden before the picker opened is put
+  back hidden at once (opening a panel normally reveals the global bar) and a
+  hover does not reveal it again while the picker holds a screen. A full-bleed
+  scrim (`config::PICKER_SCRIM`, black over the
+  real wallpaper layer) is the click-outside backdrop. `PickerScreen::capture`
+  reads the monitor live (`hyprctl -j monitors`) on open, including a special
+  workspace the user already had shown; `set_special_workspace` takes the
+  *bare* name (`special:foo` is `foo`, `special_arg`). The takeover is written
+  down in `$XDG_STATE_HOME/pilo/picker.json` while it is in force — including
+  the name it made — and `close_panel` gives the
+  monitor back only once its fade is over (the release sits where `panel`
+  becomes `None`, so a toggle during the fade reopens the picker with the
+  takeover untouched): `leave_picker_screen` releases the
+  `Takeover` once — the file is dropped only after the dispatchers — restoring
+  the workspace and then the special and sliding the
+  bar back in only if it was revealed. `picker_screen::recover` runs once at
+  startup: a monitor a killed pilo left on the name the file recorded comes
+  back from that file, exactly as the user had
+  it; only with no usable file does the stateless rule apply, and it moves a
+  monitor only when it shows the picker's workspace *and* its special, both
+  with the `pilo-picker-` prefix (a crash
+  leaves both, a clean close neither, so a user workspace of that name is
+  never touched) — back to its lowest numbered workspace, special cleared.
+  Each transition is *one* `hyprctl eval` (a called function holding
+  `local m = hl.get_monitor(…); m:set_special_workspace(…); m:set_workspace(…)`),
+  so no frame can render between the special and the workspace.
+  Only the nearest thumbnails are kept in memory (`~/.cache/pilo/thumbs`
+  holds the rest).
   `panels::wallpaper::layout` sizes the card from the output's **logical**
   size (80%, never more) and shrinks the 0.68-of-the-card stage to the band
   between the header and the name/footer rows, so a small logical screen (a

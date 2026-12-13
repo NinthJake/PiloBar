@@ -144,7 +144,12 @@ impl AppState {
         self.input.pos = (x as f32, y as f32);
         match kind {
             Kind::Bar => {
-                self.reveal();
+                // While the picker owns a screen, a hover must not bring the
+                // bar back: `leave_picker_screen` puts back exactly the bar
+                // state that was there (reveal if it was up, hidden if not).
+                if !self.picker_screen.hides_bar() {
+                    self.reveal();
+                }
                 self.hide_at = None;
             }
             Kind::Overlay => {

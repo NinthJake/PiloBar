@@ -17,6 +17,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrL
 
 use crate::app::{AppState, Change};
 use crate::model::Target;
+use crate::ui::anim::Tween;
 use crate::ui::render::fb::{Buf, Rect};
 use crate::ui::scene::Item;
 use crate::wl::shm::ShmBuffers;
@@ -492,6 +493,10 @@ pub struct Out {
     pub wall_state: crate::app::wallpaper::WallOut,
     /// The bar's exclusive zone last sent (0 = overlay / hidden).
     pub bar_zone: i32,
+    /// This output's own bar slide for the wallpaper picker (0 = in place,
+    /// 1 = away). The picker takes only its own monitor's bar, so it cannot
+    /// use the global auto-hide slide.
+    pub picker_away: Tween,
     /// The dashboard's exclusive zone last sent (0 = closed).
     pub dashboard_zone: i32,
     /// Pointer targets from the last frame, in surface coordinates.
@@ -526,6 +531,7 @@ impl Out {
             dashboard: Surf::default(),
             wall_state: Default::default(),
             bar_zone: -1,
+            picker_away: Tween::out_cubic(0.0, crate::config::DUR_SLIDE),
             dashboard_zone: 0,
             bar_hits: Vec::new(),
             overlay_hits: Vec::new(),
@@ -610,6 +616,10 @@ impl Out {
         self.screen_h = 0;
         self.scale = 1.0;
         self.bar_zone = -1;
+        // The name is gone, so the picker's release cannot find this slot by
+        // it: an output that comes back into it must not return with its bar
+        // still away.
+        self.picker_away.set(0.0);
         self.dashboard_zone = 0;
         self.bar_hits.clear();
         self.overlay_hits.clear();
