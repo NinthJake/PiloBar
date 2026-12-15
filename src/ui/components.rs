@@ -62,7 +62,7 @@ pub fn button(kind: Button, label: &str, target: Target, feedback: impl Into<Fee
     f.into()
 }
 
-/// A 40×40 icon button; `selected` paints it with the primary colour.
+/// A 40×40 icon button; `selected` gives it a tonal indicator pill.
 pub fn icon_button(app: &AppState, glyph: &str, target: Target, selected: bool) -> Node {
     let base = theme::t().on_surface_variant;
     icon_button_colored(
@@ -105,9 +105,18 @@ pub fn icon_button_colored(
     size: u32,
 ) -> Node {
     let t = theme::t();
-    let ink = if selected { t.primary } else { base };
+    let ink = if selected {
+        t.on_secondary_container
+    } else {
+        base
+    };
+    let bg = if selected {
+        Some(feedback.over(t.secondary_container, t.on_secondary_container))
+    } else {
+        feedback.veil(base)
+    };
     let mut stack = Stack::new().child(RectNode::new().size(size, size).tag(target));
-    if let Some(bg) = feedback.veil(ink) {
+    if let Some(bg) = bg {
         stack = stack.child(
             RectNode::new()
                 .size(size, size)
@@ -1042,6 +1051,54 @@ mod tests {
         assert_eq!(ticks.len(), 2);
         assert_eq!(ticks[0].x, 149);
         assert_eq!(ticks[1].x, 223);
+    }
+
+    #[test]
+    fn selected_icon_buttons_use_a_tonal_indicator_inside_the_same_hit() {
+        let fonts = FontSet::new(painter(), painter());
+        let t = theme::t();
+        let off = icon_button_colored(
+            Feedback::default(),
+            "x",
+            Target::Sound,
+            false,
+            t.on_surface_variant,
+            32,
+        );
+        let on = icon_button_colored(
+            Feedback::default(),
+            "x",
+            Target::Sound,
+            true,
+            t.on_surface_variant,
+            32,
+        );
+        let paint = |node: &Node| {
+            layout_at(node, 32, 32, &fonts)
+                .into_iter()
+                .filter_map(|i| match i {
+                    Item::Rect { rect, style, .. } => Some((rect, style.bg)),
+                    Item::Text { rect, color, .. } => Some((rect, Some(color))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let a = paint(&off);
+        let b = paint(&on);
+        let hit = |v: &Vec<(Rect, Option<Rgba>)>| {
+            v.iter()
+                .find(|(r, _)| (r.w, r.h) == (32, 32))
+                .map(|x| x.0)
+                .unwrap()
+        };
+        assert_eq!(hit(&a), hit(&b));
+        assert!(!a
+            .iter()
+            .any(|(r, c)| *c == Some(t.secondary_container) && (r.w, r.h) == (32, 32)));
+        assert!(b
+            .iter()
+            .any(|(r, c)| *c == Some(t.secondary_container) && (r.w, r.h) == (32, 32)));
+        assert!(b.iter().any(|(_, c)| *c == Some(t.on_secondary_container)));
     }
 
     #[test]
