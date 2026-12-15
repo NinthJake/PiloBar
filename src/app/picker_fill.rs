@@ -226,8 +226,11 @@ impl Fill {
 pub struct PickerFill {
     pub out: usize,
     pub path: PathBuf,
+    /// The exact window copy the fill draws; the carousel skips only this
+    /// index, so other wrapped copies of the same picture stay and fade.
+    pub window_index: Option<isize>,
     /// The card's on-screen geometry at the instant of the apply, so a
-    /// mid-motion apply grows from where the card actually is.
+    /// mid-motion or mid-entrance apply grows from where the card actually is.
     pub start: crate::panels::wallpaper::FillStart,
     pub seq: Fill,
 }
@@ -293,23 +296,38 @@ impl AppState {
                     .live_on_stage(sel as isize, self.model.wallpapers.len(), scroll)
             })
             .flatten();
-        let start = match live {
-            Some((index, look)) => {
-                crate::panels::wallpaper::fill_start(&picker, index, scroll, Some(look))
-            }
-            None => crate::panels::wallpaper::fill_start(&picker, sel as isize, scroll, None),
+        // The picker may still be opening (or reopening): capture the card as
+        // it is drawn at this panel-tween value, so the first fill frame is
+        // that card including its scale, fade, border and shadow.
+        let raw = if motion { self.panel_t.value() } else { 1.0 };
+        let (window_index, start) = match live {
+            Some((index, look)) => (
+                Some(index),
+                crate::panels::wallpaper::fill_start_entered(
+                    &picker, index, scroll, Some(look), raw,
+                ),
+            ),
+            None => (
+                None,
+                crate::panels::wallpaper::fill_start_entered(
+                    &picker,
+                    sel as isize,
+                    scroll,
+                    None,
+                    raw,
+                ),
+            ),
         };
         self.model.wall_sel = sel;
         // Freeze the camera where it was when Enter was pressed (not snapped
         // to the slot): the other cards stay exactly where they were and fade
-        // out behind the growing card instead of jumping.
+        // out behind the growing card instead of jumping. The panel tween is
+        // frozen too (see `step`), keeping the surround exactly as captured.
         self.wall_scroll.set(scroll);
-        // The panel is fully open for the whole sequence; no open tween may
-        // scale the growing card.
-        self.panel_t.set(1.0);
         self.picker_fill = Some(PickerFill {
             out,
             path,
+            window_index,
             start,
             seq: Fill::new(motion),
         });

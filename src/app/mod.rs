@@ -892,7 +892,13 @@ impl AppState {
     pub fn step(&mut self, dt: f32) {
         self.slide.step(dt);
         self.flare.step(dt);
-        self.panel_t.step(dt);
+        // While the picker's fill runs, the panel tween is held where the fill
+        // captured it: the surround keeps the exact entrance transform the
+        // chosen card grew out of (and fades out behind it) instead of moving
+        // while the card is fixed to its captured start.
+        if self.picker_fill.is_none() {
+            self.panel_t.step(dt);
+        }
         self.step_wallpaper_anim(dt);
         // The picker's apply sequence (T30) rides the same clock: it reads the
         // wallpaper layer's state, so it steps after the fades.
@@ -1499,6 +1505,9 @@ impl AppState {
     pub(crate) fn close_panel_now(&mut self) {
         self.model.panel = None;
         self.panel_closing = false;
+        // A fill freezes the panel tween at the entrance value it captured;
+        // the panel is gone now, so settle it instead of leaving it active.
+        self.panel_t.set(1.0);
         self.wall_thumbs.clear();
         self.wall_thumbs_pending.clear();
         self.apply_dashboard_zone();
