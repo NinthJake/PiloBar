@@ -6,32 +6,30 @@ use crate::model::{weekday_string, Panel, Target};
 use crate::ui::components;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Frame, ImageNode, Node, Place, RectNode, Row, Stack, TextNode};
-use crate::ui::theme::{self, Layer};
+use crate::ui::theme;
 
-fn hovered(app: &AppState, target: &Target) -> bool {
-    app.input.hover.as_ref() == Some(target)
-}
-
-/// The M3 state layer for a hovered bar cell (`state(on_surface_variant,
-/// Hover, surface)`); `None` when the cell is not hovered.
-fn hover_bg(app: &AppState, target: &Target) -> Option<config::Rgba> {
-    hovered(app, target).then(|| {
-        let t = theme::t();
-        theme::state(t.on_surface_variant, Layer::Hover, t.surface)
-    })
-}
-
-fn launcher(app: &AppState) -> Node {
-    components::icon_button_size(
-        app,
-        glyph::LAUNCHER,
-        Target::Launcher,
-        app.model.panel == Some(Panel::Launcher),
-        32,
+fn bar_icon(app: &AppState, idx: usize, glyph: &str, target: Target, selected: bool) -> Node {
+    components::icon_button_colored(
+        app.bar_feedback(idx, &target),
+        glyph,
+        target,
+        selected,
+        theme::t().on_surface_variant,
+        BAR_H,
     )
 }
 
-fn taskbar(app: &AppState) -> Node {
+fn launcher(app: &AppState, idx: usize) -> Node {
+    bar_icon(
+        app,
+        idx,
+        glyph::LAUNCHER,
+        Target::Launcher,
+        app.model.panel == Some(Panel::Launcher),
+    )
+}
+
+fn taskbar(app: &AppState, idx: usize) -> Node {
     let t = theme::t();
     let groups = app.model.task_groups();
     let mut row = Row::new().gap(2);
@@ -51,14 +49,15 @@ fn taskbar(app: &AppState) -> Node {
             .and_then(|a| app.icons.get(&a.icon, 20))
             .or_else(|| app.icons.get(&label, 20));
         let mut cell = Stack::new().child(RectNode::new().size(30, BAR_H).tag(Target::Taskbar(g)));
+        let feedback = app.bar_feedback(idx, &Target::Taskbar(g));
         if active {
             cell = cell.child(
                 RectNode::new()
                     .size(28, 28)
                     .radius(theme::SHAPE_FULL)
-                    .bg(t.secondary_container),
+                    .bg(feedback.over(t.secondary_container, t.on_secondary_container)),
             );
-        } else if let Some(bg) = hover_bg(app, &Target::Taskbar(g)) {
+        } else if let Some(bg) = feedback.veil(t.on_surface) {
             cell = cell.child(
                 RectNode::new()
                     .size(28, 28)
@@ -104,7 +103,10 @@ fn taskbar(app: &AppState) -> Node {
         let extra = groups.len() - shown;
         let mut cell =
             Stack::new().child(RectNode::new().size(30, BAR_H).tag(Target::TaskbarOverflow));
-        if let Some(bg) = hover_bg(app, &Target::TaskbarOverflow) {
+        if let Some(bg) = app
+            .bar_feedback(idx, &Target::TaskbarOverflow)
+            .veil(t.on_surface)
+        {
             cell = cell.child(
                 RectNode::new()
                     .size(28, 28)
@@ -160,7 +162,7 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         let is_active = id == active;
         let ws = app.model.comp.workspaces.iter().find(|w| w.id == id);
         let occupied = ws.is_some_and(|w| w.windows > 0);
-        let hov = hovered(app, &Target::Workspace(id));
+        let feedback = app.bar_feedback(out_idx, &Target::Workspace(id));
         let color = if is_active {
             t.on_secondary_container
         } else if ws.is_some_and(|w| w.urgent) {
@@ -172,8 +174,6 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         };
         let size = if is_active {
             theme::TYPE_HEADLINE_SMALL
-        } else if hov {
-            theme::TYPE_TITLE_MEDIUM
         } else {
             theme::TYPE_BODY_MEDIUM
         };
@@ -182,14 +182,19 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
                 .size(WS_CELL_W, BAR_H)
                 .tag(Target::Workspace(id)),
         );
-        if is_active {
+        let bg = if is_active {
+            Some(feedback.over(t.secondary_container, t.on_secondary_container))
+        } else {
+            feedback.veil(color)
+        };
+        if let Some(bg) = bg {
             // M3 navigation-bar idiom: the indicator pill carries the active
             // cell, replacing the old 2 px teal underline.
             cell = cell.child(
                 RectNode::new()
                     .size(WS_CELL_W, 28)
                     .radius(theme::SHAPE_FULL)
-                    .bg(t.secondary_container),
+                    .bg(bg),
             );
         }
         cell = cell.child(
@@ -222,7 +227,7 @@ fn clock_text(app: &AppState) -> String {
     }
 }
 
-fn clock(app: &AppState) -> Node {
+fn clock(app: &AppState, idx: usize) -> Node {
     let t = theme::t();
     let text = clock_text(app);
     let w = app.fonts.measure(
@@ -232,7 +237,10 @@ fn clock(app: &AppState) -> Node {
         theme::TRACK_TITLE,
     ) + 24;
     let mut stack = Stack::new().child(RectNode::new().size(w, BAR_H).tag(Target::Clock));
-    if let Some(bg) = hover_bg(app, &Target::Clock) {
+    if let Some(bg) = app
+        .bar_feedback(idx, &Target::Clock)
+        .veil(theme::t().on_surface)
+    {
         stack = stack.child(
             RectNode::new()
                 .size(w.saturating_sub(6), 26)
@@ -251,7 +259,7 @@ fn clock(app: &AppState) -> Node {
         .into()
 }
 
-fn network(app: &AppState) -> Node {
+fn network(app: &AppState, idx: usize) -> Node {
     let t = theme::t();
     let g = if app.model.net.wired {
         glyph::ETHERNET
@@ -264,7 +272,14 @@ fn network(app: &AppState) -> Node {
         t.error
     };
     let selected = app.model.panel == Some(Panel::Dashboard);
-    let mut node = components::icon_button_colored(app, g, Target::Network, selected, base, 32);
+    let mut node = components::icon_button_colored(
+        app.bar_feedback(idx, &Target::Network),
+        g,
+        Target::Network,
+        selected,
+        base,
+        BAR_H,
+    );
     if app.model.bt.devices.iter().any(|d| d.connected) {
         node = Stack::new()
             .child(node)
@@ -285,28 +300,28 @@ fn network(app: &AppState) -> Node {
     node
 }
 
-fn sound(app: &AppState) -> Node {
+fn sound(app: &AppState, idx: usize) -> Node {
     let g = if app.model.audio.muted || app.model.audio.volume <= 0.001 {
         glyph::VOLUME_MUTE
     } else {
         glyph::VOLUME
     };
-    components::icon_button_size(
+    bar_icon(
         app,
+        idx,
         g,
         Target::Sound,
         app.model.panel == Some(Panel::Dashboard),
-        32,
     )
 }
 
-fn settings(app: &AppState) -> Node {
-    components::icon_button_size(
+fn settings(app: &AppState, idx: usize) -> Node {
+    bar_icon(
         app,
+        idx,
         glyph::SETTINGS,
         Target::Settings,
         app.settings_open(),
-        32,
     )
 }
 
@@ -316,13 +331,13 @@ fn spacer() -> Node {
 
 pub fn widget(app: &AppState, out_idx: usize, w: Widget) -> Option<Node> {
     Some(match w {
-        Widget::Launcher => launcher(app),
-        Widget::Taskbar => taskbar(app),
+        Widget::Launcher => launcher(app, out_idx),
+        Widget::Taskbar => taskbar(app, out_idx),
         Widget::Workspaces => workspaces(app, out_idx),
-        Widget::Clock => clock(app),
-        Widget::Network => network(app),
-        Widget::Sound => sound(app),
-        Widget::Settings => settings(app),
+        Widget::Clock => clock(app, out_idx),
+        Widget::Network => network(app, out_idx),
+        Widget::Sound => sound(app, out_idx),
+        Widget::Settings => settings(app, out_idx),
         Widget::Spacer => spacer(),
     })
 }

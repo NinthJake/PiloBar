@@ -8,6 +8,7 @@ use crate::model::{Panel, Target};
 use crate::services;
 use crate::services::compositor;
 use crate::ui::render::fb::Rect;
+use crate::ui::theme::{Feedback, Layer, StateLayers};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
@@ -37,6 +38,7 @@ pub struct Input {
     /// Pointer position in that surface's coordinates.
     pub pos: (f32, f32),
     pub hover: Option<Target>,
+    layers: StateLayers<(usize, Kind, Target)>,
     pub pressed: Option<(Target, Rect, u32, (f32, f32))>,
     /// A slider is dragged: updates follow motion, not clicks.
     pub dragging_volume: bool,
@@ -103,6 +105,59 @@ fn slanted_picker_corners_pass_clicks_to_the_visible_copy() {
 }
 
 impl AppState {
+    pub fn bar_feedback(&self, idx: usize, target: &Target) -> Feedback {
+        self.input.layers.get(&(idx, Kind::Bar, target.clone()))
+    }
+
+    pub fn panel_feedback(&self, target: &Target) -> Feedback {
+        let kind = if self.model.panel == Some(Panel::Dashboard) {
+            Kind::Dashboard
+        } else {
+            Kind::Overlay
+        };
+        self.input
+            .layers
+            .get(&(self.model.panel_out, kind, target.clone()))
+    }
+
+    pub(super) fn feedback_active(&self) -> bool {
+        self.input.layers.active()
+    }
+
+    pub(super) fn step_feedback(&mut self, dt: f32, scale: f32) {
+        let current =
+            self.input
+                .active
+                .zip(self.input.hover.as_ref())
+                .and_then(|((idx, kind), target)| {
+                    if matches!(target, Target::ClosePanel | Target::PanelBody)
+                        || (kind == Kind::Overlay && self.model.panel == Some(Panel::Wallpaper))
+                        || kind == Kind::Toasts
+                    {
+                        return None;
+                    }
+                    let pressed = self.input.pressed.as_ref().is_some_and(|p| &p.0 == target);
+                    Some((
+                        (idx, kind, target.clone()),
+                        if pressed {
+                            Layer::Pressed
+                        } else {
+                            Layer::Hover
+                        },
+                    ))
+                });
+        self.input
+            .layers
+            .step(current, dt, scale, |(idx, kind, _)| {
+                if let Some(out) = self.outs.get_mut(*idx).filter(|o| o.connected) {
+                    let surf = out.surf_mut(*kind);
+                    if surf.conf.is_some() && !surf.unmapped {
+                        surf.change = crate::app::Change::Full;
+                    }
+                }
+            });
+    }
+
     fn hits_for(&self, idx: usize, kind: Kind) -> &[Hit] {
         let Some(out) = self.outs.get(idx) else {
             return &[];

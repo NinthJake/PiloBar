@@ -37,6 +37,7 @@ use crate::services::compositor::{self, CompState};
 use crate::services::{self, Shared, Worker};
 use crate::ui::anim::{Anim, Ease, Tween};
 use crate::ui::render::font::FontSet;
+use crate::ui::theme::{self, Motion, Transition};
 
 use surface::{sid, Kind, Out, Surf};
 
@@ -153,7 +154,7 @@ impl AppState {
         let launcher = crate::bar::launcher_data::LauncherData::load();
         model.apps = launcher.apps.clone();
         let shared = worker.shared.clone();
-        let app = Self {
+        let mut app = Self {
             comp: None,
             shm: None,
             xdg: None,
@@ -179,11 +180,11 @@ impl AppState {
             hide_at: None,
             slide: Tween::out_cubic(0.0, config::DUR_SLIDE),
             flare: Tween::eased(1.0, config::DUR_REVEAL, Ease::OutBack),
-            panel_t: Tween::eased(1.0, config::DUR_MED, Ease::OutBack),
+            panel_t: Tween::out_cubic(1.0, config::DUR_MED),
             panel_closing: false,
             hide_after_panel: false,
-            dash_open: [Anim::spring(0.0, 260.0, 1.0); 2],
-            dash_slider: [Anim::spring(0.0, 340.0, 1.0); 3],
+            dash_open: [theme::spring(Motion::Standard); 2],
+            dash_slider: [theme::spring(Motion::Fast); 3],
             toast_out: 0,
             identify_until: None,
             icons: crate::bar::icons::IconStore::new(),
@@ -207,6 +208,7 @@ impl AppState {
         };
         // A previous pilo may have been killed while the picker owned a
         // monitor: put that monitor back before anything is drawn.
+        app.apply_motion();
         picker_screen::recover();
         app
     }
@@ -821,6 +823,7 @@ impl AppState {
 
     pub fn any_active(&self) -> bool {
         self.slide.is_active()
+            || self.feedback_active()
             || self.flare.is_active()
             || self.panel_t.is_active()
             || self.picker_fill.is_some()
@@ -890,6 +893,10 @@ impl AppState {
 
     /// Advance animations. `dt` is 0 on the first frame after an idle wake.
     pub fn step(&mut self, dt: f32) {
+        let scale = config::motion_scale();
+        self.step_feedback(dt, scale);
+        let bar_moving = self.slide.is_active() || self.flare.is_active();
+        let panel_moving = self.panel_t.is_active();
         self.slide.step(dt);
         self.flare.step(dt);
         // While the picker's fill runs, the panel tween is held where the fill
@@ -922,8 +929,7 @@ impl AppState {
             },
         ];
         for (anim, target) in self.dash_open.iter_mut().zip(open) {
-            anim.to(target);
-            dash_moved |= anim.step(dt);
+            dash_moved |= anim.follow(target, dt, scale);
         }
         // The sliders' fills ease to the model with a fast spring; with
         // motion off they jump.
@@ -932,14 +938,13 @@ impl AppState {
             self.model.audio.volume.clamp(0.0, 1.0),
             self.model.audio.mic_volume.clamp(0.0, 1.0),
         ];
-        let motion = config::motion_on();
-        for (anim, target) in self.dash_slider.iter_mut().zip(fracs) {
-            if motion {
-                anim.to(target);
-                dash_moved |= anim.step(dt);
-            } else {
-                anim.set(target);
-            }
+        let dragging = [
+            self.input.dragging_brightness,
+            self.input.dragging_volume,
+            self.input.dragging_mic,
+        ];
+        for ((anim, target), direct) in self.dash_slider.iter_mut().zip(fracs).zip(dragging) {
+            dash_moved |= anim.follow(target, dt, if direct { 0.0 } else { scale });
         }
         if dash_moved && self.model.panel == Some(Panel::Dashboard) {
             if let Some(o) = self.outs.get_mut(self.model.panel_out) {
@@ -983,7 +988,7 @@ impl AppState {
         // Tweens are driven here, so the surfaces they move must be marked
         // dirty on every step — otherwise a frame lands mid-animation and
         // nothing redraws until an unrelated event arrives.
-        if self.slide.is_active() || self.flare.is_active() {
+        if bar_moving {
             for out in &mut self.outs {
                 out.bar.change = Change::Full;
             }
@@ -997,7 +1002,7 @@ impl AppState {
         }
         // A frozen entrance still reports active. Only the fill itself
         // damages its output while it grows, never while waiting for decode.
-        if !filling && self.panel_t.is_active() {
+        if !filling && panel_moving {
             let dash = self.model.panel == Some(Panel::Dashboard);
             for out in &mut self.outs {
                 if dash {
@@ -1296,35 +1301,23 @@ impl AppState {
             self.wall_thumbs.clear();
             self.wall_thumbs_pending.clear();
         }
+        let reversing = self.panel_closing
+            && self.model.panel == Some(panel)
+            && self.model.panel_out == out_idx;
         self.model.panel = Some(panel);
         self.model.panel_out = out_idx;
         self.model.panel_anchor = anchor;
         self.panel_closing = false;
         self.hide_after_panel = false;
-        if config::motion_on() {
-            // Every open plays the enter animation, even when replacing an
-            // already-open panel.
-            let dash = panel == Panel::Dashboard;
-            self.panel_t
-                .set_ease(if dash { Ease::OutCubic } else { Ease::OutBack });
-            // The dashboard's slide also steps the exclusive zone, and the
-            // compositor re-tiles on every step: a longer, gentler curve makes
-            // that read as windows following the edge instead of snapping.
-            // The picker's staggered entrance/exit gets the glide duration.
-            self.panel_t.set_duration(
-                config::motion_scale()
-                    * if dash {
-                        config::DUR_SLOW
-                    } else if panel == Panel::Wallpaper {
-                        config::DUR_GLIDE
-                    } else {
-                        config::DUR_MED
-                    },
-            );
+        if !reversing {
             self.panel_t.set(0.0);
-            self.panel_t.to(1.0);
-        } else {
-            self.panel_t.set(1.0);
+        }
+        self.panel_transition()
+            .drive(&mut self.panel_t, 1.0, config::motion_scale());
+        if panel == Panel::Wallpaper {
+            self.panel_t
+                .set_duration(config::motion_scale() * config::DUR_GLIDE);
+            self.panel_t.set_ease(Ease::OutBack);
         }
         let was_hidden = self.hidden;
         self.hidden = false;
@@ -1471,18 +1464,12 @@ impl AppState {
             return;
         }
         self.panel_closing = true;
-        self.panel_t.set_ease(Ease::OutCubic);
-        if self.model.panel == Some(Panel::Dashboard) {
-            self.panel_t
-                .set_duration(config::motion_scale() * config::DUR_SLOW);
-        } else if self.model.panel == Some(Panel::Wallpaper) {
+        self.panel_transition()
+            .drive(&mut self.panel_t, 0.0, config::motion_scale());
+        if self.model.panel == Some(Panel::Wallpaper) {
             self.panel_t
                 .set_duration(config::motion_scale() * config::DUR_GLIDE);
-        } else {
-            self.panel_t
-                .set_duration(config::motion_scale() * config::DUR_MED);
         }
-        self.panel_t.to(0.0);
         for out in &mut self.outs {
             out.overlay.change = Change::Full;
             if out.dashboard.conf.is_some() {
@@ -1710,11 +1697,24 @@ impl AppState {
         }
     }
 
+    fn panel_transition(&self) -> Transition {
+        if self.model.panel == Some(Panel::Dashboard) {
+            Transition::Sidebar
+        } else {
+            Transition::Panel
+        }
+    }
+
     pub fn apply_motion(&mut self) {
         let s = config::motion_scale();
         self.slide.set_duration(config::DUR_SLIDE * s);
         self.flare.set_duration(config::DUR_REVEAL * s);
-        self.panel_t.set_duration(config::DUR_MED * s);
+        let dur = if self.model.panel == Some(Panel::Wallpaper) {
+            config::DUR_GLIDE * s
+        } else {
+            self.panel_transition().duration(s)
+        };
+        self.panel_t.set_duration(dur);
     }
 
     /// Recreate the bar layer surfaces, e.g. after the docked edge changes.

@@ -3,8 +3,8 @@
 //! Every builder returns a [`Node`] and takes a [`Target`] where the whole
 //! component is one hit area. No colour is written here: everything comes from
 //! [`theme::t`](crate::ui::theme::t), so a theme change re-colours the lot.
-//! Interaction state is passed in (`hovered`, `selected`, the animated switch
-//! `handle`) so the caller keeps ownership of its `Anim`s.
+//! Controls take the caller's `Feedback` (or a static hover bool), selection
+//! and animated handle position. Panel helpers read the shared state layers.
 //!
 //! The scene graph has no percentage layout, so the builders that paint a
 //! full-width row — [`slider`], [`list_item`] and [`divider`] — take their
@@ -19,18 +19,7 @@ use crate::ui::scene::style::Insets;
 use crate::ui::scene::{
     Align, Column, Corners, Frame, HAlign, Node, Place, RectNode, Row, Stack, TextNode,
 };
-use crate::ui::theme::{self, Layer};
-
-/// A translucent M3 state layer (for controls that sit on an unknown surface,
-/// so the layer is left semi-transparent for the background to show through).
-fn veil(c: Rgba, layer: Layer) -> Rgba {
-    config::alpha(c, layer.alpha())
-}
-
-/// A filled/tonal hover: the state layer composited over the fill.
-fn over(fill: Rgba, ink: Rgba) -> Rgba {
-    theme::state(ink, Layer::Hover, fill)
-}
+use crate::ui::theme::{self, Feedback, Layer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -41,7 +30,7 @@ pub enum Button {
 }
 
 /// A 40 px button; `Filled` is the primary action.
-pub fn button(kind: Button, label: &str, target: Target, hovered: bool) -> Node {
+pub fn button(kind: Button, label: &str, target: Target, feedback: impl Into<Feedback>) -> Node {
     let t = theme::t();
     let (fill, ink, border) = match kind {
         Button::Filled => (Some(t.primary), t.on_primary, None),
@@ -49,19 +38,18 @@ pub fn button(kind: Button, label: &str, target: Target, hovered: bool) -> Node 
         Button::Outlined => (None, t.on_surface, Some(t.outline)),
         Button::Text => (None, t.primary, None),
     };
-    let bg = match (fill, hovered) {
-        (Some(f), true) => Some(over(f, ink)),
-        (Some(f), false) => Some(f),
-        (None, true) => Some(veil(ink, Layer::Hover)),
-        (None, false) => None,
+    let feedback = feedback.into();
+    let bg = match fill {
+        Some(f) => Some(feedback.over(f, ink)),
+        None => feedback.veil(ink),
     };
     let mut f = Frame::new(
         TextNode::new(label)
-            .size(theme::TYPE_TITLE_MEDIUM)
-            .tracking(theme::TRACK_TITLE)
+            .size(theme::TYPE_BODY_MEDIUM)
+            .tracking(theme::TRACK_BODY)
             .color(ink),
     )
-    .insets(Insets::xh(16, 0))
+    .insets(Insets::xh(theme::SPACE_LG, 0))
     .size(0, 40)
     .radius(theme::SHAPE_FULL)
     .tag(target);
@@ -77,7 +65,14 @@ pub fn button(kind: Button, label: &str, target: Target, hovered: bool) -> Node 
 /// A 40×40 icon button; `selected` paints it with the primary colour.
 pub fn icon_button(app: &AppState, glyph: &str, target: Target, selected: bool) -> Node {
     let base = theme::t().on_surface_variant;
-    icon_button_colored(app, glyph, target, selected, base, 40)
+    icon_button_colored(
+        app.panel_feedback(&target),
+        glyph,
+        target,
+        selected,
+        base,
+        40,
+    )
 }
 
 /// The same button at another square size (the 32 px bar, a 24 px toast).
@@ -89,13 +84,20 @@ pub fn icon_button_size(
     size: u32,
 ) -> Node {
     let base = theme::t().on_surface_variant;
-    icon_button_colored(app, glyph, target, selected, base, size)
+    icon_button_colored(
+        app.panel_feedback(&target),
+        glyph,
+        target,
+        selected,
+        base,
+        size,
+    )
 }
 
 /// An icon button whose glyph colour is `base` when not selected, so a status
 /// icon (the network one) can keep its error/on-surface tint.
 pub fn icon_button_colored(
-    app: &AppState,
+    feedback: Feedback,
     glyph: &str,
     target: Target,
     selected: bool,
@@ -103,15 +105,14 @@ pub fn icon_button_colored(
     size: u32,
 ) -> Node {
     let t = theme::t();
-    let hov = app.input.hover.as_ref() == Some(&target);
     let ink = if selected { t.primary } else { base };
     let mut stack = Stack::new().child(RectNode::new().size(size, size).tag(target));
-    if hov {
+    if let Some(bg) = feedback.veil(ink) {
         stack = stack.child(
             RectNode::new()
                 .size(size, size)
                 .radius(theme::SHAPE_FULL)
-                .bg(veil(ink, Layer::Hover)),
+                .bg(bg),
         );
     }
     stack
@@ -215,8 +216,8 @@ pub fn split_button(
 ) -> Node {
     split_button_parts(
         &app.fonts,
-        app.input.hover.as_ref() == Some(&leading),
-        app.input.hover.as_ref() == Some(&trailing),
+        app.panel_feedback(&leading),
+        app.panel_feedback(&trailing),
         glyph,
         label,
         on,
@@ -230,8 +231,8 @@ pub fn split_button(
 #[allow(clippy::too_many_arguments)]
 fn split_button_parts(
     fonts: &crate::ui::render::font::FontSet,
-    hov_l: bool,
-    hov_t: bool,
+    hov_l: Feedback,
+    hov_t: Feedback,
     glyph: &str,
     label: &str,
     on: bool,
@@ -245,24 +246,20 @@ fn split_button_parts(
     let width = width.max(96);
     let tw = 48u32.min(width.saturating_sub(32));
     let lw = width.saturating_sub(tw);
-    let ink = if on {
-        t.on_primary
-    } else {
-        t.on_surface_variant
-    };
+    let ink = if on { t.on_primary } else { t.on_surface };
 
     // The label is the current value: elide it inside the leading segment.
-    let pad = 16u32;
+    let pad = theme::SPACE_LG;
     let glyph_w = fonts.measure(Family::Mono, glyph, config::FONT_SIZE, 0.0);
     let label = fit(
         fonts,
         label,
-        theme::TYPE_TITLE_MEDIUM,
-        lw.saturating_sub(pad * 2 + glyph_w + 8),
+        theme::TYPE_BODY_MEDIUM,
+        lw.saturating_sub(pad * 2 + glyph_w + theme::SPACE_SM),
     );
 
     let content = Row::new()
-        .gap(8)
+        .gap(theme::SPACE_SM)
         .child(
             TextNode::new(glyph)
                 .size(config::FONT_SIZE)
@@ -271,7 +268,7 @@ fn split_button_parts(
         )
         .child(
             TextNode::new(label)
-                .size(theme::TYPE_TITLE_MEDIUM)
+                .size(theme::TYPE_BODY_MEDIUM)
                 .tracking(theme::TRACK_TITLE)
                 .family(Family::Sans)
                 .color(ink),
@@ -282,7 +279,7 @@ fn split_button_parts(
     stack = stack.child(Place::new(RectNode::new().size(lw, h).tag(leading)).at(0, 0));
     stack = stack.child(Place::new(RectNode::new().size(tw, h).tag(trailing)).at(lw as i32, 0));
     // Per-segment state layers, rounded only on the pill's outer side.
-    if hov_l {
+    if let Some(bg) = hov_l.veil(ink) {
         stack = stack.child(
             Place::new(
                 RectNode::new()
@@ -293,16 +290,12 @@ fn split_button_parts(
                         tr: 0.0,
                         br: 0.0,
                     })
-                    .bg(if on {
-                        theme::state(t.on_primary, Layer::Hover, t.primary)
-                    } else {
-                        config::alpha(t.on_surface_variant, Layer::HOVER)
-                    }),
+                    .bg(bg),
             )
             .at(0, 0),
         );
     }
-    if hov_t {
+    if let Some(bg) = hov_t.veil(ink) {
         stack = stack.child(
             Place::new(
                 RectNode::new()
@@ -313,11 +306,7 @@ fn split_button_parts(
                         tr: theme::SHAPE_FULL,
                         br: theme::SHAPE_FULL,
                     })
-                    .bg(if on {
-                        theme::state(t.on_primary, Layer::Hover, t.primary)
-                    } else {
-                        config::alpha(t.on_surface_variant, Layer::HOVER)
-                    }),
+                    .bg(bg),
             )
             .at(lw as i32, 0),
         );
@@ -343,7 +332,7 @@ fn split_button_parts(
     if on {
         f = f.bg(t.primary);
     } else {
-        f = f.border(1.0, t.outline);
+        f = f.bg(t.surface_container_high);
     }
     f.into()
 }
@@ -736,7 +725,7 @@ pub fn list_item(
     trailing: Option<Node>,
     target: Target,
 ) -> Node {
-    let hovered = app.input.hover.as_ref() == Some(&target);
+    let hovered = app.panel_feedback(&target);
     list_item_hovered(width, leading, title, supporting, trailing, target, hovered)
 }
 
@@ -749,7 +738,7 @@ pub fn list_item_hovered(
     supporting: &str,
     trailing: Option<Node>,
     target: Target,
-    hovered: bool,
+    hovered: impl Into<Feedback>,
 ) -> Node {
     list_item_sized(
         width, 52, leading, title, supporting, trailing, target, hovered,
@@ -766,7 +755,7 @@ pub fn list_item_sized(
     supporting: &str,
     trailing: Option<Node>,
     target: Target,
-    hovered: bool,
+    hovered: impl Into<Feedback>,
 ) -> Node {
     let t = theme::t();
     let mut text = Column::new().gap(1).child(
@@ -783,7 +772,7 @@ pub fn list_item_sized(
                 .color(t.on_surface_variant),
         );
     }
-    let mut row = Row::new().gap(12);
+    let mut row = Row::new().gap(theme::SPACE_MD);
     if let Some(n) = leading {
         row = row.child(n);
     }
@@ -792,12 +781,12 @@ pub fn list_item_sized(
         row = row.child(n);
     }
     let mut f = Frame::new(row)
-        .insets(Insets::xh(16, 0))
+        .insets(Insets::xh(theme::SPACE_LG, 0))
         .size(width, height)
         .radius(theme::SHAPE_SM)
         .tag(target);
-    if hovered {
-        f = f.bg(theme::state(t.on_surface, Layer::Hover, t.surface));
+    if let Some(bg) = hovered.into().veil(t.on_surface) {
+        f = f.bg(bg);
     }
     f.into()
 }
@@ -815,7 +804,7 @@ pub fn card<N: Into<Node>>(child: N) -> Node {
 pub fn dialog<N: Into<Node>>(child: N) -> Node {
     let t = theme::t();
     Frame::new(child)
-        .pad(24)
+        .pad(theme::SPACE_XL)
         .radius(theme::SHAPE_XL)
         .bg(t.surface_container_high)
         .into()
@@ -841,28 +830,23 @@ pub fn divider(width: u32) -> Node {
 /// A 32 px chip; `selected` fills it with the secondary container.
 pub fn chip(label: &str, selected: bool, target: Target) -> Node {
     let t = theme::t();
-    let (bg, ink, border) = if selected {
-        (Some(t.secondary_container), t.on_secondary_container, None)
+    let (bg, ink) = if selected {
+        (t.secondary_container, t.on_secondary_container)
     } else {
-        (None, t.on_surface_variant, Some(t.outline))
+        (t.surface_container_high, t.on_surface_variant)
     };
-    let mut f = Frame::new(
+    Frame::new(
         TextNode::new(label)
             .size(theme::TYPE_BODY_MEDIUM)
             .tracking(theme::TRACK_LABEL)
             .color(ink),
     )
-    .insets(Insets::xh(12, 0))
+    .insets(Insets::xh(theme::SPACE_MD, 0))
     .size(0, 32)
     .radius(theme::SHAPE_SM)
-    .tag(target);
-    if let Some(c) = bg {
-        f = f.bg(c);
-    }
-    if let Some(c) = border {
-        f = f.border(1.0, c);
-    }
-    f.into()
+    .tag(target)
+    .bg(bg)
+    .into()
 }
 
 #[cfg(test)]
@@ -895,8 +879,8 @@ mod tests {
         let fonts = FontSet::new(painter(), painter());
         let node = split_button_parts(
             &fonts,
-            false,
-            false,
+            Feedback::default(),
+            Feedback::default(),
             crate::config::glyph::WIFI,
             "HomeNet",
             true,
