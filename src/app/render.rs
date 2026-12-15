@@ -79,9 +79,12 @@ impl AppState {
             // ---------------------------------------------------- bar --
             {
                 let surf = &self.outs[i].bar;
+                // Configure already requests a full frame. A hidden bar can
+                // legitimately present an empty scene; a buffer release alone
+                // must not submit it again or bypass the frame callback.
                 if surf.conf_px.is_none() {
                     map.push((i, Kind::Bar));
-                } else if surf.ready() || surf.prev_items.is_empty() {
+                } else if surf.ready() {
                     let scene = crate::bar::build(self, i);
                     let changed = if surf.prev_items.is_empty() {
                         None
