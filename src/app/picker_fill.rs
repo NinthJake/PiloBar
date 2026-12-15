@@ -221,10 +221,14 @@ impl Fill {
     }
 }
 
-/// The app's fill: which output and picture, and the phase machine.
+/// The app's fill: which output and picture, where the chosen card was when
+/// the apply started, and the phase machine.
 pub struct PickerFill {
     pub out: usize,
     pub path: PathBuf,
+    /// The card's on-screen geometry at the instant of the apply, so a
+    /// mid-motion apply grows from where the card actually is.
+    pub start: crate::panels::wallpaper::FillStart,
     pub seq: Fill,
 }
 
@@ -269,29 +273,44 @@ impl AppState {
             return;
         }
         // The grow starts from the card the user sees: the picture must be one
-        // of the picker's, and the carousel settles on it at rest so the first
-        // fill frame is that card.
+        // of the picker's, and the first fill frame is that card in the place,
+        // size, pan and opacity it has right now — even if the carousel is
+        // still travelling to it when Enter is pressed.
         let Some(sel) = picker_card(&self.model.wallpapers, &path) else {
             return;
         };
-        self.model.wall_sel = sel;
-        self.wall_scroll.set(sel as f32);
+        let motion = config::motion_on();
         let (sw, sh) = self
             .outs
             .get(out)
             .map(|o| (o.screen_w, o.screen_h))
             .unwrap_or((0, 0));
-        self.wall_cards.snap(
-            &crate::panels::wallpaper::layout(sw, sh),
-            self.wall_scroll.value(),
-        );
+        let picker = crate::panels::wallpaper::layout(sw, sh);
+        let scroll = self.wall_scroll.value();
+        let live = motion
+            .then(|| {
+                self.wall_cards
+                    .live_on_stage(sel as isize, self.model.wallpapers.len(), scroll)
+            })
+            .flatten();
+        let start = match live {
+            Some((index, look)) => {
+                crate::panels::wallpaper::fill_start(&picker, index, scroll, Some(look))
+            }
+            None => crate::panels::wallpaper::fill_start(&picker, sel as isize, scroll, None),
+        };
+        self.model.wall_sel = sel;
+        // Freeze the camera where it was when Enter was pressed (not snapped
+        // to the slot): the other cards stay exactly where they were and fade
+        // out behind the growing card instead of jumping.
+        self.wall_scroll.set(scroll);
         // The panel is fully open for the whole sequence; no open tween may
         // scale the growing card.
         self.panel_t.set(1.0);
-        let motion = config::motion_on();
         self.picker_fill = Some(PickerFill {
             out,
             path,
+            start,
             seq: Fill::new(motion),
         });
         self.dirty_all();

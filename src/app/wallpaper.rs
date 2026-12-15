@@ -1210,7 +1210,7 @@ impl AppState {
         self.hide_after_panel = false;
         self.panel_t.set_ease(Ease::OutCubic);
         self.panel_t
-            .set_duration(config::motion_scale() * config::DUR_MED);
+            .set_duration(config::motion_scale() * config::DUR_GLIDE);
         self.panel_t.to(1.0);
         // A close takes the keyboard away from the overlay for the fade; the
         // picker is the panel again, so it takes it back (Escape, the arrows

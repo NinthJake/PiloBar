@@ -1035,8 +1035,14 @@ impl AppState {
 
         if self.panel_closing && !self.panel_t.is_active() {
             let was_dashboard = self.model.panel == Some(Panel::Dashboard);
+            let was_wallpaper = self.model.panel == Some(Panel::Wallpaper);
             self.model.panel = None;
             self.panel_closing = false;
+            if was_wallpaper {
+                // The close fade has painted its last frame: the cards can go.
+                self.wall_thumbs.clear();
+                self.wall_thumbs_pending.clear();
+            }
             // The last step of the close restores the monitor in the same
             // frame the panel goes away, not on the next loop iteration
             // (which can be up to a second later when nothing else is dirty).
@@ -1275,6 +1281,12 @@ impl AppState {
         if self.model.panel == Some(Panel::Dashboard) && panel != Panel::Dashboard {
             services::bt_scan_stop(&self.services);
         }
+        if self.model.panel == Some(Panel::Wallpaper) && panel != Panel::Wallpaper {
+            // Another panel replaced the picker without a close fade: its
+            // thumbnails are no longer used.
+            self.wall_thumbs.clear();
+            self.wall_thumbs_pending.clear();
+        }
         self.model.panel = Some(panel);
         self.model.panel_out = out_idx;
         self.model.panel_anchor = anchor;
@@ -1289,10 +1301,13 @@ impl AppState {
             // The dashboard's slide also steps the exclusive zone, and the
             // compositor re-tiles on every step: a longer, gentler curve makes
             // that read as windows following the edge instead of snapping.
+            // The picker's staggered entrance/exit gets the glide duration.
             self.panel_t.set_duration(
                 config::motion_scale()
                     * if dash {
                         config::DUR_SLOW
+                    } else if panel == Panel::Wallpaper {
+                        config::DUR_GLIDE
                     } else {
                         config::DUR_MED
                     },
@@ -1438,10 +1453,10 @@ impl AppState {
             self.model.dashboard.wifi_pass.clear();
             self.model.dashboard.wifi_since = None;
         }
-        if self.model.panel == Some(Panel::Wallpaper) {
-            self.wall_thumbs.clear();
-            self.wall_thumbs_pending.clear();
-        }
+        // The picker keeps its thumbnails through the close fade: the cards
+        // fade and scale out with the chrome (and a toggle mid-fade reopens
+        // them without a reload or a flash). They are dropped when the fade
+        // completes, or at once on an instant close below.
         if !config::motion_on() {
             self.close_panel_now();
             return;
@@ -1451,6 +1466,9 @@ impl AppState {
         if self.model.panel == Some(Panel::Dashboard) {
             self.panel_t
                 .set_duration(config::motion_scale() * config::DUR_SLOW);
+        } else if self.model.panel == Some(Panel::Wallpaper) {
+            self.panel_t
+                .set_duration(config::motion_scale() * config::DUR_GLIDE);
         } else {
             self.panel_t
                 .set_duration(config::motion_scale() * config::DUR_MED);
