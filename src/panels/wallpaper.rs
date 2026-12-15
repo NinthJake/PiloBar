@@ -1112,12 +1112,6 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             opacity,
             tag: None,
         });
-        // Invisible hit target over the visible part; the centre wins last.
-        ci.push(Item::Rect {
-            rect: clip,
-            style: scene::Style::default(),
-            tag: Some(Target::WallPick(i, index)),
-        });
         if rest {
             let ox = card.x as f32 + card.w as f32 / 2.0;
             let oy = card.y as f32 + card.h as f32 / 2.0;
@@ -1128,6 +1122,11 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             if entrance.alpha < 1.0 {
                 scene::fade_items(&mut ci, entrance.alpha);
             }
+        }
+        // Use the image itself after both entrance transforms, so its hit
+        // mask has the same rounded bounds and scaled slant as the pixels.
+        if let Some(Item::Image { tag, skew, .. }) = ci.last_mut() {
+            *tag = Some(Target::WallPick(i, index, skew.to_bits()));
         }
         items.extend(ci);
     }

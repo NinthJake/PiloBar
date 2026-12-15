@@ -76,7 +76,8 @@ pub enum Target {
     PowerCancel,
 
     Launch(usize),
-    WallPick(usize, isize),
+    /// Picture, wrapped copy, and the rendered image skew (f32 bits).
+    WallPick(usize, isize, u32),
     WallAuto,
     WallShuffle,
     WallInterval,

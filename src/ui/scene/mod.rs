@@ -362,10 +362,15 @@ pub fn scale_items(items: &mut [Item], s: f32) {
             }
             Item::Icon { rect, .. } => r(rect),
             Item::Image {
-                rect, radius, clip, ..
+                rect,
+                radius,
+                clip,
+                skew,
+                ..
             } => {
                 r(rect);
                 *radius *= s;
+                *skew *= s;
                 if let Some(c) = clip {
                     r(c);
                 }
