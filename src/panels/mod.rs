@@ -174,6 +174,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         }];
         return Some(PanelScene { items, hits });
     }
+    let out = app.outs.get(out_idx)?;
+    let screen_h = out.screen_h.max(config::BAR_H);
     let centered = panel == Panel::Launcher && app.model.panel_anchor.is_none();
     let (w, fixed_h) = if panel == Panel::Launcher {
         if centered {
@@ -185,13 +187,17 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     } else {
         (inner_width(panel), None)
     };
+    let card_h = fixed_h.map(|h| h.min(screen_h.saturating_sub(20)).max(40));
     let inner = w.saturating_sub(2 * theme::SPACE_LG);
+    // Top padding plus an 8 px bottom margin: the launcher's fixed card lets
+    // its last row sit in the bottom padding, as the 8-row layout always did.
+    let launcher_avail = card_h.map(|h| h.saturating_sub(theme::SPACE_LG + theme::SPACE_SM));
     let content = match panel {
         Panel::Calendar => calendar::build(app, inner),
         Panel::Network => network::build(app, inner),
         Panel::Sound => sound::build(app, inner),
         Panel::Windows => windows::build(app, inner),
-        Panel::Launcher => launcher::build(app, inner, centered),
+        Panel::Launcher => launcher::build(app, inner, centered, launcher_avail),
         Panel::Wallpaper => unreachable!("the carousel is built above"),
         Panel::Workspaces => workspaces::build(app, inner),
         Panel::Dashboard => unreachable!("the dashboard has its own surface"),
@@ -207,12 +213,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
 
     let ctx = Ctx { fonts: &app.fonts };
     let measured = card.measure(&ctx);
-    let out = app.outs.get(out_idx)?;
-    let screen_h = out.screen_h.max(config::BAR_H);
-    let h = fixed_h
-        .unwrap_or(measured.h)
-        .min(screen_h.saturating_sub(20))
-        .max(40);
+    let h = card_h.unwrap_or(measured.h.min(screen_h.saturating_sub(20)).max(40));
     let (x, y) = if centered {
         let (x, y, _, _) = app.launcher_rect(out_idx);
         (x, y)
