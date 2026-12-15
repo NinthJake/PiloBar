@@ -240,7 +240,11 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     let right_rw = right_node.measure(&ctx).w;
 
     let islands = chrome == Chrome::Islands;
-    let pad = if islands { 12 } else { 16 };
+    let pad = if islands {
+        theme::SPACE_MD
+    } else {
+        theme::SPACE_LG
+    };
     let base_left = left_rw + pad;
     let base_center = center_rw + pad;
     let base_right = right_rw + pad;
@@ -400,7 +404,12 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     push_section(
         &mut items,
         &left_node,
-        Rect::new(left_x + 8, 0, left_gw.saturating_sub(16), h),
+        Rect::new(
+            left_x + theme::SPACE_SM,
+            0,
+            left_gw.saturating_sub(2 * theme::SPACE_SM),
+            h,
+        ),
         &app.fonts,
     );
     push_section(
@@ -412,7 +421,12 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
     push_section(
         &mut items,
         &right_node,
-        Rect::new(right_x + 8, 0, right_gw.saturating_sub(16), h),
+        Rect::new(
+            right_x + theme::SPACE_SM,
+            0,
+            right_gw.saturating_sub(2 * theme::SPACE_SM),
+            h,
+        ),
         &app.fonts,
     );
 

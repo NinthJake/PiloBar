@@ -79,7 +79,7 @@ fn taskbar(app: &AppState, idx: usize) -> Node {
                 let (ink, bg) = if active {
                     (t.on_secondary_container, None)
                 } else {
-                    (t.on_primary_container, Some(t.primary_container))
+                    (t.on_surface, Some(t.surface_container_high))
                 };
                 let mut chip = Frame::new(
                     TextNode::new(letter)
@@ -96,6 +96,23 @@ fn taskbar(app: &AppState, idx: usize) -> Node {
                 }
                 cell = cell.child(chip);
             }
+        }
+        if active {
+            // A shape cue on the indicator pill: in low-contrast themes the
+            // selected fill alone barely separates from the bar, and icons are
+            // not tinted.
+            cell = cell.child(
+                Frame::new(
+                    Place::new(
+                        RectNode::new()
+                            .size(4, 3)
+                            .radius(theme::SHAPE_FULL)
+                            .bg(t.on_secondary_container),
+                    )
+                    .at(13, 27),
+                )
+                .size(30, BAR_H),
+            );
         }
         row = row.child(cell);
     }
@@ -185,7 +202,7 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         let bg = if is_active {
             Some(feedback.over(t.secondary_container, t.on_secondary_container))
         } else {
-            feedback.veil(color)
+            feedback.veil(t.on_surface)
         };
         if let Some(bg) = bg {
             // M3 navigation-bar idiom: the indicator pill carries the active
@@ -235,12 +252,9 @@ fn clock(app: &AppState, idx: usize) -> Node {
         &text,
         theme::TYPE_TITLE_MEDIUM,
         theme::TRACK_TITLE,
-    ) + 24;
+    ) + 2 * theme::SPACE_MD;
     let mut stack = Stack::new().child(RectNode::new().size(w, BAR_H).tag(Target::Clock));
-    if let Some(bg) = app
-        .bar_feedback(idx, &Target::Clock)
-        .veil(theme::t().on_surface)
-    {
+    if let Some(bg) = app.bar_feedback(idx, &Target::Clock).veil(t.on_surface) {
         stack = stack.child(
             RectNode::new()
                 .size(w.saturating_sub(6), 26)
@@ -254,7 +268,7 @@ fn clock(app: &AppState, idx: usize) -> Node {
                 .size(theme::TYPE_TITLE_MEDIUM)
                 .tracking(theme::TRACK_TITLE)
                 .family(Family::Sans)
-                .color(t.primary),
+                .color(t.on_surface),
         )
         .into()
 }
@@ -289,7 +303,7 @@ fn network(app: &AppState, idx: usize) -> Node {
                         RectNode::new()
                             .size(5, 5)
                             .radius(theme::SHAPE_FULL)
-                            .bg(t.primary),
+                            .bg(t.success),
                     )
                     .at(24, 3),
                 )
@@ -326,7 +340,7 @@ fn settings(app: &AppState, idx: usize) -> Node {
 }
 
 fn spacer() -> Node {
-    RectNode::new().size(16, BAR_H).into()
+    RectNode::new().size(theme::SPACE_LG, BAR_H).into()
 }
 
 pub fn widget(app: &AppState, out_idx: usize, w: Widget) -> Option<Node> {
@@ -343,7 +357,7 @@ pub fn widget(app: &AppState, out_idx: usize, w: Widget) -> Option<Node> {
 }
 
 pub fn section(app: &AppState, out_idx: usize, list: &[Widget]) -> Node {
-    let mut row = Row::new().gap(4);
+    let mut row = Row::new().gap(theme::SPACE_XS);
     for w in list {
         if let Some(n) = widget(app, out_idx, *w) {
             row = row.child(n);
