@@ -76,7 +76,7 @@ pub enum Target {
     PowerCancel,
 
     Launch(usize),
-    WallPick(usize),
+    WallPick(usize, isize),
     WallAuto,
     WallShuffle,
     WallInterval,

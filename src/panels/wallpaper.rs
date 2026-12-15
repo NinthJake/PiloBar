@@ -625,6 +625,7 @@ impl Carousel {
         picture: isize,
         count: usize,
         scroll: f32,
+        preferred: isize,
     ) -> Option<(isize, Look)> {
         if count == 0 {
             return None;
@@ -637,6 +638,11 @@ impl Carousel {
             let c = &self.cards[Self::entry(index)];
             if c.index != index {
                 continue;
+            }
+            // A click identifies a particular wrapped copy. Enter targets
+            // the destination slot; fall back to the nearest copy if absent.
+            if index == preferred {
+                return Some((index, c.look()));
             }
             if best.is_none_or(|(ad, _, _)| d.abs() < ad) {
                 best = Some((d.abs(), index, c.look()));
@@ -1110,7 +1116,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         ci.push(Item::Rect {
             rect: clip,
             style: scene::Style::default(),
-            tag: Some(Target::WallPick(i)),
+            tag: Some(Target::WallPick(i, index)),
         });
         if rest {
             let ox = card.x as f32 + card.w as f32 / 2.0;
@@ -1707,7 +1713,7 @@ mod tests {
         // Two or more pictures draw all seven window copies, so a wrapped
         // copy never swaps sides or disappears at an equal-distance midpoint;
         // every surviving window index moves by exactly the scroll step.
-        for count in [2usize, 3, 4, 5, 7] {
+        for count in 2usize..=SLOTS {
             let n = 400;
             let from = -1.5f32;
             let step = 3.0 / n as f32;
@@ -1819,14 +1825,20 @@ mod tests {
         let mut c = Carousel::default();
         c.snap(&p, -1.0);
         let (index, look) = c
-            .live_on_stage(2, 3, -1.0)
+            .live_on_stage(2, 3, -1.0, -1)
             .expect("picture 2 is the copy at index -1");
         assert_eq!(index, -1);
         let want = static_look(&p, 0.0);
         assert_eq!(look.w, want.w);
         assert_eq!(look.h, want.h);
         // Its own copy, not some other picture's entry.
-        assert_eq!(c.live_on_stage(0, 3, -1.0).map(|(i, _)| i), Some(0));
+        assert_eq!(c.live_on_stage(0, 3, -1.0, 9).map(|(i, _)| i), Some(0));
+        // Both neighbours are the same picture; a click on the right
+        // must grow that copy, even while the left one is closer.
+        c.snap(&p, -0.2);
+        for side in [-1, 1] {
+            assert_eq!(c.live_on_stage(1, 2, -0.2, side).unwrap().0, side);
+        }
     }
 
     #[test]

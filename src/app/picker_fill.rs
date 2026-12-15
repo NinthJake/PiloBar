@@ -259,7 +259,7 @@ fn picker_card(wallpapers: &[PathBuf], path: &Path) -> Option<usize> {
 impl AppState {
     /// Enter (or `pilo wallpaper next|set`) on the picker: the change is
     /// already committed to the layer, so the card can grow into it.
-    pub fn start_picker_fill(&mut self, out: usize, path: PathBuf) {
+    pub fn start_picker_fill(&mut self, out: usize, path: PathBuf, preferred: isize) {
         if !may_start(
             self.picker_fill.is_some(),
             self.model.panel,
@@ -293,7 +293,7 @@ impl AppState {
         let live = motion
             .then(|| {
                 self.wall_cards
-                    .live_on_stage(sel as isize, self.model.wallpapers.len(), scroll)
+                    .live_on_stage(sel as isize, self.model.wallpapers.len(), scroll, preferred)
             })
             .flatten();
         // The picker may still be opening (or reopening): capture the card as

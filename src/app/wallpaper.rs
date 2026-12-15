@@ -265,6 +265,17 @@ fn wrap_target(i: usize, n: usize, cur: f32) -> f32 {
     target
 }
 
+/// Keep the input direction when the two copies are equally close.
+fn step_target(n: usize, cur: f32, delta: isize) -> f32 {
+    let step = delta % n as isize;
+    let step = if step.abs() * 2 > n as isize {
+        step - step.signum() * n as isize
+    } else {
+        step
+    };
+    cur + step as f32
+}
+
 /// Deterministic-enough pick for shuffle (no rand crate): time-seeded, with
 /// `salt` keeping monitors picking at the same instant apart.
 fn pick_other(n: usize, not: Option<usize>, salt: u64) -> usize {
@@ -1269,8 +1280,8 @@ impl AppState {
         if n == 0 {
             return;
         }
-        let cur = self.model.wall_sel.min(n - 1) as isize;
-        self.wall_select((cur + delta).rem_euclid(n as isize) as usize);
+        let target = step_target(n, self.wall_scroll.target(), delta);
+        self.wall_select_copy((target as isize).rem_euclid(n as isize) as usize, target);
     }
 
     /// Select `i` and ease the carousel toward it.
@@ -1284,6 +1295,10 @@ impl AppState {
         // current position, so stepping from the first picture to the last
         // slides one place left instead of across the whole folder.
         let target = wrap_target(i, n, self.wall_scroll.target());
+        self.wall_select_copy(i, target);
+    }
+
+    pub(super) fn wall_select_copy(&mut self, i: usize, target: f32) {
         if i == self.model.wall_sel && (self.wall_scroll.target() - target).abs() < 0.01 {
             return;
         }
@@ -1299,7 +1314,7 @@ impl AppState {
         self.dirty_all();
     }
 
-    pub fn wall_apply_selected(&mut self) {
+    pub fn wall_apply_selected(&mut self, index: isize) {
         if self.picker_fill.is_some() {
             return;
         }
@@ -1311,7 +1326,7 @@ impl AppState {
         // while the card grows into it, so the pixels under the card are the
         // card's own by the time it is full screen.
         self.set_wallpaper(path.clone(), Some(out));
-        self.start_picker_fill(out, path);
+        self.start_picker_fill(out, path, index);
         self.dirty_all();
     }
 
@@ -1328,7 +1343,7 @@ impl AppState {
         let Some(path) = self.outs.get(out).and_then(|o| o.wall_state.want.clone()) else {
             return;
         };
-        self.start_picker_fill(out, path);
+        self.start_picker_fill(out, path, self.wall_scroll.target() as isize);
     }
 
     pub fn wall_auto_toggle(&mut self) {
@@ -1498,6 +1513,14 @@ mod tests {
         // And a plain move inside the ring stays where it is.
         assert_eq!(wrap_target(4, 10, 2.0), 4.0);
         assert_eq!(wrap_target(1, 1, 0.0), 0.0);
+        for n in 2..=7 {
+            for dir in [-1, 1] {
+                let next = step_target(n, 0.0, dir);
+                assert_eq!(next, dir as f32);
+                assert_eq!(step_target(n, next, -dir), 0.0);
+            }
+        }
+        assert_eq!(step_target(1, 0.0, 1), 0.0);
     }
 
     #[test]

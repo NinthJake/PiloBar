@@ -943,12 +943,12 @@ impl AppState {
                     self.launch_hit(hit);
                 }
             }
-            Target::WallPick(i) => {
+            Target::WallPick(i, index) => {
                 if i < self.model.wallpapers.len() {
                     if i == self.model.wall_sel {
-                        self.wall_apply_selected();
+                        self.wall_apply_selected(index);
                     } else {
-                        self.wall_select(i);
+                        self.wall_select_copy(i, index as f32);
                     }
                 }
             }
@@ -1176,7 +1176,7 @@ impl AppState {
             Key::PageDown => self.wall_nav(12),
             Key::Home => self.wall_select(0),
             Key::End => self.wall_select(n - 1),
-            Key::Enter => self.wall_apply_selected(),
+            Key::Enter => self.wall_apply_selected(self.wall_scroll.target() as isize),
             _ => {}
         }
     }
