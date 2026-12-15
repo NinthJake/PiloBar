@@ -868,6 +868,43 @@ pub fn divider(width: u32) -> Node {
         .into()
 }
 
+/// A 40 px quiet pill toggle: selected choices sit on the secondary
+/// container with matched ink; unselected ones stay text-only and take a
+/// translucent state layer. Used where several footer controls compete with
+/// the main content for attention.
+pub fn toggle_button(
+    label: &str,
+    selected: bool,
+    target: Target,
+    feedback: impl Into<Feedback>,
+) -> Node {
+    let t = theme::t();
+    let feedback = feedback.into();
+    let (base, ink) = if selected {
+        (Some(t.secondary_container), t.on_secondary_container)
+    } else {
+        (None, t.on_surface_variant)
+    };
+    let bg = match base {
+        Some(fill) => Some(feedback.over(fill, ink)),
+        None => feedback.veil(t.on_surface),
+    };
+    let mut f = Frame::new(
+        TextNode::new(label)
+            .size(theme::TYPE_BODY_MEDIUM)
+            .tracking(theme::TRACK_BODY)
+            .color(ink),
+    )
+    .insets(Insets::xh(theme::SPACE_LG, 0))
+    .size(0, 40)
+    .radius(theme::SHAPE_FULL)
+    .tag(target);
+    if let Some(c) = bg {
+        f = f.bg(c);
+    }
+    f.into()
+}
+
 /// A 32 px chip. Some themes have nearly identical neutral and selected
 /// fills; mark only the selected choice with an inset stroke in its own ink.
 pub fn chip(label: &str, selected: bool, target: Target) -> Node {
@@ -973,6 +1010,29 @@ mod tests {
             rect_tagged(&plain_slider, &Target::Settings),
             rect_tagged(&hover_slider, &Target::Settings)
         );
+    }
+
+    #[test]
+    fn toggle_button_feedback_and_selection_keep_the_same_hit() {
+        let fonts = FontSet::new(painter(), painter());
+        let build = |selected: bool, feedback: Feedback| {
+            let node = toggle_button("Auto · off", selected, Target::Settings, feedback);
+            let items = layout_at(&node, 140, 40, &fonts);
+            let r = rect_tagged(&items, &Target::Settings).expect("toggle hit");
+            (r, items)
+        };
+        let (plain_r, plain) = build(false, Feedback::default());
+        let (hov_r, hov) = build(false, Feedback(0.08));
+        let (sel_r, sel) = build(true, Feedback::default());
+        let (sel_hov_r, sel_hov) = build(true, Feedback(0.12));
+        assert_eq!(plain_r, hov_r);
+        assert_eq!(plain_r, sel_r);
+        assert_eq!(plain_r, sel_hov_r);
+        assert_eq!(plain_r.h, 40);
+        assert!(plain_r.w > 0);
+        assert_ne!(plain, hov);
+        assert_ne!(plain, sel);
+        assert_ne!(sel, sel_hov);
     }
 
     #[test]

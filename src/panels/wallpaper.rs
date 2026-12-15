@@ -17,7 +17,7 @@ use crate::config::{self, Rgba};
 use crate::model::Target;
 use crate::panels::PanelScene;
 use crate::ui::anim::Anim;
-use crate::ui::components::{self, Button};
+use crate::ui::components;
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{self, HAlign, Item, Node, Row, TextNode, VAlign};
@@ -89,18 +89,21 @@ pub fn side_fade(bbox: Rect, card: Rect) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn put_text(
     items: &mut Vec<Item>,
     app: &AppState,
     value: &str,
     area: Rect,
     size: f32,
+    tracking: f32,
     color: Rgba,
     family: Family,
     align: HAlign,
 ) {
     let node: Node = TextNode::new(value)
         .size(size)
+        .tracking(tracking)
         .family(family)
         .color(color)
         .halign(align)
@@ -200,12 +203,7 @@ pub fn layout(sw: u32, sh: u32) -> Picker {
     let card_h = ((sh as f32 * 0.80).round() as u32).min(sh);
     let card = Rect::new((sw - card_w) / 2, (sh - card_h) / 2, card_w, card_h);
     let pad = (card_w as f32 * 0.025).max(24.0) as u32;
-    let inner = Rect::new(
-        card.x + pad,
-        card.y,
-        card.w.saturating_sub(pad * 2),
-        card.h,
-    );
+    let inner = Rect::new(card.x + pad, card.y, card.w.saturating_sub(pad * 2), card.h);
 
     let top = card.y as f32 + STAGE_TOP;
     let bottom = card.bottom() as f32 - STAGE_BOTTOM;
@@ -930,13 +928,13 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let scrim_share = geom.map_or(1.0, |f| f.scrim) * if rest { t } else { 1.0 };
     items.push(scrim(sw, sh, tk.scrim, scrim_share));
     let chrome_from = items.len();
-    // The large window.
+    // The large window uses the same tonal panel surface as every other
+    // panel: no outline around the card, the low container separates it.
     items.push(Item::Rect {
         rect: card,
         style: scene::Style::default()
-            .bg(config::alpha(tk.surface_container_low, 0.98))
-            .radius(theme::SHAPE_XL)
-            .border(1.0, tk.outline_variant),
+            .bg(config::alpha(tk.surface_container_low, 0.97))
+            .radius(theme::SHAPE_LG),
         tag: Some(Target::PanelBody),
     });
 
@@ -948,6 +946,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             "No wallpapers in this folder",
             Rect::new(inner.x, card.y + card.h / 2, inner.w, 30),
             theme::TYPE_TITLE_MEDIUM,
+            theme::TRACK_TITLE,
             tk.on_surface_variant,
             Family::Sans,
             HAlign::Center,
@@ -973,9 +972,10 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     put_text(
         &mut items,
         app,
-        "WALLPAPERS",
+        "Wallpapers",
         Rect::new(inner.x, card.y + 26, inner.w.saturating_sub(180), 30),
         theme::TYPE_TITLE_LARGE,
+        theme::TRACK_TITLE,
         tk.on_surface,
         Family::Sans,
         HAlign::Left,
@@ -986,6 +986,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         &format!("{} / {count}", sel + 1),
         Rect::new(inner.right().saturating_sub(180), card.y + 26, 180, 30),
         theme::TYPE_LABEL_SMALL,
+        theme::TRACK_LABEL,
         tk.on_surface_variant,
         Family::Mono,
         HAlign::Right,
@@ -1002,6 +1003,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         ),
         Rect::new(inner.x, card.y + 54, inner.w.saturating_sub(360), 20),
         theme::TYPE_LABEL_SMALL,
+        theme::TRACK_LABEL,
         tk.on_surface_variant,
         Family::Mono,
         HAlign::Left,
@@ -1011,7 +1013,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         app,
         "Scroll or ← → to browse · Enter to apply · Esc to close",
         Rect::new(inner.x, card.y + 54, inner.w, 20),
-        theme::TYPE_LABEL_SMALL,
+        theme::TYPE_BODY_SMALL,
+        theme::TRACK_BODY,
         tk.on_surface_variant,
         Family::Sans,
         HAlign::Right,
@@ -1063,7 +1066,11 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         }
         // On the way in the centre card leads and outer cards follow; on the
         // way out outer cards leave first. At rest this is exactly 1.
-        let entrance = if rest { Entrance::at(raw, a) } else { Entrance::NONE };
+        let entrance = if rest {
+            Entrance::at(raw, a)
+        } else {
+            Entrance::NONE
+        };
         let opacity = look.opacity;
         if opacity * entrance.alpha <= 0.01 {
             continue;
@@ -1151,6 +1158,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         ),
         Rect::new(card.x + pad, name_y, card.w.saturating_sub(pad * 2), 22),
         theme::TYPE_TITLE_MEDIUM,
+        theme::TRACK_TITLE,
         tk.on_surface,
         Family::Sans,
         HAlign::Center,
@@ -1167,34 +1175,26 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     } else {
         "Shuffle · off"
     };
-    let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
+    let interval = format!("Interval · {} min", app.wall.minutes);
     let row = Row::new()
-        .gap(8)
-        .child(components::button(
-            if app.wall.auto {
-                Button::Tonal
-            } else {
-                Button::Text
-            },
+        .gap(theme::SPACE_SM)
+        .child(components::toggle_button(
             auto,
+            app.wall.auto,
             Target::WallAuto,
-            hov(&Target::WallAuto),
+            app.panel_feedback(&Target::WallAuto),
         ))
-        .child(components::button(
-            Button::Text,
-            &format!("Interval · {} min", app.wall.minutes),
+        .child(components::toggle_button(
+            &interval,
+            false,
             Target::WallInterval,
-            hov(&Target::WallInterval),
+            app.panel_feedback(&Target::WallInterval),
         ))
-        .child(components::button(
-            if app.wall.shuffle {
-                Button::Tonal
-            } else {
-                Button::Text
-            },
+        .child(components::toggle_button(
             shuffle,
+            app.wall.shuffle,
             Target::WallShuffle,
-            hov(&Target::WallShuffle),
+            app.panel_feedback(&Target::WallShuffle),
         ))
         .spacer()
         .child({
@@ -1203,14 +1203,12 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                     .measure(Family::Sans, text, theme::TYPE_TITLE_MEDIUM, 0.0)
                     + 32
             };
-            let buttons = label_w(auto)
-                + label_w(&format!("Interval · {} min", app.wall.minutes))
-                + label_w(shuffle)
-                + 16;
+            let buttons = label_w(auto) + label_w(&interval) + label_w(shuffle) + 16;
             let text = "Wheel or arrows move the carousel";
             let avail = card.w.saturating_sub(pad * 2 + buttons);
-            TextNode::new(fit(text, avail, theme::TYPE_LABEL_SMALL, Family::Sans, app))
-                .size(theme::TYPE_LABEL_SMALL)
+            TextNode::new(fit(text, avail, theme::TYPE_BODY_SMALL, Family::Sans, app))
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
                 .family(Family::Sans)
                 .color(tk.on_surface_variant)
         });
