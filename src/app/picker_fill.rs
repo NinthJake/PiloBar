@@ -113,6 +113,8 @@ pub struct Fill {
     grow_pending: f32,
     /// A Grow step moved the card and its frame has not been painted yet.
     await_paint: bool,
+    /// How long the current move has waited for its paint acknowledgement.
+    await_wait: f32,
 }
 
 impl Fill {
@@ -138,6 +140,7 @@ impl Fill {
             fresh_grow: false,
             grow_pending: 0.0,
             await_paint: false,
+            await_wait: 0.0,
         }
     }
 
@@ -198,6 +201,7 @@ impl Fill {
                     self.fresh_grow = true;
                     self.grow_pending = 0.0;
                     self.await_paint = false;
+                    self.await_wait = 0.0;
                 } else if self.waited > WAIT_S {
                     self.phase = Phase::Closed;
                     return Action::Abort;
@@ -209,18 +213,27 @@ impl Fill {
                     // The spring advances only when its frame can be painted:
                     // otherwise several loop ticks collapse into one skipped
                     // opening frame (the output's frame callback gates paint).
+                    // A compositor that never lets a frame through still
+                    // releases the gate after the bounded wait.
                     self.grow_pending += dt;
-                    return Action::None;
+                    if self.grow_pending < FRAME_TIMEOUT.as_secs_f32() {
+                        return Action::None;
+                    }
                 }
                 if self.await_paint && r.no_paint {
                     // The previous step's frame is still unpainted (the loop
                     // may step once more after input handling before render):
-                    // do not advance twice from one frame.
+                    // do not advance twice from one frame. A skipped paint
+                    // releases on a bounded wait so growth can never stall.
                     self.grow_pending += dt;
-                    return Action::None;
+                    self.await_wait += dt;
+                    if self.await_wait < FRAME_TIMEOUT.as_secs_f32() {
+                        return Action::None;
+                    }
                 }
                 if self.await_paint {
                     self.await_paint = false;
+                    self.await_wait = 0.0;
                 }
                 let grow_dt = if self.fresh_grow {
                     if dt > 0.0 {
@@ -244,6 +257,7 @@ impl Fill {
                 self.moved = self.grow.step(grow_dt);
                 if self.moved && self.grow.is_active() {
                     self.await_paint = true;
+                    self.await_wait = 0.0;
                 }
                 if !self.grow.is_active() {
                     // `step` changes the value on the frame the spring lands.
@@ -901,6 +915,43 @@ mod tests {
                 last = now;
             }
         }
+    }
+
+    #[test]
+    fn a_skipped_paint_cannot_stall_the_growth() {
+        let mut f = Fill::new(true);
+        assert_eq!(f.step(0.0, ready(true, false, false)), Action::None);
+        // First move marks the frame awaiting paint.
+        assert_eq!(f.step(0.02, ready(true, false, false)), Action::None);
+        let first = f.t();
+        assert!(first > 0.0);
+        assert!(f.await_paint);
+        // If the paint never lands, the bounded wait releases the gate.
+        let mut unpainted = ready(true, false, false);
+        unpainted.no_paint = true;
+        let mut elapsed = 0.0;
+        let mut released = false;
+        while elapsed < 0.2 {
+            f.step(0.02, unpainted);
+            elapsed += 0.02;
+            if f.t() > first {
+                released = true;
+                break;
+            }
+        }
+        assert!(released, "growth advanced after the paint wait timed out");
+        assert!(elapsed >= FRAME_TIMEOUT.as_secs_f32() - 0.01);
+        // The frame-callback gate has the same bounded release.
+        let mut g = Fill::new(true);
+        assert_eq!(g.step(0.0, ready(true, false, false)), Action::None);
+        let mut blocked = ready(true, false, false);
+        blocked.no_frame = true;
+        let mut waited = 0.0;
+        while waited < 0.2 && g.t() == 0.0 {
+            g.step(0.02, blocked);
+            waited += 0.02;
+        }
+        assert!(g.t() > 0.0, "no-frame gate releases after {waited}s");
     }
 
     #[test]
