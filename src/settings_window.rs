@@ -431,13 +431,12 @@ impl SettingsWindow {
         self.states.get(action)
     }
 
-    /// Change page and drive the shared page entrance, retargeting if the
-    /// previous transition is still running.
+    /// Change page and drive the shared page entrance. An active entrance
+    /// retargets from its live value; a settled one snaps in before entering.
     fn go_to_page(&mut self, page: usize) {
         let next = page.min(CATEGORIES.len() - 1);
         if next != self.category {
-            self.page_t.set(0.0);
-            Transition::Panel.drive(&mut self.page_t, 1.0, config::motion_scale());
+            start_page_entrance(&mut self.page_t, config::motion_scale());
         }
         self.category = next;
         self.ensure_nav_visible(next);
@@ -3241,6 +3240,18 @@ impl Group {
     }
 }
 
+/// Retarget the page entrance from its current opacity when still running,
+/// or snap to the start and enter when the previous page is settled.
+fn start_page_entrance(t: &mut Tween, scale: f32) {
+    if t.is_active() {
+        let live = t.value();
+        t.set(live);
+    } else {
+        t.set(0.0);
+    }
+    Transition::Panel.drive(t, 1.0, scale);
+}
+
 fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
     Rect::new(x, y, w, h)
 }
@@ -3539,6 +3550,27 @@ mod tests {
             mode_for_resolution(&mon(0, 0, 0.0).modes, 2560, 1440, 60.0).as_deref(),
             Some("2560x1440@59.95")
         );
+    }
+
+    #[test]
+    fn a_page_entrance_retargets_from_its_live_opacity() {
+        let mut t = Tween::new(1.0, config::DUR_MED);
+        start_page_entrance(&mut t, 1.0);
+        assert!(t.is_active(), "a settled page enters from zero");
+        for _ in 0..5 {
+            t.step(1.0 / 60.0);
+        }
+        let live = t.value();
+        assert!(live > 0.0 && live < 1.0, "mid entrance: {live}");
+        start_page_entrance(&mut t, 1.0);
+        assert_eq!(t.value(), live, "retarget keeps the live opacity");
+        assert!(t.is_active());
+        assert!(t.step(1.0 / 60.0));
+        assert!(t.value() > live, "and continues toward the page");
+        // Motion off still lands immediately.
+        start_page_entrance(&mut t, 0.0);
+        assert_eq!(t.value(), 1.0);
+        assert!(!t.is_active());
     }
 
     #[test]
