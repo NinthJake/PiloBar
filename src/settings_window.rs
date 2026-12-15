@@ -3562,11 +3562,19 @@ mod tests {
         }
         let live = t.value();
         assert!(live > 0.0 && live < 1.0, "mid entrance: {live}");
-        start_page_entrance(&mut t, 1.0);
-        assert_eq!(t.value(), live, "retarget keeps the live opacity");
-        assert!(t.is_active());
-        assert!(t.step(1.0 / 60.0));
-        assert!(t.value() > live, "and continues toward the page");
+        // Rapid page switches: every retarget continues from the current
+        // value instead of dropping back to zero.
+        let mut last = live;
+        for _ in 0..4 {
+            start_page_entrance(&mut t, 1.0);
+            assert_eq!(t.value(), last, "retarget keeps the live opacity");
+            assert!(t.is_active());
+            for _ in 0..3 {
+                t.step(1.0 / 60.0);
+            }
+            assert!(t.value() > last, "and continues toward the page");
+            last = t.value();
+        }
         // Motion off still lands immediately.
         start_page_entrance(&mut t, 0.0);
         assert_eq!(t.value(), 1.0);
