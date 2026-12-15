@@ -261,6 +261,168 @@ pub struct Look {
     pub pan: f32,
 }
 
+/// How much of the picker's open/close time the outer slots trail the
+/// selected card by (at |d| = 3.5). The selected card leads on the way in and
+/// lingers on the way out; the neighbours follow or leave earlier, so the
+/// stage gathers and scatters instead of moving as one flat sheet.
+pub const STAGE_STAGGER: f32 = 0.30;
+
+/// A card's share of the picker's open/close animation at `raw` (the panel
+/// tween's 0..1 value), for a card `a` slots from the selected one. At rest
+/// (`raw = 1`) every card is at 1; `raw = 0` every card is at 0. The radial
+/// delay makes the centre lead in and linger out.
+pub fn stage_progress(raw: f32, a: f32) -> f32 {
+    let raw = raw.clamp(0.0, 1.0);
+    let delay = (a.abs().min(3.5) / 3.5) * STAGE_STAGGER;
+    ((raw - delay) / (1.0 - delay)).clamp(0.0, 1.0)
+}
+
+/// The entrance/exit transform for a card `a` slots out at the panel tween's
+/// `raw`: a global scene scale `sc`, a local card scale `local` and an
+/// opacity `alpha`. Shared by `build` and the apply fill's start capture, so
+/// an Enter during the opening/reopening fade grows from exactly the card
+/// that was on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Entrance {
+    pub sc: f32,
+    pub local: f32,
+    pub alpha: f32,
+}
+
+impl Entrance {
+    pub const NONE: Self = Self {
+        sc: 1.0,
+        local: 1.0,
+        alpha: 1.0,
+    };
+
+    pub fn at(raw: f32, a: f32) -> Self {
+        let sc = 0.94 + 0.06 * raw.clamp(0.0, 1.15);
+        let lp = stage_progress(raw, a);
+        Self {
+            sc,
+            local: 0.94 + 0.06 * lp,
+            alpha: lp,
+        }
+    }
+
+    /// The combined uniform scale of the two passes.
+    pub fn scale(self) -> f32 {
+        self.sc * self.local
+    }
+}
+
+/// Scale a rect about a point the way `scene::scale_items_about` does (same
+/// rounding), so the fill's first frame can match an entrance-transformed
+/// card to the pixel.
+fn scale_rect_about(r: Rect, s: f32, ox: f32, oy: f32) -> Rect {
+    if (s - 1.0).abs() < 1e-4 {
+        return r;
+    }
+    let x = ox + (r.x as f32 - ox) * s;
+    let y = oy + (r.y as f32 - oy) * s;
+    let x1 = ox + (r.right() as f32 - ox) * s;
+    let y1 = oy + (r.bottom() as f32 - oy) * s;
+    Rect::new(
+        x.round() as u32,
+        y.round() as u32,
+        (x1 - x).round() as u32,
+        (y1 - y).round() as u32,
+    )
+}
+
+/// The soft-shadow scale for an output: larger screens get proportionally
+/// bigger shadows, tiny logical screens a smaller stack.
+fn shadow_unit(p: &Picker) -> f32 {
+    (p.base_h / 780.0).clamp(0.45, 1.6)
+}
+
+/// A card's soft shadow stack: three expanding, slightly dropped quads cut to
+/// the picker window (shapes have no clip of their own), fading with the card
+/// and stronger for the nearer cards. They sit under the frame and give the
+/// stage depth without a blur pass.
+const SHADOW_LAYERS: [(f32, f32); 3] = [(4.0, 0.10), (9.0, 0.055), (15.0, 0.03)];
+
+fn clip_to_rect(points: &[(f32, f32)], r: Rect) -> Vec<(f32, f32)> {
+    let (x0, x1) = (r.x as f32, r.right() as f32);
+    let (y0, y1) = (r.y as f32, r.bottom() as f32);
+    let mut out = points.to_vec();
+    for edge in 0..4u8 {
+        let mut next = Vec::with_capacity(out.len() + 2);
+        for (i, a) in out.iter().enumerate() {
+            let b = &out[(i + 1) % out.len()];
+            let va = match edge {
+                0 => a.0 - x0,
+                1 => x1 - a.0,
+                2 => a.1 - y0,
+                _ => y1 - a.1,
+            };
+            let vb = match edge {
+                0 => b.0 - x0,
+                1 => x1 - b.0,
+                2 => b.1 - y0,
+                _ => y1 - b.1,
+            };
+            let ina = va >= 0.0;
+            let inb = vb >= 0.0;
+            if inb {
+                if !ina {
+                    let t = va / (va - vb);
+                    next.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+                }
+                next.push(*b);
+            } else if ina {
+                let t = va / (va - vb);
+                next.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        out = next;
+        if out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_shadow(
+    items: &mut Vec<Item>,
+    window: Rect,
+    bx: f32,
+    by: f32,
+    bw: f32,
+    bh: f32,
+    sk: f32,
+    opacity: f32,
+    depth: f32,
+    unit: f32,
+) {
+    for (e, alpha) in SHADOW_LAYERS {
+        let e = e * unit;
+        let dy = e * 1.25;
+        let pts = [
+            (bx + sk - e, by - e + dy),
+            (bx + sk + bw + e, by - e + dy),
+            (bx + bw + e, by + bh + e + dy),
+            (bx - e, by + bh + e + dy),
+        ];
+        let clipped = clip_to_rect(&pts, window);
+        if clipped.len() < 3 {
+            continue;
+        }
+        items.push(Item::Shape {
+            points: Arc::new(clipped),
+            color: [
+                0,
+                0,
+                0,
+                (alpha * opacity * depth * 255.0).round().clamp(0.0, 255.0) as u8,
+            ],
+            tag: None,
+        });
+    }
+}
+
 /// The fade a card `d` slots out has: it fades with the distance from the
 /// centre and towards the window's sides (the card's own rect decides).
 fn fade_at(d: f32, bbox: Rect, card: Rect) -> f32 {
@@ -339,15 +501,38 @@ fn window(scroll: f32) -> [(isize, f32); SLOTS] {
     out
 }
 
+/// The cards to draw on the stage for `count` wallpapers at `scroll`:
+/// `(distance, picture index, window index)`. A folder of two or more pictures
+/// draws every one of the seven window copies, so a small folder's wrapped
+/// copies slide continuously across each other instead of one copy swapping
+/// sides at the midpoint. Only a single-picture folder (where seven copies
+/// would fill the stage with the same picture) keeps just the copy nearest
+/// the centre.
+fn stage_slots(count: usize, scroll: f32) -> Vec<(f32, usize, isize)> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let all: Vec<(f32, usize, isize)> = window(scroll)
+        .into_iter()
+        .map(|(index, d)| (d, index.rem_euclid(count as isize) as usize, index))
+        .collect();
+    if count > 1 {
+        return all;
+    }
+    all.into_iter()
+        .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+        .into_iter()
+        .collect()
+}
+
 /// One card's followed values. Each eases towards the target the static
 /// layout gives the card it currently shows, so a card grows into its size as
 /// it nears the centre instead of jumping between sizes when the ring rolls.
 #[derive(Clone, Copy, Debug)]
 struct Card {
     /// The picture this entry follows. The ring hands an entry to the next
-    /// picture when it rolls; the handover starts from the new picture's own
-    /// static look (the pan's sign is the one thing that differs between the
-    /// two ends of the stage).
+    /// picture when it rolls; the entry keeps its current look and velocity
+    /// and retargets its springs (the pan's sign crosses while off-stage).
     index: isize,
     w: Anim,
     h: Anim,
@@ -405,7 +590,7 @@ impl Card {
 /// entry never changes hands while its card is visible. When the ring rolls,
 /// the picture leaving at `-3` and the one arriving at `+3` share a residue
 /// (both at |d| = 3.5, where the look is the same apart from the pan's sign),
-/// and the entry takes the arriving picture's own look.
+/// and the entry keeps its look and velocity while the springs retarget.
 ///
 /// A fixed array, stepped in place: no per-frame allocation.
 #[derive(Clone, Copy, Debug)]
@@ -431,6 +616,41 @@ impl Carousel {
         self.cards[Self::entry(index)].look()
     }
 
+    /// The copy of picture `picture` (modulo `count`) that is currently one
+    /// of the seven cards on the stage, with the look it has been followed
+    /// to, if its entry has not been handed over to another picture. The
+    /// apply fill starts from this exact card.
+    pub fn live_on_stage(
+        &self,
+        picture: isize,
+        count: usize,
+        scroll: f32,
+        preferred: isize,
+    ) -> Option<(isize, Look)> {
+        if count == 0 {
+            return None;
+        }
+        let mut best: Option<(f32, isize, Look)> = None;
+        for (index, d) in window(scroll) {
+            if index.rem_euclid(count as isize) != picture.rem_euclid(count as isize) {
+                continue;
+            }
+            let c = &self.cards[Self::entry(index)];
+            if c.index != index {
+                continue;
+            }
+            // A click identifies a particular wrapped copy. Enter targets
+            // the destination slot; fall back to the nearest copy if absent.
+            if index == preferred {
+                return Some((index, c.look()));
+            }
+            if best.is_none_or(|(ad, _, _)| d.abs() < ad) {
+                best = Some((d.abs(), index, c.look()));
+            }
+        }
+        best.map(|(_, index, look)| (index, look))
+    }
+
     /// Snap every card to the static layout at `scroll`: the picker opened
     /// and must show the unchanged look on its first frame.
     pub fn snap(&mut self, p: &Picker, scroll: f32) {
@@ -452,9 +672,18 @@ impl Carousel {
             let c = &mut self.cards[Self::entry(index)];
             let before = c.look();
             if c.index != index {
-                // The ring rolled and this entry now follows another
-                // picture: start it from that picture's own look.
-                c.place(index, static_look(p, d));
+                // The ring rolled: this entry hands over from the picture
+                // leaving at one edge (|d| = 3.5) to the one arriving at the
+                // other. Both ends have the same size and fade; keeping the
+                // current look and velocity and retargeting the springs lets
+                // the pan sign cross while the card is still off-stage instead
+                // of snapping the entry's values. A fresh entry (or any jump
+                // that is not a one-slot ring roll) is placed outright.
+                if c.index != isize::MIN && (c.index - index).abs() == SLOTS as isize {
+                    c.index = index;
+                } else {
+                    c.place(index, static_look(p, d));
+                }
             }
             if motion {
                 c.w.to(w as f32);
@@ -520,6 +749,19 @@ pub struct Fill {
     /// The cover zoom: the card's [`CARD_ZOOM`] settles to the exact cover,
     /// so the last frame is the wallpaper layer's own picture to the pixel.
     pub zoom: f32,
+    /// The parallax pan the card had when Enter was pressed, easing to 0
+    /// (the layer's own unshifted cover) by the end.
+    pub pan: f32,
+    /// The card's opacity when Enter was pressed, rising to fully opaque as it
+    /// becomes the wallpaper.
+    pub opacity: f32,
+    /// The frame's border width at the start (the card's own 6 px for the
+    /// selected one, 4 px for a neighbour, scaled by the entrance transform).
+    pub border: f32,
+    /// The soft-shadow strength of the card this fill grew from.
+    pub depth: f32,
+    /// The soft-shadow scale (already multiplied by the entrance transform).
+    pub shadow_unit: f32,
     /// 1 at the start, 0 after the first third: the card panel, its frame,
     /// the header and footer, the name and the other cards.
     pub chrome: f32,
@@ -527,22 +769,130 @@ pub struct Fill {
     pub scrim: f32,
 }
 
-/// The pure grow: `t` 0..1 from the selected card's static look to the whole
-/// output. The rect keeps the picture's cover mapping at every step (no
-/// stretch, no letterbox); only the zoom eases to the exact cover, so the
-/// fill can be handed to the wallpaper layer without a seam.
-pub fn fill_at(p: &Picker, t: f32) -> Fill {
-    let t = t.clamp(0.0, 1.0);
+/// Where the chosen card actually is on screen when Enter is pressed: its
+/// box, slant, pan, opacity, frame width and shadow at that instant,
+/// including the picker's entrance scale/fade when it is still opening.
+/// Capturing this instead of assuming the settled centre card is what makes
+/// an apply mid-motion or mid-entrance start without a jump.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillStart {
+    pub rect: Rect,
+    pub skew: f32,
+    pub pan: f32,
+    pub opacity: f32,
+    pub border: f32,
+    pub depth: f32,
+    pub shadow_unit: f32,
+}
+
+/// Transform a card's box into its rendered geometry under `entrance`,
+/// matching `build`'s two `scale_items_about` passes (including their
+/// rounding) and scaling the slant, frame border and shadow with it.
+#[allow(clippy::too_many_arguments)]
+fn entered_start(
+    p: &Picker,
+    bbox: Rect,
+    skew: f32,
+    pan: f32,
+    opacity: f32,
+    a: f32,
+    raw: f32,
+) -> FillStart {
+    let e = Entrance::at(raw, a);
+    let ox = p.card.x as f32 + p.card.w as f32 / 2.0;
+    let oy = p.card.y as f32 + p.card.h as f32 / 2.0;
+    let cx = bbox.x as f32 + bbox.w as f32 / 2.0;
+    let cy = bbox.y as f32 + bbox.h as f32 / 2.0;
+    let rect = scale_rect_about(scale_rect_about(bbox, e.sc, ox, oy), e.local, cx, cy);
+    let total = e.scale();
+    FillStart {
+        rect,
+        skew: skew * total,
+        pan,
+        opacity: opacity.clamp(0.0, 1.0) * e.alpha,
+        border: (if a < 0.5 { 6.0 } else { 4.0 }) * total,
+        depth: (1.0 - 0.16 * a).clamp(0.35, 1.0),
+        shadow_unit: shadow_unit(p) * total,
+    }
+}
+
+/// The start of a fill for picture `index` when the camera is at `scroll`
+/// and `live` is the look the stage followed that card to, with no entrance
+/// transform (the picker is fully open). A card that is not on the stage (or
+/// would be clipped at the window edge) falls back to the settled centre
+/// card, which is what the picker shows when it is at rest on the selection.
+pub fn fill_start(p: &Picker, index: isize, scroll: f32, live: Option<Look>) -> FillStart {
+    fill_start_entered(p, index, scroll, live, 1.0)
+}
+
+/// The same, for a picker whose entrance/exit tween is at `raw` (0..1):
+/// the fill starts from the card as it is actually drawn at that moment.
+pub fn fill_start_entered(
+    p: &Picker,
+    index: isize,
+    scroll: f32,
+    live: Option<Look>,
+    raw: f32,
+) -> FillStart {
+    if let Some(look) = live {
+        let d = index as f32 - scroll;
+        let a = d.abs();
+        let box_ = card_box(p, d, look.w, look.h);
+        if box_.x >= 0 && box_.y >= 0 {
+            let bbox = box_.rect();
+            if bbox.x >= p.card.x
+                && bbox.y >= p.card.y
+                && bbox.right() <= p.card.right()
+                && bbox.bottom() <= p.card.bottom()
+            {
+                return entered_start(
+                    p,
+                    bbox,
+                    box_.skew.max(0) as f32,
+                    look.pan,
+                    look.opacity,
+                    a,
+                    raw,
+                );
+            }
+        }
+    }
     let (h, w, skew) = p.size_at(0.0);
-    let from = card_box(p, 0.0, w as f32, h as f32).rect();
+    entered_start(
+        p,
+        card_box(p, 0.0, w as f32, h as f32).rect(),
+        skew.max(0) as f32,
+        0.0,
+        1.0,
+        0.0,
+        raw,
+    )
+}
+
+/// The pure grow from a captured start to the whole output. The rect keeps
+/// the picture's cover mapping at every step (no stretch, no letterbox); the
+/// skew, pan and zoom ease to the layer's exact cover, so the last frame is
+/// the wallpaper layer's own picture to the pixel.
+pub fn fill_between(p: &Picker, start: FillStart, t: f32) -> Fill {
+    let t = t.clamp(0.0, 1.0);
     let to = Rect::new(0, 0, p.sw, p.sh);
     Fill {
-        rect: lerp_rect(from, to, t),
-        skew: skew.max(0) as f32 * (1.0 - t),
+        rect: lerp_rect(start.rect, to, t),
+        skew: start.skew * (1.0 - t),
         zoom: CARD_ZOOM + (1.0 - CARD_ZOOM) * t,
+        pan: start.pan * (1.0 - t),
+        opacity: start.opacity + (1.0 - start.opacity) * t,
+        border: start.border,
+        depth: start.depth,
+        shadow_unit: start.shadow_unit,
         chrome: (1.0 - t * 3.0).clamp(0.0, 1.0),
         scrim: 1.0 - t,
     }
+}
+
+/// The pure grow from the settled selected card: `t` 0..1.
+pub fn fill_at(p: &Picker, t: f32) -> Fill {
+    fill_between(p, fill_start(p, 0, 0.0, None), t)
 }
 
 fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
@@ -560,14 +910,26 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let inner = p.inner;
     // The fill (T30) only ever runs on the picker's own output.
     let fill = app.picker_fill.as_ref().filter(|f| f.out == out_idx);
-    let geom = fill.map(|f| fill_at(&p, f.seq.t()));
+    let geom = fill.map(|f| fill_between(&p, f.start, f.seq.t()));
+    // The picker's open/exit transform: the chrome scales about the card, the
+    // cards are staggered by their distance from the selection, and the scrim
+    // only fades (never shrinks, which would leave an unpainted border). It
+    // keeps applying while a fill runs, so an apply during the opening (or a
+    // reopen) fade never snaps the surrounding cards or chrome; the fill's
+    // own start already carries the chosen card's entrance transform.
+    let rest = config::motion_on();
+    let raw = app.panel_t.value();
+    let t = raw.clamp(0.0, 1.0);
+    let sc = 0.94 + 0.06 * raw.clamp(0.0, 1.15);
 
     let mut items: Vec<Item> = Vec::new();
     // Full-bleed scrim under the picker: the real wallpaper layer is behind
     // the output, so the picker only dims it — the card stays the brightest
     // thing on screen, and the desktop's detail is no longer legible. It is
     // also the click-outside backdrop that closes the picker.
-    items.push(scrim(sw, sh, tk.scrim, geom.map_or(1.0, |f| f.scrim)));
+    let scrim_share = geom.map_or(1.0, |f| f.scrim) * if rest { t } else { 1.0 };
+    items.push(scrim(sw, sh, tk.scrim, scrim_share));
+    let chrome_from = items.len();
     // The large window.
     items.push(Item::Rect {
         rect: card,
@@ -654,29 +1016,26 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         Family::Sans,
         HAlign::Right,
     );
+    let chrome_end = items.len();
 
     // ---------------------------------------------------------- carousel --
     let scroll = app.wall_scroll.value();
     let motion = config::motion_on();
+    let shadow_unit = shadow_unit(&p);
     // Tall, slim, slightly slanted panels: the wallpaper fills the height
     // and the mask cuts its sides.
-    let mut slots: Vec<(f32, usize, isize)> = Vec::new();
-    for (index, d) in window(scroll) {
-        let i = index.rem_euclid(count as isize) as usize;
-        if slots.iter().any(|(_, si, _)| *si == i) {
-            continue;
-        }
-        slots.push((d, i, index));
-    }
+    let mut slots = stage_slots(count, scroll);
     // Far cards first; the selected one lands on top.
     slots.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
 
     for (d, i, index) in slots {
-        // The fill draws the selected card itself, last and full-size.
-        if fill.is_some() && index == scroll.round() as isize {
+        // The fill draws the chosen card itself, last and full-size; other
+        // copies of the same picture (a small folder wraps them) stay and
+        // fade with the chrome.
+        if fill.is_some_and(|fl| fl.window_index == Some(index)) {
             continue;
         }
-        let Some(px) = app.wall_thumbs.get(&app.model.wallpapers[i]) else {
+        let Some(px) = app.wall_thumbs.get(&app.model.wallpapers[i]).cloned() else {
             continue;
         };
         let a = d.abs();
@@ -702,8 +1061,11 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         {
             continue;
         }
+        // On the way in the centre card leads and outer cards follow; on the
+        // way out outer cards leave first. At rest this is exactly 1.
+        let entrance = if rest { Entrance::at(raw, a) } else { Entrance::NONE };
         let opacity = look.opacity;
-        if opacity <= 0.01 {
+        if opacity * entrance.alpha <= 0.01 {
             continue;
         }
         let border = if a < 0.5 { 6.0 } else { 4.0 };
@@ -714,7 +1076,21 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         let (bx, by) = (bbox.x as f32, bbox.y as f32);
         let (bw, bh) = (box_.pic_w() as f32, bbox.h as f32);
         let (sk, b) = (box_.skew as f32, border);
-        items.push(Item::Shape {
+        let mut ci: Vec<Item> = Vec::new();
+        let depth = (1.0 - 0.16 * a).clamp(0.35, 1.0);
+        push_shadow(
+            &mut ci,
+            card,
+            bx,
+            by,
+            bw,
+            bh,
+            sk,
+            opacity,
+            depth,
+            shadow_unit,
+        );
+        ci.push(Item::Shape {
             points: Arc::new(vec![
                 (bx - b, by + bh + b),
                 (bx + bw + b, by + bh + b),
@@ -725,10 +1101,10 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             tag: None,
         });
         let clip = Rect::intersect(bbox, card);
-        items.push(Item::Image {
+        ci.push(Item::Image {
             rect: bbox,
             radius: 0.0,
-            src: px.clone(),
+            src: px,
             clip: Some(clip),
             pan: look.pan,
             skew: sk,
@@ -736,14 +1112,26 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             opacity,
             tag: None,
         });
-        // Invisible hit target over the visible part; the centre wins last.
-        items.push(Item::Rect {
-            rect: clip,
-            style: scene::Style::default(),
-            tag: Some(Target::WallPick(i)),
-        });
+        if rest {
+            let ox = card.x as f32 + card.w as f32 / 2.0;
+            let oy = card.y as f32 + card.h as f32 / 2.0;
+            scene::scale_items_about(&mut ci, entrance.sc, ox, oy);
+            let cx = bbox.x as f32 + bbox.w as f32 / 2.0;
+            let cy = bbox.y as f32 + bbox.h as f32 / 2.0;
+            scene::scale_items_about(&mut ci, entrance.local, cx, cy);
+            if entrance.alpha < 1.0 {
+                scene::fade_items(&mut ci, entrance.alpha);
+            }
+        }
+        // Use the image itself after both entrance transforms, so its hit
+        // mask has the same rounded bounds and scaled slant as the pixels.
+        if let Some(Item::Image { tag, skew, .. }) = ci.last_mut() {
+            *tag = Some(Target::WallPick(i, index, skew.to_bits()));
+        }
+        items.extend(ci);
     }
 
+    let tail_from = items.len();
     let name = app
         .model
         .wallpapers
@@ -833,6 +1221,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         Rect::new(card.x + pad, footer_y, card.w.saturating_sub(pad * 2), 40),
         &app.fonts,
     ));
+    let tail_end = items.len();
 
     // -------------------------------------------------------------- fill --
     // The chosen picture grows out of its card to the whole output: the card
@@ -853,7 +1242,25 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
             // The frame hugs the picture, not the skew's overhang.
             let bw = f.rect.w as f32 - f.skew;
             let bh = f.rect.h as f32;
-            let b = 6.0;
+            let b = f.border;
+            // The chosen card's own shadow continues under the growing
+            // picture and fades out with the rest of the chrome, so the first
+            // fill frame is the card exactly as it was (shadow included).
+            let shadow_opacity = f.opacity * f.chrome;
+            if shadow_opacity > 0.005 {
+                push_shadow(
+                    &mut items,
+                    card,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    f.skew,
+                    shadow_opacity,
+                    f.depth,
+                    f.shadow_unit,
+                );
+            }
             items.push(Item::Shape {
                 points: Arc::new(vec![
                     (bx - b, by + bh + b),
@@ -861,7 +1268,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                     (bx + f.skew + bw + b, by - b),
                     (bx + f.skew - b, by - b),
                 ]),
-                color: config::alpha(tk.on_surface, f.chrome * 235.0 / 255.0),
+                color: config::alpha(tk.on_surface, f.chrome * f.opacity * 235.0 / 255.0),
                 tag: None,
             });
             items.push(Item::Image {
@@ -871,27 +1278,27 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                 // A clip keeps the picture on the cover path, where the zoom
                 // is honoured; the rect is its own clip, so it masks nothing.
                 clip: Some(f.rect),
-                pan: 0.0,
+                pan: f.pan,
                 skew: f.skew,
                 zoom: f.zoom,
-                opacity: 1.0,
+                opacity: f.opacity,
                 tag: None,
             });
         }
     }
 
-    // Open animation (the panel tween also fades the pictures via opacity).
-    if config::motion_on() && fill.is_none() {
-        let raw = app.panel_t.value();
-        let t = raw.clamp(0.0, 1.0);
-        let sc = 0.94 + 0.06 * raw.clamp(0.0, 1.15);
-        scene::scale_items_about(
-            &mut items,
-            sc,
-            card.x as f32 + card.w as f32 / 2.0,
-            card.y as f32 + card.h as f32 / 2.0,
-        );
-        scene::fade_items(&mut items, t);
+    // The coordinated entrance/exit: the card panel, header, name and footer
+    // scale/fade together while the carousel cards already took their radial
+    // stagger above. The scrim only faded in place.
+    if rest {
+        let ox = card.x as f32 + card.w as f32 / 2.0;
+        let oy = card.y as f32 + card.h as f32 / 2.0;
+        for (a, b) in [(chrome_from, chrome_end), (tail_from, tail_end)] {
+            if a < b {
+                scene::scale_items_about(&mut items[a..b], sc, ox, oy);
+                scene::fade_items(&mut items[a..b], t);
+            }
+        }
     }
 
     let mut hits: Vec<Hit> = Vec::new();
@@ -1201,21 +1608,284 @@ mod tests {
     }
 
     #[test]
-    fn a_card_entering_the_stage_starts_from_its_own_look() {
+    fn a_card_entering_the_stage_takes_over_without_a_jump() {
         let p = layout(2560, 1440);
         let mut c = Carousel::default();
         c.snap(&p, 0.0);
-        // The ring rolls at scroll 0.5: the picture leaving at -3 and the one
-        // arriving at +4 share an entry (both at |d| = 3.5).
-        let scroll = 0.51;
-        c.advance(&p, scroll, 1.0 / 60.0, true);
-        let entering = c.look(4);
+        // Just before the ring rolls at scroll 0.5, the picture leaving at -3
+        // and the one arriving at +4 share the entry at residue 4 (both at
+        // |d| = 3.5).
+        for _ in 0..2 {
+            c.advance(&p, 0.499, 1.0 / 60.0, true);
+        }
+        let before = c.look(-3);
+        assert!(before.pan < -0.9, "the leaver pans left: {}", before.pan);
+        // Roll one frame across the boundary. The entry changes hands
+        // without snapping its values: the pan crosses over through the
+        // spring while the card is still off-stage.
+        c.advance(&p, 0.501, 1.0 / 60.0, true);
+        let after = c.look(4);
         assert!(
-            entering.pan > 0.9,
-            "the arriving card pans its own way, not the leaver's: {}",
-            entering.pan
+            (after.pan - before.pan).abs() < 0.1,
+            "the handover jumps the pan: {} -> {}",
+            before.pan,
+            after.pan
         );
-        assert_is_the_old_look(&p, &c, 4.0 - scroll, 4);
+        assert!(
+            (after.w - before.w).abs() < 1.0 && (after.h - before.h).abs() < 1.0,
+            "the handover jumps the size: {:?} -> {:?}",
+            before,
+            after
+        );
+        // Held at that scroll, the spring finishes retargeting to the
+        // arriving picture's own look (pan positive, at the static layout).
+        for _ in 0..120 {
+            c.advance(&p, 0.501, 1.0 / 60.0, true);
+        }
+        assert_is_the_old_look(&p, &c, 4.0 - 0.501, 4);
+        assert!(!c.is_active(), "the arriving card settles");
+    }
+
+    #[test]
+    fn a_reversal_mid_flight_retargets_without_a_jump_and_settles() {
+        let mut cam = camera();
+        cam.to(2.0);
+        for _ in 0..8 {
+            cam.step(1.0 / 60.0);
+        }
+        let value = cam.value();
+        let speed = cam.velocity();
+        assert!(
+            value > 0.1 && speed > 1.0,
+            "it is under way: {value} @ {speed}"
+        );
+        // Reverse before the first step settles: the retarget keeps both the
+        // position and the carried speed, so the next frames ease back
+        // instead of teleporting or stopping dead.
+        cam.to(-1.0);
+        assert_eq!(cam.value(), value);
+        assert_eq!(cam.velocity(), speed);
+        let mut last = value;
+        let mut frames = 0;
+        while cam.is_active() && frames < 600 {
+            cam.step(1.0 / 60.0);
+            assert!(
+                (cam.value() - last).abs() < 0.5,
+                "a frame jumps {} slots after {}",
+                (cam.value() - last).abs(),
+                last
+            );
+            last = cam.value();
+            frames += 1;
+        }
+        assert!(!cam.is_active(), "the reversed run settles");
+        assert_eq!(cam.value(), -1.0, "on the new target");
+    }
+
+    #[test]
+    fn the_entrance_stagger_leads_from_the_centre_and_ends_at_one() {
+        for a in [0.0, 0.5, 1.0, 2.0, 3.5] {
+            assert_eq!(stage_progress(0.0, a), 0.0);
+            assert_eq!(stage_progress(1.0, a), 1.0);
+            assert_eq!(stage_progress(2.0, a), 1.0, "overshoot is clamped");
+        }
+        let mid = 0.5;
+        let centre = stage_progress(mid, 0.0);
+        assert_eq!(centre, mid);
+        let mut prev = centre;
+        for a in [0.0, 0.5, 1.0, 2.0, 3.5] {
+            let p = stage_progress(mid, a);
+            assert!(p <= prev + 1e-6, "outer cards trail the centre");
+            prev = p;
+        }
+        assert!(
+            stage_progress(mid, 3.5) < mid - 0.1,
+            "the far slots visibly lag at half way"
+        );
+        // Played backwards (the close fade), the same delay makes outer
+        // cards reach zero first while the selected card lingers.
+        assert!(stage_progress(0.2, 3.5) < stage_progress(0.2, 0.0));
+    }
+
+    #[test]
+    fn a_small_folder_slides_every_wrapped_copy_across_the_midpoints() {
+        // Two or more pictures draw all seven window copies, so a wrapped
+        // copy never swaps sides or disappears at an equal-distance midpoint;
+        // every surviving window index moves by exactly the scroll step.
+        for count in 2usize..=SLOTS {
+            let n = 400;
+            let from = -1.5f32;
+            let step = 3.0 / n as f32;
+            let mut prev = stage_slots(count, from);
+            assert_eq!(prev.len(), SLOTS);
+            for k in 1..=n {
+                let scroll = from + k as f32 * step;
+                let cur = stage_slots(count, scroll);
+                assert_eq!(cur.len(), SLOTS, "count {count} at {scroll}");
+                for (d, _, index) in &cur {
+                    if let Some((pd, _, _)) = prev.iter().find(|(_, _, pi)| pi == index) {
+                        assert!(
+                            (d - pd).abs() <= step + 1e-4,
+                            "count {count}: window index {index} jumped {pd} -> {d} at scroll {scroll}"
+                        );
+                    }
+                }
+                // Every picture stays represented on the stage as well.
+                for i in 0..count.min(SLOTS) {
+                    assert!(
+                        cur.iter().any(|(_, si, _)| *si == i),
+                        "count {count}: picture {i} vanished at scroll {scroll}"
+                    );
+                }
+                prev = cur;
+            }
+        }
+        // A single picture has only one card, at the centre.
+        let one = stage_slots(1, 0.0);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].1, 0);
+        assert_eq!(one[0].0, 0.0);
+    }
+
+    #[test]
+    fn clip_to_rect_keeps_a_quad_inside_the_window() {
+        let window = Rect::new(0, 0, 100, 100);
+        let outside = [(0.0, 0.0), (105.0, 0.0), (105.0, 100.0), (0.0, 100.0)];
+        let clipped = clip_to_rect(&outside, window);
+        assert!(clipped.len() >= 3);
+        for (x, y) in &clipped {
+            assert!((0.0..=100.0).contains(x) && (0.0..=100.0).contains(y));
+            assert!(*x <= 100.0 && *y <= 100.0, "vertex ({x},{y}) escaped");
+        }
+        // A quad passing through the left edge keeps only its inside part.
+        let crossing = [(-15.0, 10.0), (105.0, 10.0), (105.0, 90.0), (-15.0, 90.0)];
+        let clipped = clip_to_rect(&crossing, window);
+        assert_eq!(clipped.len(), 4);
+        for (x, y) in &clipped {
+            assert!((0.0..=100.0).contains(x) && (0.0..=100.0).contains(y));
+        }
+        assert!(clipped.iter().any(|(x, _)| (*x - 0.0).abs() < 1e-4));
+        assert!(clipped.iter().any(|(x, _)| (*x - 100.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn an_entrance_time_fill_starts_from_the_scaled_faded_card() {
+        let p = layout(2560, 1440);
+        let d = 0.3f32;
+        let scroll = 3.7f32;
+        let index = 4isize;
+        let live = static_look(&p, d);
+        let raw = 0.5f32;
+        let start = fill_start_entered(&p, index, scroll, Some(live), raw);
+        let e = Entrance::at(raw, d.abs());
+        assert!(e.scale() < 1.0 && e.alpha < 1.0, "mid-entrance");
+        let box_ = card_box(&p, d, live.w, live.h);
+        let total = e.scale();
+        assert!(
+            (start.skew - box_.skew as f32 * total).abs() < 1e-4,
+            "the slant scales with the card"
+        );
+        assert!(
+            (start.opacity - live.opacity * e.alpha).abs() < 1e-4,
+            "the start opacity carries the entrance fade"
+        );
+        assert!(
+            (start.border - 6.0 * total).abs() < 1e-4,
+            "the selected frame border scales with the card"
+        );
+        assert!(
+            (start.shadow_unit - shadow_unit(&p) * total).abs() < 1e-4,
+            "the shadow scales with the card"
+        );
+        // A neighbour's 4 px frame is kept too.
+        let far_d = 0.6f32;
+        let far = static_look(&p, far_d);
+        let start_far = fill_start_entered(&p, 4, 3.4, Some(far), raw);
+        let far_total = Entrance::at(raw, far_d).scale();
+        assert!((start_far.border - 4.0 * far_total).abs() < 1e-4);
+        // At rest the fill start is the unscaled card.
+        let settled = fill_start_entered(&p, index, scroll, Some(live), 1.0);
+        let start_rest = fill_start(&p, index, scroll, Some(live));
+        assert_eq!(settled, start_rest);
+        assert!((settled.opacity - live.opacity).abs() < 1e-5);
+        assert!((settled.border - 6.0).abs() < 1e-4);
+        assert!((settled.skew - box_.skew.max(0) as f32).abs() < 1e-3);
+        let f0 = fill_between(&p, start, 0.0);
+        assert_eq!(f0.rect, start.rect);
+        assert_eq!(f0.skew, start.skew);
+        assert_eq!(f0.opacity, start.opacity);
+        assert_eq!(f0.border, start.border);
+        assert_eq!(f0.shadow_unit, start.shadow_unit);
+    }
+
+    #[test]
+    fn a_wrapped_selection_finds_its_live_copy_on_the_stage() {
+        let p = layout(2560, 1440);
+        let mut c = Carousel::default();
+        c.snap(&p, -1.0);
+        let (index, look) = c
+            .live_on_stage(2, 3, -1.0, -1)
+            .expect("picture 2 is the copy at index -1");
+        assert_eq!(index, -1);
+        let want = static_look(&p, 0.0);
+        assert_eq!(look.w, want.w);
+        assert_eq!(look.h, want.h);
+        // Its own copy, not some other picture's entry.
+        assert_eq!(c.live_on_stage(0, 3, -1.0, 9).map(|(i, _)| i), Some(0));
+        // Both neighbours are the same picture; a click on the right
+        // must grow that copy, even while the left one is closer.
+        c.snap(&p, -0.2);
+        for side in [-1, 1] {
+            assert_eq!(c.live_on_stage(1, 2, -0.2, side).unwrap().0, side);
+        }
+    }
+
+    #[test]
+    fn a_mid_motion_fill_starts_from_the_live_card_and_ends_on_the_output() {
+        let p = layout(2560, 1440);
+        let d = 0.45f32;
+        let scroll = 3.55f32;
+        let index = 4isize;
+        let live = static_look(&p, d);
+        let start = fill_start(&p, index, scroll, Some(live));
+        let box_ = card_box(&p, d, live.w, live.h);
+        assert_eq!(
+            start.rect,
+            box_.rect(),
+            "the first frame is the live card's box"
+        );
+        assert_eq!(start.skew, box_.skew.max(0) as f32);
+        assert_eq!(start.pan, live.pan);
+        assert_eq!(start.opacity, live.opacity);
+        let f0 = fill_between(&p, start, 0.0);
+        assert_eq!(f0.rect, start.rect);
+        assert_eq!(f0.skew, start.skew);
+        assert_eq!(f0.pan, start.pan);
+        assert_eq!(f0.opacity, start.opacity);
+        assert_eq!(f0.zoom, CARD_ZOOM);
+        assert_eq!((f0.chrome, f0.scrim), (1.0, 1.0));
+        let half = fill_between(&p, start, 0.5);
+        assert!(half.rect.x < start.rect.x && half.rect.y < start.rect.y);
+        assert!(half.rect.right() > start.rect.right());
+        assert!(half.pan.abs() < start.pan.abs());
+        let end = fill_between(&p, start, 1.0);
+        assert_eq!(end.rect, Rect::new(0, 0, p.sw, p.sh));
+        assert_eq!(
+            (end.skew, end.pan, end.zoom, end.opacity),
+            (0.0, 0.0, 1.0, 1.0)
+        );
+        assert_eq!((end.chrome, end.scrim), (0.0, 0.0));
+        // A card that is not on the stage (or would be clipped at the window
+        // edge) falls back to the settled centre card.
+        let settled = fill_start(&p, 0, 0.0, None);
+        assert_eq!(fill_start(&p, 4, 0.0, None), settled);
+        assert_eq!(fill_start(&p, index, scroll, None), settled);
+        let off_edge = static_look(&p, 3.4);
+        assert_eq!(
+            fill_start(&p, 3, 3.0 - 3.4, Some(off_edge)),
+            settled,
+            "a clipped live card falls back instead of popping at the edge"
+        );
     }
 
     #[test]

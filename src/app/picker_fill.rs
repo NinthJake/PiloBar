@@ -221,10 +221,17 @@ impl Fill {
     }
 }
 
-/// The app's fill: which output and picture, and the phase machine.
+/// The app's fill: which output and picture, where the chosen card was when
+/// the apply started, and the phase machine.
 pub struct PickerFill {
     pub out: usize,
     pub path: PathBuf,
+    /// The exact window copy the fill draws; the carousel skips only this
+    /// index, so other wrapped copies of the same picture stay and fade.
+    pub window_index: Option<isize>,
+    /// The card's on-screen geometry at the instant of the apply, so a
+    /// mid-motion or mid-entrance apply grows from where the card actually is.
+    pub start: crate::panels::wallpaper::FillStart,
     pub seq: Fill,
 }
 
@@ -252,7 +259,7 @@ fn picker_card(wallpapers: &[PathBuf], path: &Path) -> Option<usize> {
 impl AppState {
     /// Enter (or `pilo wallpaper next|set`) on the picker: the change is
     /// already committed to the layer, so the card can grow into it.
-    pub fn start_picker_fill(&mut self, out: usize, path: PathBuf) {
+    pub fn start_picker_fill(&mut self, out: usize, path: PathBuf, preferred: isize) {
         if !may_start(
             self.picker_fill.is_some(),
             self.model.panel,
@@ -269,29 +276,59 @@ impl AppState {
             return;
         }
         // The grow starts from the card the user sees: the picture must be one
-        // of the picker's, and the carousel settles on it at rest so the first
-        // fill frame is that card.
+        // of the picker's, and the first fill frame is that card in the place,
+        // size, pan and opacity it has right now — even if the carousel is
+        // still travelling to it when Enter is pressed.
         let Some(sel) = picker_card(&self.model.wallpapers, &path) else {
             return;
         };
-        self.model.wall_sel = sel;
-        self.wall_scroll.set(sel as f32);
+        let motion = config::motion_on();
         let (sw, sh) = self
             .outs
             .get(out)
             .map(|o| (o.screen_w, o.screen_h))
             .unwrap_or((0, 0));
-        self.wall_cards.snap(
-            &crate::panels::wallpaper::layout(sw, sh),
-            self.wall_scroll.value(),
-        );
-        // The panel is fully open for the whole sequence; no open tween may
-        // scale the growing card.
-        self.panel_t.set(1.0);
-        let motion = config::motion_on();
+        let picker = crate::panels::wallpaper::layout(sw, sh);
+        let scroll = self.wall_scroll.value();
+        let live = motion
+            .then(|| {
+                self.wall_cards
+                    .live_on_stage(sel as isize, self.model.wallpapers.len(), scroll, preferred)
+            })
+            .flatten();
+        // The picker may still be opening (or reopening): capture the card as
+        // it is drawn at this panel-tween value, so the first fill frame is
+        // that card including its scale, fade, border and shadow.
+        let raw = if motion { self.panel_t.value() } else { 1.0 };
+        let (window_index, start) = match live {
+            Some((index, look)) => (
+                Some(index),
+                crate::panels::wallpaper::fill_start_entered(
+                    &picker, index, scroll, Some(look), raw,
+                ),
+            ),
+            None => (
+                None,
+                crate::panels::wallpaper::fill_start_entered(
+                    &picker,
+                    sel as isize,
+                    scroll,
+                    None,
+                    raw,
+                ),
+            ),
+        };
+        self.model.wall_sel = sel;
+        // Freeze the camera where it was when Enter was pressed (not snapped
+        // to the slot): the other cards stay exactly where they were and fade
+        // out behind the growing card instead of jumping. The panel tween is
+        // frozen too (see `step`), keeping the surround exactly as captured.
+        self.wall_scroll.set(scroll);
         self.picker_fill = Some(PickerFill {
             out,
             path,
+            window_index,
+            start,
             seq: Fill::new(motion),
         });
         self.dirty_all();
