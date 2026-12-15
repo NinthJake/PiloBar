@@ -902,7 +902,7 @@ impl AppState {
         self.step_wallpaper_anim(dt);
         // The picker's apply sequence (T30) rides the same clock: it reads the
         // wallpaper layer's state, so it steps after the fades.
-        self.step_picker_fill(dt);
+        let filling = self.step_picker_fill(dt);
         if let Some(w) = self.settings_win.as_mut() {
             w.step(dt);
         }
@@ -959,7 +959,8 @@ impl AppState {
         // only repaints while one of them is still catching up. Only the
         // picker reads those looks, so with it closed they are left alone (and
         // snapped again when it opens) instead of keeping the loop awake.
-        if self.model.panel == Some(Panel::Wallpaper) {
+        // During apply the neighbours stay in their captured poses.
+        if !filling && self.model.panel == Some(Panel::Wallpaper) {
             let (sw, sh) = self
                 .outs
                 .get(self.model.panel_out)
@@ -994,7 +995,9 @@ impl AppState {
                 out.bar.change = Change::Full;
             }
         }
-        if self.panel_t.is_active() {
+        // A frozen entrance still reports active. Only the fill itself
+        // damages its output while it grows, never while waiting for decode.
+        if !filling && self.panel_t.is_active() {
             let dash = self.model.panel == Some(Panel::Dashboard);
             for out in &mut self.outs {
                 if dash {
