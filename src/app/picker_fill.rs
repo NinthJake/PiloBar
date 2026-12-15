@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity;
 
+use crate::app::surface::FRAME_TIMEOUT;
 use crate::app::AppState;
 use crate::config;
 use crate::model::{IconPx, Panel};
@@ -70,12 +71,30 @@ pub struct Ready {
     pub superseded: bool,
     /// Motion is on. Off, the whole sequence is one frame.
     pub motion: bool,
+    /// The picker's overlay cannot present a frame this loop (its frame
+    /// callback is still pending, or it has no Configure yet). The grow
+    /// accumulates elapsed time but is only advanced on a loop that paints.
+    pub no_frame: bool,
+    /// No overlay frame has been committed since the previous step. A Grow
+    /// step that already moved must wait for its frame to be painted before
+    /// advancing again.
+    pub no_paint: bool,
 }
 
 /// How long one wait may last before the sequence goes on without what it was
 /// waiting for. A decode is well under a second, a fade less than one; a layer
 /// held by a fullscreen window is the case this bounds.
 pub const WAIT_S: f32 = 4.0;
+
+/// The first Grow step takes one nominal opening slice. When the decode lands
+/// after a wait, the main loop may hand the fill the whole wait or a render
+/// hitch as one dt; that is not a frame of the grow animation.
+const FIRST_GROW_S: f32 = 1.0 / 120.0;
+/// Until the card has visibly started moving, each painted frame advances the
+/// spring by at most one nominal frame, so a slow paint gap cannot skip the
+/// opening frames in painted output.
+const OPENING_UNTIL: f32 = 0.20;
+const OPENING_STEP_S: f32 = 1.0 / 60.0;
 
 /// One fill: the growing card's progress and the phase it is in.
 pub struct Fill {
@@ -88,6 +107,12 @@ pub struct Fill {
     /// The grow changed the value on the last step, so the overlay must be
     /// painted again — the frame that lands changes the value too.
     moved: bool,
+    /// The first Grow step has not taken its time slice yet.
+    fresh_grow: bool,
+    /// Wall time elapsed since the last painted Grow step.
+    grow_pending: f32,
+    /// A Grow step moved the card and its frame has not been painted yet.
+    await_paint: bool,
 }
 
 impl Fill {
@@ -110,6 +135,9 @@ impl Fill {
             waited: 0.0,
             cuts: 0,
             moved: false,
+            fresh_grow: false,
+            grow_pending: 0.0,
+            await_paint: false,
         }
     }
 
@@ -167,6 +195,9 @@ impl Fill {
                 if r.source {
                     self.phase = Phase::Grow;
                     self.waited = 0.0;
+                    self.fresh_grow = true;
+                    self.grow_pending = 0.0;
+                    self.await_paint = false;
                 } else if self.waited > WAIT_S {
                     self.phase = Phase::Closed;
                     return Action::Abort;
@@ -174,7 +205,46 @@ impl Fill {
                 Action::None
             }
             Phase::Grow => {
-                self.moved = self.grow.step(dt);
+                if r.no_frame {
+                    // The spring advances only when its frame can be painted:
+                    // otherwise several loop ticks collapse into one skipped
+                    // opening frame (the output's frame callback gates paint).
+                    self.grow_pending += dt;
+                    return Action::None;
+                }
+                if self.await_paint && r.no_paint {
+                    // The previous step's frame is still unpainted (the loop
+                    // may step once more after input handling before render):
+                    // do not advance twice from one frame.
+                    self.grow_pending += dt;
+                    return Action::None;
+                }
+                if self.await_paint {
+                    self.await_paint = false;
+                }
+                let grow_dt = if self.fresh_grow {
+                    if dt > 0.0 {
+                        self.fresh_grow = false;
+                        // Discard time accumulated before the first painted
+                        // frame; the opening starts at one nominal slice.
+                        self.grow_pending = 0.0;
+                        FIRST_GROW_S
+                    } else {
+                        0.0
+                    }
+                } else {
+                    let elapsed = self.grow_pending + dt;
+                    self.grow_pending = 0.0;
+                    if self.grow.value() < OPENING_UNTIL {
+                        elapsed.min(OPENING_STEP_S)
+                    } else {
+                        elapsed
+                    }
+                };
+                self.moved = self.grow.step(grow_dt);
+                if self.moved && self.grow.is_active() {
+                    self.await_paint = true;
+                }
                 if !self.grow.is_active() {
                     // `step` changes the value on the frame the spring lands.
                     self.moved = true;
@@ -292,8 +362,12 @@ impl AppState {
         let scroll = self.wall_scroll.value();
         let live = motion
             .then(|| {
-                self.wall_cards
-                    .live_on_stage(sel as isize, self.model.wallpapers.len(), scroll, preferred)
+                self.wall_cards.live_on_stage(
+                    sel as isize,
+                    self.model.wallpapers.len(),
+                    scroll,
+                    preferred,
+                )
             })
             .flatten();
         // The picker may still be opening (or reopening): capture the card as
@@ -304,7 +378,11 @@ impl AppState {
             Some((index, look)) => (
                 Some(index),
                 crate::panels::wallpaper::fill_start_entered(
-                    &picker, index, scroll, Some(look), raw,
+                    &picker,
+                    index,
+                    scroll,
+                    Some(look),
+                    raw,
                 ),
             ),
             None => (
@@ -381,12 +459,24 @@ impl AppState {
             let bar = !self.outs[out].picker_away.is_active()
                 && !self.slide.is_active()
                 && !self.flare.is_active();
+            let overlay = &self.outs[out].overlay;
+            let no_frame = overlay.conf_px.is_none()
+                || (overlay.frame_cb.is_some()
+                    && overlay
+                        .frame_at
+                        .is_some_and(|t| t.elapsed() <= FRAME_TIMEOUT));
+            // A Grow move marks the overlay dirty after stepping; while it
+            // stays dirty the move is still unpainted, and once present clears
+            // the flag the next step may advance again.
+            let no_paint = overlay.change != crate::app::Change::Nothing;
             Ready {
                 source,
                 landed,
                 bar,
                 superseded: ws.want.as_ref().is_some_and(|w| w != &path),
                 motion: config::motion_on(),
+                no_frame,
+                no_paint,
             }
         };
         let action = self
@@ -673,6 +763,167 @@ mod tests {
         f.step(1.0 / 60.0, ready(true, false, false));
         assert!(f.t() > 0.0, "the card is moving on the next frame");
         assert!(f.take_moved(), "and that frame is painted");
+    }
+
+    #[test]
+    fn growth_starts_near_zero_after_a_decode_wait() {
+        let mut f = Fill::new(true);
+        // A long decode wait leaves the grow animation untouched.
+        for _ in 0..40 {
+            f.step(1.0 / 120.0, ready(false, false, false));
+        }
+        assert_eq!(f.t(), 0.0);
+        // The decode lands on a step whose dt is the accumulated wait/hitch.
+        assert_eq!(f.step(0.19, ready(true, false, false)), Action::None);
+        assert_eq!(f.phase(), Phase::Grow);
+        assert_eq!(f.t(), 0.0, "the transition frame is still the start pose");
+        // The next painted frame consumes at most one frame of spring time,
+        // not the accumulated dt that woke the loop.
+        assert_eq!(f.step(0.05, ready(true, false, false)), Action::None);
+        let first = f.t();
+        assert!(first > 0.0 && first < 0.03, "first growth step: {first}");
+        assert!(f.take_moved(), "the first growth frame is painted");
+        // Thereafter it advances monotonically and lands on the output.
+        let mut prev = first;
+        let mut frames = 1;
+        while f.phase() == Phase::Grow && frames < 200 {
+            f.step(DT, ready(true, false, false));
+            if f.phase() == Phase::Grow {
+                assert!(f.t() >= prev, "monotonic at frame {frames}");
+                prev = f.t();
+            }
+            frames += 1;
+        }
+        assert_eq!(f.phase(), Phase::Land);
+        assert_eq!(f.t(), 1.0);
+    }
+
+    #[test]
+    fn growth_waits_for_a_painted_frame_and_does_not_skip_its_opening() {
+        let waiting = Ready {
+            source: true,
+            motion: true,
+            no_frame: true,
+            ..Ready::default()
+        };
+        let mut f = Fill::new(true);
+        // The decode wait runs through loops whose overlay frame is gated.
+        for _ in 0..24 {
+            f.step(
+                0.008,
+                Ready {
+                    source: false,
+                    motion: true,
+                    no_frame: true,
+                    ..Ready::default()
+                },
+            );
+        }
+        // Source arrives while the overlay still cannot paint.
+        f.step(
+            0.008,
+            Ready {
+                source: false,
+                ..waiting
+            },
+        );
+        for _ in 0..3 {
+            f.step(0.008, waiting);
+        }
+        assert_eq!(f.phase(), Phase::Grow);
+        assert_eq!(f.t(), 0.0, "unpainted loops do not advance the spring");
+        // The first painted growth frame starts near zero, not after the wait.
+        f.step(0.008, ready(true, false, false));
+        let first = f.t();
+        assert!(first > 0.0 && first < 0.03, "first painted step: {first}");
+        assert!(f.take_moved());
+        // Between paints the elapsed time is collected, then applied once on
+        // the next painted frame, so the animation keeps real-time pacing.
+        for _ in 0..3 {
+            f.step(0.008, waiting);
+            assert_eq!(f.t(), first, "no unpainted advance");
+        }
+        f.step(0.008, ready(true, false, false));
+        let second = f.t();
+        assert!(second > first, "the next painted frame moves on");
+        assert!(f.take_moved());
+        assert_eq!(f.phase(), Phase::Grow);
+    }
+
+    #[test]
+    fn a_grow_move_is_not_consumed_twice_before_its_frame_is_painted() {
+        let mut f = Fill::new(true);
+        // Source lands with a prefetched picture during event handling: the
+        // transition frame does not move yet.
+        assert_eq!(f.step(0.0, ready(true, false, false)), Action::None);
+        assert_eq!(f.phase(), Phase::Grow);
+        // The second input-path step moves the card once.
+        assert_eq!(f.step(1.0 / 60.0, ready(true, false, false)), Action::None);
+        let first = f.t();
+        assert!(first > 0.0 && first < 0.03, "opening step: {first}");
+        assert!(f.take_moved());
+        // Before render, the main loop steps the fill again with no new frame
+        // committed; the spring must not advance a second time.
+        let mut unpainted = ready(true, false, false);
+        unpainted.no_paint = true;
+        assert_eq!(f.step(0.016, unpainted), Action::None);
+        assert_eq!(f.t(), first, "the same move is not counted twice");
+        assert!(!f.take_moved());
+        // After the frame is committed, the elapsed time advances once.
+        assert_eq!(f.step(0.016, ready(true, false, false)), Action::None);
+        assert!(f.t() > first);
+        assert!(f.take_moved());
+    }
+
+    #[test]
+    fn paint_ack_survives_repeated_misaligned_wakes() {
+        // Vary how many pre-render steps occur after each move; none may
+        // consume the move twice, and every painted step advances once.
+        for pre_steps in [1usize, 2, 3, 0] {
+            let mut f = Fill::new(true);
+            assert_eq!(f.step(0.0, ready(true, false, false)), Action::None);
+            let mut unpainted = ready(true, false, false);
+            unpainted.no_paint = true;
+            let mut last = 0.0;
+            for _ in 0..6 {
+                if pre_steps > 0 {
+                    for _ in 0..pre_steps {
+                        f.step(0.01, unpainted);
+                        if last > 0.0 {
+                            assert_eq!(f.t(), last, "pre-render step must not move");
+                        }
+                    }
+                    f.take_moved();
+                }
+                f.step(0.02, ready(true, false, false));
+                let now = f.t();
+                assert!(now > last, "painted step advances (pre={pre_steps})");
+                last = now;
+            }
+        }
+    }
+
+    #[test]
+    fn slow_painted_frames_cannot_skip_the_opening() {
+        let mut f = Fill::new(true);
+        assert_eq!(f.step(0.0, ready(true, false, false)), Action::None);
+        assert_eq!(f.phase(), Phase::Grow);
+        // Each painted frame follows a slow ~70ms paint gap.
+        assert_eq!(f.step(0.07, ready(true, false, false)), Action::None);
+        let first = f.t();
+        assert!(first > 0.0 && first < 0.03, "first painted step: {first}");
+        assert_eq!(f.step(0.07, ready(true, false, false)), Action::None);
+        let second = f.t();
+        assert!(
+            second > first && second < 0.11,
+            "second opening step: {second}"
+        );
+        assert_eq!(f.step(0.07, ready(true, false, false)), Action::None);
+        let third = f.t();
+        assert!(
+            third > second && third < 0.22,
+            "third opening step: {third}"
+        );
     }
 
     #[test]
