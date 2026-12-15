@@ -4,8 +4,7 @@
 //! colours a [`crate::config::Scheme`] already has — mixes of `bg`, `fg`,
 //! `line`, `muted` and the accents — so they never introduce a new palette and
 //! a theme change re-derives everything. [`of`] is pure, [`t`] reads the
-//! current theme each call (cheap arithmetic, no cache: the theme can change
-//! while pilo runs).
+//! current theme each call, caching the roles of each built-in scheme.
 //!
 //! ## Shape
 //!
@@ -36,16 +35,15 @@
 //!
 //! ## Motion
 //!
-//! Pilo's animation layer is a critically-damped spring
-//! ([`crate::ui::anim::Anim`]), not bezier curves, so the M3 motion roles are
-//! spring presets rather than durations: [`MOTION_STANDARD`] for most changes,
+//! [`Transition`] drives bounded state and surface changes. For continuous
+//! values use spring presets: [`MOTION_STANDARD`] for most changes,
 //! [`MOTION_EMPHASIZED`] for a large surface arriving (slightly under-damped,
 //! the one place a little overshoot is wanted), [`MOTION_FAST`] for state
 //! layers and toggles, [`MOTION_SLOW`] for a panel's own glide. [`spring`]
 //! builds the `Anim` for a role.
 
 use crate::config::{self, Rgba, Scheme};
-use crate::ui::anim::Anim;
+use crate::ui::anim::{Anim, Ease, Tween};
 
 // --------------------------------------------------------------- colour --
 
@@ -124,6 +122,79 @@ pub fn state(on: Rgba, layer: Layer, under: Rgba) -> Rgba {
     mix(under, on, layer.alpha())
 }
 
+/// One state layer per control. Apply to the real fill, or leave translucent
+/// when a parent supplies the surface. Never resize the hit area for feedback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Feedback(pub f32);
+
+impl From<bool> for Feedback {
+    fn from(hovered: bool) -> Self {
+        Self(if hovered { Layer::HOVER } else { 0.0 })
+    }
+}
+
+impl Feedback {
+    pub fn veil(self, ink: Rgba) -> Option<Rgba> {
+        (self.0 > 0.0).then(|| config::alpha(ink, self.0))
+    }
+
+    pub fn over(self, fill: Rgba, ink: Rgba) -> Rgba {
+        mix(fill, ink, self.0)
+    }
+}
+
+/// The pointer's current control and any still fading out. A reversal
+/// retargets the same tween, even across an intervening hover on another row.
+pub struct StateLayers<K>(Vec<(K, Tween)>);
+
+impl<K> Default for StateLayers<K> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: PartialEq + Clone> StateLayers<K> {
+    pub fn get(&self, key: &K) -> Feedback {
+        Feedback(
+            self.0
+                .iter()
+                .find(|(k, _)| k == key)
+                .map_or(0.0, |(_, a)| a.value()),
+        )
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.iter().any(|(_, a)| a.is_active())
+    }
+
+    pub fn step(
+        &mut self,
+        current: Option<(K, Layer)>,
+        dt: f32,
+        scale: f32,
+        mut dirty: impl FnMut(&K),
+    ) {
+        if let Some((key, _)) = &current {
+            if !self.0.iter().any(|(k, _)| k == key) {
+                self.0.push((key.clone(), Tween::default()));
+            }
+        }
+        self.0.retain_mut(|(key, anim)| {
+            let alpha = current
+                .as_ref()
+                .filter(|(k, _)| k == key)
+                .map_or(0.0, |(_, layer)| layer.alpha());
+            let before = anim.value();
+            Transition::State.drive(anim, alpha, scale);
+            anim.step(dt);
+            if anim.value() != before {
+                dirty(key);
+            }
+            anim.is_active() || alpha > 0.0
+        });
+    }
+}
+
 /// An on-container ink: the accent mixed into the text colour at `tint`,
 /// nudged further toward `fg` only when the theme's accent would miss WCAG AA
 /// body text (4.5:1) on that container — Gruvbox's red is the one that does.
@@ -184,7 +255,15 @@ impl Tokens {
 /// Derive the M3 roles from a theme. Pure.
 pub fn of(s: &Scheme) -> Tokens {
     let primary_container = mix(s.teal, s.bg, 0.78);
-    let secondary_container = mix(s.steel, s.bg, 0.80);
+    // Secondary is the selection/action fill. Keep its tint unless even
+    // full-strength text would miss AA under the pressed layer (Everforest).
+    let mut weight = 0.20;
+    let mut secondary_container = mix(s.bg, s.steel, weight);
+    let pressed = |fill| state(s.fg, Layer::Pressed, fill);
+    while weight > 0.0 && contrast(s.fg, pressed(secondary_container)) < 4.5 {
+        weight = (weight - 0.01).max(0.0);
+        secondary_container = mix(s.bg, s.steel, weight);
+    }
     let tertiary_container = mix(s.warning, s.bg, 0.82);
     let error_container = mix(s.error, s.bg, 0.80);
     Tokens {
@@ -197,7 +276,8 @@ pub fn of(s: &Scheme) -> Tokens {
         surface_bright: mix(s.bg, s.fg, 0.16),
         surface_dim: mix(s.bg, BLACK, 0.18),
         on_surface: s.fg,
-        on_surface_variant: s.muted,
+        // Supporting labels also sit on elevated rows, not just the base.
+        on_surface_variant: on_container(s, s.muted, mix(s.bg, s.fg, 0.11), 0.0),
         outline: mix(s.line, s.fg, 0.22),
         outline_variant: s.line,
 
@@ -207,7 +287,7 @@ pub fn of(s: &Scheme) -> Tokens {
         on_primary_container: on_container(s, s.teal, primary_container, 0.40),
         secondary: s.steel,
         secondary_container,
-        on_secondary_container: on_container(s, s.steel, secondary_container, 0.40),
+        on_secondary_container: on_container(s, s.steel, pressed(secondary_container), 0.40),
         tertiary: s.warning,
         tertiary_container,
         on_tertiary_container: on_container(s, s.warning, tertiary_container, 0.35),
@@ -220,10 +300,25 @@ pub fn of(s: &Scheme) -> Tokens {
     }
 }
 
-/// The current theme's tokens (cheap; re-derive whenever the theme changes).
+/// Read the live theme id; derive the fixed schemes' contrast pairs once.
 pub fn t() -> Tokens {
-    of(config::scheme())
+    static ROLES: std::sync::OnceLock<[Tokens; config::THEMES.len()]> = std::sync::OnceLock::new();
+    let roles = ROLES.get_or_init(|| config::THEMES.map(|s| of(&s)));
+    let idx = crate::settings::with(|settings| {
+        config::THEMES
+            .iter()
+            .position(|s| s.id == settings.theme)
+            .unwrap_or(0)
+    });
+    roles[idx]
 }
+
+// Logical pixels. Compact bar cells and touch target sizes are independent.
+pub const SPACE_XS: u32 = 4;
+pub const SPACE_SM: u32 = 8;
+pub const SPACE_MD: u32 = 12;
+pub const SPACE_LG: u32 = 16;
+pub const SPACE_XL: u32 = 24;
 
 // ---------------------------------------------------------------- shape --
 
@@ -250,6 +345,30 @@ pub const TRACK_BODY: f32 = 0.25;
 pub const TRACK_TITLE: f32 = 0.0;
 
 // --------------------------------------------------------------- motion --
+
+#[derive(Clone, Copy, Debug)]
+pub enum Transition {
+    State,
+    Panel,
+    Sidebar,
+}
+
+impl Transition {
+    pub fn duration(self, scale: f32) -> f32 {
+        scale
+            * match self {
+                Self::State => 0.12,
+                Self::Panel => config::DUR_MED,
+                Self::Sidebar => config::DUR_SLOW,
+            }
+    }
+
+    pub fn drive(self, tween: &mut Tween, target: f32, scale: f32) {
+        tween.set_duration(self.duration(scale));
+        tween.set_ease(Ease::OutCubic);
+        tween.to(target);
+    }
+}
 
 /// A spring preset: stiffness `k` and damping ratio `zeta`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -311,6 +430,73 @@ mod tests {
 
     fn all() -> impl Iterator<Item = Tokens> {
         config::THEMES.iter().map(of)
+    }
+
+    #[test]
+    fn feedback_reverses_from_live_opacity_and_paints_the_last_frame() {
+        let mut layers = StateLayers::default();
+        let hover = Some((1, Layer::Hover));
+        layers.step(hover, 0.03, 1.0, |_| {});
+        let live = layers.get(&1).0;
+        assert!(live > 0.0 && live < Layer::HOVER);
+        layers.step(Some((2, Layer::Hover)), 0.02, 1.0, |_| {});
+        let fading = layers.get(&1).0;
+        assert!(fading > 0.0 && fading < live);
+        let press = Some((1, Layer::Pressed));
+        layers.step(press, 0.0, 1.0, |_| {});
+        assert_eq!(layers.get(&1).0, fading);
+        for _ in 0..4 {
+            layers.step(press, 0.04, 1.0, |_| {});
+        }
+        assert!(!layers.active());
+        assert_eq!(layers.get(&1).0, Layer::PRESSED);
+        assert_eq!(layers.get(&2).0, 0.0);
+        layers.step(None, 0.05, 1.0, |_| {});
+        layers.step(None, 0.05, 1.0, |_| {});
+        let mut painted = Vec::new();
+        layers.step(None, 0.03, 1.0, |k| painted.push(*k));
+        assert_eq!(painted, [1]);
+        assert!(!layers.active());
+        assert_eq!(layers.get(&1).0, 0.0);
+    }
+
+    #[test]
+    fn reversing_panel_and_disabling_live_motion_do_not_restart() {
+        let mut panel = Tween::default();
+        Transition::Panel.drive(&mut panel, 1.0, 1.0);
+        panel.step(0.04);
+        let live = panel.value();
+        Transition::Panel.drive(&mut panel, 0.0, 0.6);
+        assert_eq!(panel.value(), live);
+        panel.step(0.03);
+        assert!(panel.value() > 0.0 && panel.value() < live);
+        Transition::Panel.drive(&mut panel, 1.0, 0.0);
+        assert_eq!(panel.value(), 1.0);
+        assert!(!panel.is_active());
+        let mut control = spring(Motion::Fast);
+        assert!(control.follow(1.0, 0.03, 1.0));
+        assert!(control.follow(0.0, 0.0, 0.0));
+        assert_eq!(control.value(), 0.0);
+        assert!(!control.is_active());
+    }
+
+    #[test]
+    fn control_text_survives_elevation_and_pressed_feedback() {
+        for t in all() {
+            assert!(contrast(t.on_surface_variant, t.surface_container_highest) >= 4.5);
+            for (fill, ink) in [
+                (t.surface_container, t.on_surface),
+                (t.secondary_container, t.on_secondary_container),
+                (t.primary, t.on_primary),
+            ] {
+                let pressed = Feedback(Layer::PRESSED).over(fill, ink);
+                assert!(
+                    contrast(ink, pressed) >= 4.5,
+                    "{ink:?} on {pressed:?}: {}",
+                    contrast(ink, pressed)
+                );
+            }
+        }
     }
 
     #[test]

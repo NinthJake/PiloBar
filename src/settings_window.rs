@@ -366,28 +366,24 @@ impl SettingsWindow {
         self.show();
     }
 
-    /// Advance the switch and slider springs. Returns whether anything is
-    /// still moving; the caller marks the window dirty from there.
+    /// Advance the switch and slider springs, including their landing frame.
     pub fn step(&mut self, dt: f32) {
         if !self.open {
             return;
         }
         let st = settings::with(|s| s.clone());
+        let scale = config::motion_scale();
         let mut active = false;
         for (i, key) in TOGGLE_KEYS.iter().enumerate() {
-            self.switches[i].to(if toggle_on(&st, *key) { 1.0 } else { 0.0 });
-            active |= self.switches[i].step(dt);
+            active |=
+                self.switches[i].follow(if toggle_on(&st, *key) { 1.0 } else { 0.0 }, dt, scale);
         }
         for (i, key) in SLIDER_KEYS.iter().enumerate() {
             let target = slider_frac(&st, *key);
             // While the pointer drags this slider the thumb must sit under
             // it, not spring after it; elsewhere it eases to the value.
-            if self.drag.is_some_and(|(k, _)| k == *key) {
-                self.sliders[i].set(target);
-            } else {
-                self.sliders[i].to(target);
-            }
-            active |= self.sliders[i].step(dt);
+            let direct = self.drag.is_some_and(|(k, _)| k == *key);
+            active |= self.sliders[i].follow(target, dt, if direct { 0.0 } else { scale });
         }
         if active {
             self.surf.change = Change::Full;

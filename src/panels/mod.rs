@@ -18,19 +18,11 @@ use crate::model::{Panel, Target};
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::{Family, FontSet};
 use crate::ui::scene::{self, Ctx, Frame, Item, Node, Style};
-use crate::ui::theme::{self, Layer};
+use crate::ui::theme;
 
 pub struct PanelScene {
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
-}
-
-pub fn card_style() -> Style {
-    let t = theme::t();
-    Style::default()
-        .bg(alpha(t.surface_container_low, 0.97))
-        .radius(theme::SHAPE_LG)
-        .border(1.0, alpha(t.outline_variant, 0.9))
 }
 
 pub fn inner_width(panel: Panel) -> u32 {
@@ -133,19 +125,14 @@ pub fn row(
 ) -> Node {
     let content: Node = content.into();
     let t = theme::t();
-    let hov = tag
+    let feedback = tag
         .as_ref()
-        .is_some_and(|t| app.input.hover.as_ref() == Some(t));
+        .map(|t| app.panel_feedback(t))
+        .unwrap_or_default();
     let bg = if selected {
-        Some(t.secondary_container)
-    } else if hov {
-        Some(theme::state(
-            t.on_surface,
-            Layer::Hover,
-            t.surface_container_low,
-        ))
+        Some(feedback.over(t.secondary_container, t.on_secondary_container))
     } else {
-        None
+        feedback.veil(t.on_surface)
     };
     let mut f = Frame::new(content)
         .size(inner, height)
@@ -198,7 +185,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     } else {
         (inner_width(panel), None)
     };
-    let inner = w.saturating_sub(32);
+    let inner = w.saturating_sub(2 * theme::SPACE_LG);
     let content = match panel {
         Panel::Calendar => calendar::build(app, inner),
         Panel::Network => network::build(app, inner),
@@ -212,10 +199,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let t = theme::t();
     let card: Node = Frame::new(content)
         .size(w, fixed_h.unwrap_or(0))
-        .pad(16)
+        .pad(theme::SPACE_LG)
         .radius(theme::SHAPE_LG)
         .bg(alpha(t.surface_container_low, 0.97))
-        .border(1.0, alpha(t.outline_variant, 0.9))
         .tag(Target::PanelBody)
         .into();
 
@@ -251,15 +237,22 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let raw = app.panel_t.value();
     let t = raw.clamp(0.0, 1.0);
     if config::motion_on() {
-        // Keep the OutBack overshoot in the scale (the opacity stops at 1).
-        let s = 0.88 + 0.12 * raw.clamp(0.0, 1.15);
-        let cx = x as f32 + w as f32 / 2.0;
-        let edge = if crate::settings::edge() == config::Edge::Top {
-            y as f32
+        let s = 0.94 + 0.06 * t;
+        let mid_x = x as f32 + w as f32 / 2.0;
+        let (cx, cy) = if centered || panel == Panel::Workspaces {
+            (mid_x, y as f32 + h as f32 / 2.0)
         } else {
-            y as f32 + h as f32
+            let anchor = app.model.panel_anchor.map_or(mid_x, |(anchor, _, _)| {
+                anchor.clamp(x as f32, (x + w) as f32)
+            });
+            let edge = if crate::settings::edge() == config::Edge::Top {
+                y
+            } else {
+                y + h
+            };
+            (anchor, edge as f32)
         };
-        scene::scale_items_about(&mut card_items, s, cx, edge);
+        scene::scale_items_about(&mut card_items, s, cx, cy);
         scene::fade_items(&mut card_items, t);
     }
     items.append(&mut card_items);
