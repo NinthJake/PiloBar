@@ -20,21 +20,25 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         glyph::VOLUME
     };
     let mute = components::icon_button(app, mute_icon, Target::VolMute, a.muted);
-    let slider_w = inner.saturating_sub(40 + 10 + 10 + 46).max(80);
+    let slider_w = inner.saturating_sub(40 + 2 * theme::SPACE_MD + 46).max(80);
     let slider = components::slider(slider_w, a.volume.clamp(0.0, 1.0), Target::VolSlider);
-    let volume_row = Row::new().gap(10).child(mute).child(slider).child(
-        TextNode::new(format!("{pct}%"))
-            .size(theme::TYPE_LABEL_SMALL)
-            .family(Family::Mono)
-            .color(if a.muted {
-                tk.on_surface_variant
-            } else {
-                tk.on_surface
-            }),
-    );
+    let volume_row = Row::new()
+        .gap(theme::SPACE_MD)
+        .child(mute)
+        .child(slider)
+        .child(
+            TextNode::new(format!("{pct}%"))
+                .size(theme::TYPE_LABEL_SMALL)
+                .family(Family::Mono)
+                .color(if a.muted {
+                    tk.on_surface_variant
+                } else {
+                    tk.on_surface
+                }),
+        );
 
     let mut col = Column::new()
-        .gap(12)
+        .gap(theme::SPACE_MD)
         .align(Align::Stretch)
         .child(header("Sound"))
         .child(volume_row);
@@ -65,7 +69,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             .size(config::FONT_SIZE)
             .family(Family::Mono)
             .color(if sink.active {
-                tk.primary
+                tk.on_surface
             } else {
                 tk.on_surface_variant
             })

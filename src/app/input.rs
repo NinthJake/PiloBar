@@ -120,6 +120,12 @@ impl AppState {
             .get(&(self.model.panel_out, kind, target.clone()))
     }
 
+    pub fn toast_feedback(&self, out_idx: usize, target: &Target) -> Feedback {
+        self.input
+            .layers
+            .get(&(out_idx, Kind::Toasts, target.clone()))
+    }
+
     pub(super) fn feedback_active(&self) -> bool {
         self.input.layers.active()
     }
@@ -132,7 +138,6 @@ impl AppState {
                 .and_then(|((idx, kind), target)| {
                     if matches!(target, Target::ClosePanel | Target::PanelBody)
                         || (kind == Kind::Overlay && self.model.panel == Some(Panel::Wallpaper))
-                        || kind == Kind::Toasts
                     {
                         return None;
                     }

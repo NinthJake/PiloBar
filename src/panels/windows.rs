@@ -7,7 +7,7 @@ use crate::model::{Target, TaskGroup};
 use crate::panels::{elide, header, row};
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Align, Column, Frame, ImageNode, Node, RectNode, Row, Stack, TextNode};
-use crate::ui::theme::{self, Layer};
+use crate::ui::theme;
 
 /// The app's icon for a list row's leading slot (a letter chip without one).
 fn group_icon(app: &AppState, group: &TaskGroup, size: u32) -> Node {
@@ -32,12 +32,12 @@ fn group_icon(app: &AppState, group: &TaskGroup, size: u32) -> Node {
                 TextNode::new(letter)
                     .size(theme::TYPE_BODY_SMALL)
                     .family(Family::Mono)
-                    .color(t.on_primary_container)
+                    .color(t.on_surface_variant)
                     .halign(crate::ui::scene::HAlign::Center),
             )
             .size(size, size)
             .radius(theme::SHAPE_XS)
-            .bg(t.primary_container)
+            .bg(t.surface_container_highest)
             .into()
         }
     }
@@ -46,19 +46,23 @@ fn group_icon(app: &AppState, group: &TaskGroup, size: u32) -> Node {
 /// The × that closes one window: 24 px, error ink and an error state layer.
 fn close_button(app: &AppState, ci: usize) -> Node {
     let t = theme::t();
-    let hov = app.input.hover.as_ref() == Some(&Target::WinClose(ci));
-    let mut stack = Stack::new().child(RectNode::new().size(24, 24).tag(Target::WinClose(ci)));
-    if hov {
-        stack = stack.child(RectNode::new().size(24, 24).radius(theme::SHAPE_FULL).bg(
-            theme::state(t.error, Layer::Hover, t.surface_container_base()),
-        ));
+    let target = Target::WinClose(ci);
+    let feedback = app.panel_feedback(&target);
+    let mut stack = Stack::new().child(RectNode::new().size(24, 24).tag(target));
+    if let Some(bg) = feedback.veil(t.error) {
+        stack = stack.child(
+            RectNode::new()
+                .size(24, 24)
+                .radius(theme::SHAPE_FULL)
+                .bg(bg),
+        );
     }
     stack
         .child(
             TextNode::new(glyph::CLOSE)
                 .size(theme::TYPE_LABEL_SMALL)
                 .family(Family::Mono)
-                .color(if hov { t.error } else { t.on_surface_variant }),
+                .color(theme::mix(t.on_surface_variant, t.error, feedback.0 / 0.08)),
         )
         .into()
 }
@@ -85,7 +89,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     };
 
     let mut col = Column::new()
-        .gap(4)
+        .gap(theme::SPACE_XS)
         .align(Align::Stretch)
         .child(header(&elide(
             Family::Sans,
@@ -104,7 +108,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         );
     }
 
-    for group in &selected {
+    for (gi, group) in selected.iter().enumerate() {
         let mut body = Column::new().gap(2).align(Align::Stretch);
         if !single {
             body = body.child(
@@ -162,7 +166,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 t.on_surface
             };
             let text = Column::new()
-                .gap(1)
+                .gap(2)
                 .child(
                     TextNode::new(title)
                         .size(theme::TYPE_TITLE_MEDIUM)
@@ -185,7 +189,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                         .clip(),
                 );
             let content = Row::new()
-                .gap(6)
+                .gap(theme::SPACE_SM)
                 .child(group_icon(app, group, 20))
                 .child(text)
                 .spacer()
@@ -216,7 +220,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                         for (action_i, action) in entry.actions.iter().enumerate() {
                             let target = Target::AppAction(ai, action_i);
                             let content = Row::new()
-                                .gap(8)
+                                .gap(theme::SPACE_SM)
                                 .child(
                                     TextNode::new(glyph::RIGHT)
                                         .size(theme::TYPE_LABEL_SMALL)
@@ -236,7 +240,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     if app.native_quit_available(ai) {
                         let target = Target::QuitApp(ai);
                         let content = Row::new()
-                            .gap(8)
+                            .gap(theme::SPACE_SM)
                             .child(
                                 TextNode::new(glyph::SHUTDOWN)
                                     .size(theme::TYPE_LABEL_SMALL)
@@ -256,13 +260,12 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             }
         }
 
-        // One surface per app group (no padding: the rows keep their width and
-        // hit targets).
-        col = col.child(
-            Frame::new(body)
-                .radius(theme::SHAPE_LG)
-                .bg(t.surface_container_base()),
-        );
+        // Rows sit directly on the panel surface; the per-group card was a
+        // second container that only added a tonal seam (T35).
+        if gi > 0 {
+            col = col.child(RectNode::new().size(inner, 1).bg(t.outline_variant));
+        }
+        col = col.child(body);
     }
 
     let native_quit = single

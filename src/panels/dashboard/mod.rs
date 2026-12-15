@@ -29,7 +29,7 @@ use crate::ui::scene::style::Insets;
 use crate::ui::scene::{
     self, Align, Column, Corners, Frame, ImageNode, Item, Node, Row, Stack, TextNode,
 };
-use crate::ui::theme::{self, Layer};
+use crate::ui::theme::{self, Feedback};
 
 const PAD: u32 = 16;
 const GAP: u32 = 8;
@@ -306,7 +306,7 @@ fn header(text: &str) -> Node {
 
 fn head_row(app: &AppState, _inner: u32) -> Node {
     let tk = theme::t();
-    let mut row = Row::new().gap(10).child(header("Control"));
+    let mut row = Row::new().gap(theme::SPACE_SM).child(header("Control"));
     let n = app.model.dashboard.history.len();
     if n > 0 {
         row = row.child(
@@ -486,10 +486,11 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
             app.model.audio.mic_muted,
         ),
     };
-    let hover = |t: &Target| app.input.hover.as_ref() == Some(t);
     let action = Target::DashSliderAction(i);
-    let hover_icon = icon_target.as_ref().is_some_and(|t| hover(t));
-    let hover_action = hover(&action);
+    let hover_icon = icon_target
+        .as_ref()
+        .is_some_and(|t| app.input.hover.as_ref() == Some(t));
+    let hover_action = app.input.hover.as_ref() == Some(&action);
     components::slider_pill(
         &app.fonts,
         components::SliderPill {
@@ -512,30 +513,26 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
 /// A 32 px `>` button with its own hover layer.
 fn more_button(app: &AppState, target: Target) -> Node {
     let tk = theme::t();
-    let hov = app.input.hover.as_ref() == Some(&target);
+    let feedback = app.panel_feedback(&target);
     let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
-    stack = stack.child(
-        crate::ui::scene::RectNode::new()
-            .size(32, 32)
-            .tag(target.clone()),
-    );
-    if hov {
+    stack = stack.child(crate::ui::scene::RectNode::new().size(32, 32).tag(target));
+    if let Some(bg) = feedback.veil(tk.on_surface_variant) {
         stack = stack.child(
             crate::ui::scene::RectNode::new()
                 .size(32, 32)
                 .radius(theme::SHAPE_FULL)
-                .bg(config::alpha(tk.on_surface_variant, 0.08)),
+                .bg(bg),
         );
     }
     stack = stack.child(
         TextNode::new(glyph::RIGHT)
             .size(config::FONT_CAPTION)
             .family(Family::Mono)
-            .color(if hov {
-                tk.primary
-            } else {
-                tk.on_surface_variant
-            }),
+            .color(theme::mix(
+                tk.on_surface_variant,
+                tk.on_surface,
+                feedback.0 / 0.08,
+            )),
     );
     stack.into()
 }
@@ -575,7 +572,7 @@ fn dash_item(
     trailing: Option<Node>,
     target: Target,
 ) -> Node {
-    let hovered = app.input.hover.as_ref() == Some(&target);
+    let hovered = app.panel_feedback(&target);
     components::list_item_sized(
         width, height, leading, title, supporting, trailing, target, hovered,
     )
@@ -662,11 +659,7 @@ fn notifications_group(app: &AppState, inner: u32, rows: usize) -> Node {
         app,
         inner,
         glyph::NOTIFICATIONS,
-        if n > 0 {
-            tk.primary
-        } else {
-            tk.on_surface_variant
-        },
+        tk.on_surface_variant,
         "Notifications",
         supporting,
         clear,
@@ -678,8 +671,8 @@ fn notifications_group(app: &AppState, inner: u32, rows: usize) -> Node {
 /// A small text button; the history is a convenience copy, so clearing needs
 /// no confirmation dialog.
 fn clear_all_button(app: &AppState) -> Node {
-    let hov = app.input.hover.as_ref() == Some(&Target::DashClearAll);
-    components::button(Button::Text, "Clear all", Target::DashClearAll, hov)
+    let feedback = app.panel_feedback(&Target::DashClearAll);
+    components::button(Button::Text, "Clear all", Target::DashClearAll, feedback)
 }
 
 fn history_list(app: &AppState, inner: u32, rows: usize) -> Node {
@@ -702,10 +695,11 @@ fn history_list(app: &AppState, inner: u32, rows: usize) -> Node {
 
 fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: usize) -> Node {
     let tk = theme::t();
-    let hovered = match app.input.hover.as_ref() {
-        Some(Target::DashHistoryRow(i)) | Some(Target::DashClearOne(i)) => *i == index,
-        _ => false,
-    };
+    let row_target = Target::DashHistoryRow(index);
+    let row_fb = app.panel_feedback(&row_target);
+    let clear_target = Target::DashClearOne(index);
+    let clear_fb = app.panel_feedback(&clear_target);
+    let hovered = Feedback(row_fb.0.max(clear_fb.0));
     let app_name = if h.app.is_empty() {
         "Notification".to_string()
     } else {
@@ -717,11 +711,11 @@ fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: us
         h.summary.clone()
     };
     let leading: Node = if h.icon.is_empty() {
-        icon_chip(tk.primary_container, tk.on_primary_container)
+        icon_chip(tk.surface_container_highest, tk.on_surface_variant)
     } else {
         match app.icons.get(&h.icon, 32) {
             Some(px) => ImageNode::new(px).size(32).radius(theme::SHAPE_SM).into(),
-            None => icon_chip(tk.primary_container, tk.on_primary_container),
+            None => icon_chip(tk.surface_container_highest, tk.on_surface_variant),
         }
     };
     let supporting = crate::panels::elide(
@@ -738,7 +732,7 @@ fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: us
         &app.fonts,
         theme::TYPE_BODY_MEDIUM,
     );
-    let trail = clear_button(app, index, hovered);
+    let trail = clear_button(index, hovered.0 > 0.0, clear_fb);
     components::list_item_sized(
         inner,
         NOTIF_ROW_H,
@@ -746,7 +740,7 @@ fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: us
         &title,
         &supporting,
         Some(trail),
-        Target::DashHistoryRow(index),
+        row_target,
         hovered,
     )
 }
@@ -768,32 +762,32 @@ fn icon_chip(bg: config::Rgba, ink: config::Rgba) -> Node {
 /// The per-row ×: 24 px, round hover state, only drawn while the row is
 /// hovered. Its hit rect is always present (the row hit reports the hover), so
 /// moving into the corner reveals it.
-fn clear_button(app: &AppState, index: usize, shown: bool) -> Node {
+fn clear_button(index: usize, shown: bool, feedback: Feedback) -> Node {
     let tk = theme::t();
-    let hov = app.input.hover.as_ref() == Some(&Target::DashClearOne(index));
     let mut stack = Stack::new().child(
         crate::ui::scene::RectNode::new()
             .size(24, 24)
             .tag(Target::DashClearOne(index)),
     );
     if shown {
-        stack = stack
-            .child(
+        if let Some(bg) = feedback.veil(tk.error) {
+            stack = stack.child(
                 crate::ui::scene::RectNode::new()
                     .size(24, 24)
                     .radius(theme::SHAPE_FULL)
-                    .bg(if hov {
-                        theme::state(tk.error, Layer::Hover, tk.surface_container)
-                    } else {
-                        theme::state(tk.on_surface, Layer::Hover, tk.surface_container)
-                    }),
-            )
-            .child(
-                TextNode::new(glyph::CLOSE)
-                    .size(config::FONT_MICRO)
-                    .family(Family::Mono)
-                    .color(if hov { tk.error } else { tk.on_surface_variant }),
+                    .bg(bg),
             );
+        }
+        stack = stack.child(
+            TextNode::new(glyph::CLOSE)
+                .size(config::FONT_MICRO)
+                .family(Family::Mono)
+                .color(theme::mix(
+                    tk.on_surface_variant,
+                    tk.error,
+                    feedback.0 / 0.08,
+                )),
+        );
     }
     stack.into()
 }
@@ -831,10 +825,10 @@ fn pairing_dialog(app: &AppState, w: u32) -> Option<Node> {
 }
 
 fn buttons(app: &AppState) -> Node {
-    let cancel = app.input.hover.as_ref() == Some(&Target::DashBtPromptNo);
-    let confirm = app.input.hover.as_ref() == Some(&Target::DashBtPromptYes);
+    let cancel = app.panel_feedback(&Target::DashBtPromptNo);
+    let confirm = app.panel_feedback(&Target::DashBtPromptYes);
     Row::new()
-        .gap(8)
+        .gap(theme::SPACE_SM)
         .spacer()
         .child(components::button(
             Button::Text,
