@@ -7,9 +7,8 @@ use crate::model::{Target, WsCard, WsWindow};
 use crate::panels::{elide, header};
 use crate::services::compositor::CompState;
 use crate::ui::render::font::Family;
-use crate::ui::scene::style::Insets;
 use crate::ui::scene::{Align, Column, Frame, ImageNode, Node, Row, TextNode};
-use crate::ui::theme::{self, Layer};
+use crate::ui::theme;
 
 /// Card grid: two 290 px cards plus the 10 px gap fit the 600 px inner width.
 pub const CARD_W: u32 = 290;
@@ -128,12 +127,12 @@ fn window_icon(app: &AppState, w: &WsWindow) -> Node {
                 TextNode::new(letter)
                     .size(theme::TYPE_LABEL_SMALL)
                     .family(Family::Mono)
-                    .color(t.on_primary_container)
+                    .color(t.on_surface_variant)
                     .halign(crate::ui::scene::HAlign::Center),
             )
             .size(16, 16)
             .radius(theme::SHAPE_XS)
-            .bg(t.primary_container)
+            .bg(t.surface_container_highest)
             .into()
         }
     }
@@ -141,39 +140,25 @@ fn window_icon(app: &AppState, w: &WsWindow) -> Node {
 
 fn card(app: &AppState, c: &WsCard, selected: bool, idx: usize) -> Node {
     let t = theme::t();
-    let hov = app.input.hover.as_ref() == Some(&Target::WsSelect(idx));
-    let bg = if hov {
-        theme::state(t.on_surface, Layer::Hover, t.surface_container_high)
-    } else {
-        t.surface_container_high
-    };
+    let feedback = app.panel_feedback(&Target::WsSelect(idx));
+    let bg = feedback.over(t.surface_container_high, t.on_surface);
 
-    let chip = Frame::new(
-        TextNode::new(c.label())
-            .size(theme::TYPE_TITLE_MEDIUM)
-            .family(Family::Mono)
-            .color(t.on_primary_container),
-    )
-    .insets(Insets::xh(8, 4))
-    .radius(theme::SHAPE_SM)
-    .bg(t.primary_container);
+    let chip = TextNode::new(c.label())
+        .size(theme::TYPE_TITLE_MEDIUM)
+        .family(Family::Mono)
+        .color(t.on_surface);
     let count = if c.count == 1 {
         "1 window".to_string()
     } else {
         format!("{} windows", c.count)
     };
-    let badge = Frame::new(
-        TextNode::new(count)
-            .size(theme::TYPE_LABEL_SMALL)
-            .family(Family::Sans)
-            .tracking(theme::TRACK_LABEL)
-            .color(t.on_secondary_container),
-    )
-    .insets(Insets::xh(8, 2))
-    .radius(theme::SHAPE_FULL)
-    .bg(t.secondary_container);
+    let badge = TextNode::new(count)
+        .size(theme::TYPE_LABEL_SMALL)
+        .family(Family::Sans)
+        .tracking(theme::TRACK_LABEL)
+        .color(t.on_surface_variant);
     let mut top = Row::new()
-        .gap(8)
+        .gap(theme::SPACE_SM)
         .align(Align::Center)
         .child(chip)
         .child(badge)
@@ -189,11 +174,11 @@ fn card(app: &AppState, c: &WsCard, selected: bool, idx: usize) -> Node {
     }
 
     let title_w = CARD_W - 24 - 16 - 6;
-    let mut body = Column::new().gap(2).child(top);
+    let mut body = Column::new().gap(theme::SPACE_XS).child(top);
     for w in c.windows.iter().take(WINDOW_LINES) {
         body = body.child(
             Row::new()
-                .gap(6)
+                .gap(theme::SPACE_SM)
                 .align(Align::Center)
                 .child(window_icon(app, w))
                 .child(
@@ -221,7 +206,7 @@ fn card(app: &AppState, c: &WsCard, selected: bool, idx: usize) -> Node {
 
     let mut f = Frame::new(body)
         .size(CARD_W, CARD_H)
-        .pad(12)
+        .pad(theme::SPACE_MD)
         .radius(theme::SHAPE_LG)
         .bg(bg)
         .tag(Target::WsSelect(idx));
@@ -236,7 +221,7 @@ pub fn build(app: &AppState, _inner: u32) -> Node {
     let cards = &app.model.ws_cards;
     let sel = app.model.ws_sel.min(cards.len().saturating_sub(1));
     let mut col = Column::new()
-        .gap(8)
+        .gap(theme::SPACE_SM)
         .align(Align::Stretch)
         .child(header("Workspaces"));
     if cards.is_empty() {

@@ -1,13 +1,13 @@
 //! The app launcher: search field, results, keyboard selection.
 
 use crate::app::AppState;
-use crate::config::{self, glyph};
+use crate::config::glyph;
 use crate::model::{LauncherHit, PowerAction, Target};
 use crate::panels::row;
 use crate::ui::components;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Align, Column, Frame, ImageNode, Node, RectNode, Row, Stack, TextNode};
-use crate::ui::theme::{self, Layer};
+use crate::ui::theme;
 
 /// An M3 text button, compact enough for the launcher's footer: transparent,
 /// primary ink (error for the destructive power action), state-layer hover.
@@ -19,28 +19,23 @@ fn power_button(
     danger: bool,
 ) -> Node {
     let t = theme::t();
-    let hov = app.input.hover.as_ref() == Some(&target);
+    let feedback = app.panel_feedback(&target);
     let gw = app
         .fonts
         .measure(Family::Mono, glyph_text, theme::TYPE_BODY_SMALL, 0.0);
     let lw = app
         .fonts
         .measure(Family::Sans, label, theme::TYPE_LABEL_SMALL, 0.0);
-    let w = gw + lw + 5 + 16;
+    let w = gw + lw + theme::SPACE_XS + 2 * theme::SPACE_SM;
     let ink = if danger { t.error } else { t.primary };
     let mut stack = Stack::new().child(RectNode::new().size(w, 30).tag(target));
-    if hov {
-        stack = stack.child(
-            RectNode::new()
-                .size(w, 30)
-                .radius(theme::SHAPE_FULL)
-                .bg(config::alpha(ink, Layer::Hover.alpha())),
-        );
+    if let Some(bg) = feedback.veil(ink) {
+        stack = stack.child(RectNode::new().size(w, 30).radius(theme::SHAPE_FULL).bg(bg));
     }
     stack
         .child(
             Row::new()
-                .gap(5)
+                .gap(theme::SPACE_XS)
                 .child(
                     TextNode::new(glyph_text)
                         .size(theme::TYPE_BODY_SMALL)
@@ -78,7 +73,7 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
 
     let field = Frame::new(
         Row::new()
-            .gap(8)
+            .gap(theme::SPACE_SM)
             .child(
                 TextNode::new(glyph::SEARCH)
                     .size(theme::TYPE_TITLE_MEDIUM)
@@ -111,7 +106,10 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
         visible -= 1;
     }
     let start = window_start(sel, results.len(), visible);
-    let mut col = Column::new().gap(6).align(Align::Stretch).child(field);
+    let mut col = Column::new()
+        .gap(theme::SPACE_SM)
+        .align(Align::Stretch)
+        .child(field);
     if results.is_empty() {
         col = col.child(
             TextNode::new(if q.is_empty() {
@@ -135,7 +133,7 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                     .icons
                     .get(&a.icon, 26)
                     .or_else(|| app.icons.get(&a.name, 26));
-                let mut content = Row::new().gap(10);
+                let mut content = Row::new().gap(theme::SPACE_SM);
                 match icon {
                     Some(px) => {
                         content = content.child(ImageNode::new(px).size(26).radius(theme::SHAPE_SM))
@@ -153,12 +151,12 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                                 TextNode::new(letter)
                                     .size(theme::TYPE_BODY_MEDIUM)
                                     .family(Family::Mono)
-                                    .color(t.on_primary_container)
+                                    .color(t.on_surface_variant)
                                     .halign(crate::ui::scene::HAlign::Center),
                             )
                             .size(26, 26)
                             .radius(theme::SHAPE_SM)
-                            .bg(t.primary_container),
+                            .bg(t.surface_container_highest),
                         );
                     }
                 }
@@ -213,7 +211,7 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let content = Row::new()
-                    .gap(10)
+                    .gap(theme::SPACE_SM)
                     .child(
                         TextNode::new(glyph::FILE)
                             .size(theme::TYPE_TITLE_LARGE)
@@ -286,16 +284,16 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
             components::Button::Text,
             "Cancel",
             Target::PowerCancel,
-            app.input.hover.as_ref() == Some(&Target::PowerCancel),
+            app.panel_feedback(&Target::PowerCancel),
         );
         let yes = components::button(
             components::Button::Tonal,
             "Yes",
             Target::PowerConfirm,
-            app.input.hover.as_ref() == Some(&Target::PowerConfirm),
+            app.panel_feedback(&Target::PowerConfirm),
         );
         Row::new()
-            .gap(8)
+            .gap(theme::SPACE_SM)
             .child(
                 TextNode::new(format!("Confirm {}?", action.label()))
                     .size(theme::TYPE_BODY_MEDIUM)
@@ -307,7 +305,7 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
             .child(yes)
     } else {
         Row::new()
-            .gap(4)
+            .gap(theme::SPACE_XS)
             .child(power_button(
                 glyph::SHUTDOWN,
                 "Shutdown",

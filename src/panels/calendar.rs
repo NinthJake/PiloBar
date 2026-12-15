@@ -1,14 +1,14 @@
 //! Calendar panel: month grid with week numbers and today highlight.
 
 use crate::app::AppState;
-use crate::config::{self, glyph};
+use crate::config::glyph;
 use crate::holidays;
 use crate::model::{days_in_month, today_ymd, weekday, Target};
 use crate::panels::icon_button;
 use crate::settings;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Align, Column, Frame, HAlign, Node, Place, RectNode, Row, Stack, TextNode};
-use crate::ui::theme::{self, Layer};
+use crate::ui::theme;
 
 fn month_name(m: u32) -> &'static str {
     const N: [&str; 12] = [
@@ -33,16 +33,11 @@ fn text_button(label: &str, target: Target, app: &AppState) -> Node {
     let w = app
         .fonts
         .measure(Family::Sans, label, theme::TYPE_BODY_MEDIUM, 0.0)
-        + 16;
-    let hov = app.input.hover.as_ref() == Some(&target);
+        + 2 * theme::SPACE_SM;
+    let feedback = app.panel_feedback(&target);
     let mut stack = Stack::new().child(RectNode::new().size(w, 24).tag(target));
-    if hov {
-        stack = stack.child(
-            RectNode::new()
-                .size(w, 24)
-                .radius(theme::SHAPE_FULL)
-                .bg(config::alpha(t.primary, Layer::Hover.alpha())),
-        );
+    if let Some(bg) = feedback.veil(t.primary) {
+        stack = stack.child(RectNode::new().size(w, 24).radius(theme::SHAPE_FULL).bg(bg));
     }
     stack
         .child(
@@ -61,7 +56,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     let today = (ty, tm, td) == (y, m, td);
 
     let header_row = Row::new()
-        .gap(6)
+        .gap(theme::SPACE_SM)
         .child(icon_button(glyph::LEFT, Target::CalPrev, false, app))
         .child(
             TextNode::new(format!("{} {}", month_name(m), y))
@@ -146,7 +141,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             };
             let code = date_code(cy, cm, cd);
             let target = Target::CalDay(code);
-            let hov = app.input.hover.as_ref() == Some(&target);
+            let feedback = app.panel_feedback(&target);
             let color = if dimmed {
                 t.on_surface_variant
             } else {
@@ -159,18 +154,14 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     .tag(target)
                     .radius(theme::SHAPE_FULL),
             );
-            if hov {
-                // The only "selected" day pilo has is the one under the
-                // pointer (a day click is a no-op): the M3 hover state layer.
+            if let Some(bg) = feedback.veil(t.on_surface) {
+                // A day click is a no-op; the pointer's state layer is the
+                // only "selection" the grid has.
                 cell = cell.child(
                     RectNode::new()
                         .size(inner_w, 24)
                         .radius(theme::SHAPE_FULL)
-                        .bg(theme::state(
-                            t.on_surface,
-                            Layer::Hover,
-                            t.surface_container_low,
-                        )),
+                        .bg(bg),
                 );
             }
             if is_today {
@@ -179,12 +170,12 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     RectNode::new()
                         .size(inner_w, 24)
                         .radius(theme::SHAPE_FULL)
-                        .border(1.0, t.outline),
+                        .border(2.0, t.primary),
                 );
             }
             cell = cell.child(
                 TextNode::new(shown.to_string())
-                    .size(config::FONT_CAPTION)
+                    .size(theme::TYPE_BODY_SMALL)
                     .family(Family::Mono)
                     .color(color),
             );
@@ -240,7 +231,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     let _ = date_of;
 
     let mut col = Column::new()
-        .gap(8)
+        .gap(theme::SPACE_SM)
         .align(Align::Stretch)
         .child(header_row)
         .child(wd_row)

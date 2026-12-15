@@ -11,7 +11,7 @@ use crate::model::{NetState, Target};
 use crate::ui::components::{self, Button};
 use crate::ui::render::font::Family;
 use crate::ui::scene::style::Insets;
-use crate::ui::scene::{Align, Column, Corners, Frame, Node, Row, TextNode};
+use crate::ui::scene::{Align, Column, Frame, Node, Row, TextNode};
 use crate::ui::theme;
 
 /// What tapping a network row does. A secured network BlueZ does not know
@@ -55,7 +55,7 @@ fn hint(text: &str) -> Node {
 pub fn build(app: &AppState, inner: u32) -> Node {
     let tk = theme::t();
     let n = &app.model.net;
-    let mut col = Column::new().gap(8).align(Align::Stretch);
+    let mut col = Column::new().gap(theme::SPACE_SM).align(Align::Stretch);
 
     // The split button carries the value; the body opens with the status.
     let status = if !n.powered {
@@ -71,20 +71,19 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     };
     col = col.child(hint(&status));
 
-    let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
     if n.powered {
-        let mut actions = Row::new().gap(8).child(components::button(
+        let mut actions = Row::new().gap(theme::SPACE_SM).child(components::button(
             Button::Text,
             "Scan",
             Target::DashNetRefresh,
-            hov(&Target::DashNetRefresh),
+            app.panel_feedback(&Target::DashNetRefresh),
         ));
         if n.connected {
             actions = actions.child(components::button(
                 Button::Text,
                 "Disconnect",
                 Target::DashNetDisconnect,
-                hov(&Target::DashNetDisconnect),
+                app.panel_feedback(&Target::DashNetDisconnect),
             ));
         }
         col = col.child(actions);
@@ -101,7 +100,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         if let Some(net) = n.networks.iter().find(|x| &x.ssid == ssid) {
             let empty = app.model.dashboard.wifi_pass.is_empty();
             let field = Frame::new(
-                Row::new().gap(6).child(
+                Row::new().gap(theme::SPACE_XS).child(
                     TextNode::new(masked(&app.model.dashboard.wifi_pass))
                         .size(theme::TYPE_BODY_MEDIUM)
                         .family(Family::Mono)
@@ -113,19 +112,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 ),
             )
             .size(inner, 44)
-            .insets(Insets::xh(12, 0))
-            // M3 filled text field: rounded top corners, square bottom.
-            .corners(Corners {
-                tl: theme::SHAPE_XS,
-                tr: theme::SHAPE_XS,
-                bl: 0.0,
-                br: 0.0,
-            })
+            .insets(Insets::xh(theme::SPACE_MD, 0))
+            .radius(theme::SHAPE_SM)
             .bg(tk.surface_container_highest)
-            .border(1.0, tk.primary);
+            .border(2.0, tk.primary);
             col = col.child(
                 Column::new()
-                    .gap(6)
+                    .gap(theme::SPACE_XS)
                     .align(Align::Stretch)
                     .child(
                         TextNode::new(format!("Password · {}", net.ssid))
@@ -147,7 +140,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 .size(theme::TYPE_BODY_SMALL)
                 .tracking(theme::TRACK_BODY)
                 .family(Family::Sans)
-                .color(tk.secondary),
+                .color(tk.on_surface_variant),
         );
     } else if n.conn.phase == crate::model::TaskPhase::Failed && !n.conn.error.is_empty() {
         col = col.child(
@@ -198,7 +191,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             .size(config::FONT_SIZE)
             .family(Family::Mono)
             .color(if net.connected {
-                tk.primary
+                tk.success
             } else {
                 tk.on_surface_variant
             })
@@ -207,17 +200,18 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             TextNode::new(glyph::CHECK)
                 .size(config::FONT_CAPTION)
                 .family(Family::Mono)
-                .color(tk.primary)
+                .color(tk.success)
                 .into()
         } else if net.secured && !net.known {
             // The lock opens the passphrase field.
             components::icon_button(app, glyph::LOCK, Target::DashWifiRow(i), false)
         } else {
+            let target = Target::DashWifiRow(i);
             components::button(
                 Button::Tonal,
                 "Connect",
-                Target::DashWifiRow(i),
-                hov(&Target::DashWifiRow(i)),
+                target.clone(),
+                app.panel_feedback(&target),
             )
         };
         let title = crate::panels::elide(
