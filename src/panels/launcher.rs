@@ -106,10 +106,9 @@ pub fn build(app: &AppState, inner: u32, centered: bool) -> Node {
         visible -= 1;
     }
     let start = window_start(sel, results.len(), visible);
-    let mut col = Column::new()
-        .gap(theme::SPACE_SM)
-        .align(Align::Stretch)
-        .child(field);
+    // The fixed launcher card's height is budgeted for 6 px between its
+    // children: 8 rows (7 while confirming) fill the 560/520 px card exactly.
+    let mut col = Column::new().gap(6).align(Align::Stretch).child(field);
     if results.is_empty() {
         col = col.child(
             TextNode::new(if q.is_empty() {
