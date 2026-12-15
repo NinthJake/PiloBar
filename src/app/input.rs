@@ -136,8 +136,14 @@ impl AppState {
                 .active
                 .zip(self.input.hover.as_ref())
                 .and_then(|((idx, kind), target)| {
+                    let picker_footer = matches!(
+                        target,
+                        Target::WallAuto | Target::WallShuffle | Target::WallInterval
+                    );
                     if matches!(target, Target::ClosePanel | Target::PanelBody)
-                        || (kind == Kind::Overlay && self.model.panel == Some(Panel::Wallpaper))
+                        || (kind == Kind::Overlay
+                            && self.model.panel == Some(Panel::Wallpaper)
+                            && !picker_footer)
                     {
                         return None;
                     }
