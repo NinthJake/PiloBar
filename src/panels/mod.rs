@@ -238,20 +238,21 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let t = raw.clamp(0.0, 1.0);
     if config::motion_on() {
         let s = 0.94 + 0.06 * t;
-        let cx = app
-            .model
-            .panel_anchor
-            .map_or(x as f32 + w as f32 / 2.0, |(anchor, _, _)| {
+        let mid_x = x as f32 + w as f32 / 2.0;
+        let (cx, cy) = if centered || panel == Panel::Workspaces {
+            (mid_x, y as f32 + h as f32 / 2.0)
+        } else {
+            let anchor = app.model.panel_anchor.map_or(mid_x, |(anchor, _, _)| {
                 anchor.clamp(x as f32, (x + w) as f32)
             });
-        let edge = if centered {
-            y as f32 + h as f32 / 2.0
-        } else if crate::settings::edge() == config::Edge::Top {
-            y as f32
-        } else {
-            y as f32 + h as f32
+            let edge = if crate::settings::edge() == config::Edge::Top {
+                y
+            } else {
+                y + h
+            };
+            (anchor, edge as f32)
         };
-        scene::scale_items_about(&mut card_items, s, cx, edge);
+        scene::scale_items_about(&mut card_items, s, cx, cy);
         scene::fade_items(&mut card_items, t);
     }
     items.append(&mut card_items);

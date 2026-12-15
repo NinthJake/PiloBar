@@ -827,7 +827,8 @@ pub fn divider(width: u32) -> Node {
         .into()
 }
 
-/// A 32 px chip; `selected` fills it with the secondary container.
+/// A 32 px chip. Some themes have nearly identical neutral and selected
+/// fills; mark only the selected choice with an inset stroke in its own ink.
 pub fn chip(label: &str, selected: bool, target: Target) -> Node {
     let t = theme::t();
     let (bg, ink) = if selected {
@@ -835,7 +836,7 @@ pub fn chip(label: &str, selected: bool, target: Target) -> Node {
     } else {
         (t.surface_container_high, t.on_surface_variant)
     };
-    Frame::new(
+    let mut chip = Frame::new(
         TextNode::new(label)
             .size(theme::TYPE_BODY_MEDIUM)
             .tracking(theme::TRACK_LABEL)
@@ -845,8 +846,11 @@ pub fn chip(label: &str, selected: bool, target: Target) -> Node {
     .size(0, 32)
     .radius(theme::SHAPE_SM)
     .tag(target)
-    .bg(bg)
-    .into()
+    .bg(bg);
+    if selected {
+        chip = chip.border(1.5, ink);
+    }
+    chip.into()
 }
 
 #[cfg(test)]
@@ -1038,6 +1042,46 @@ mod tests {
         assert_eq!(ticks.len(), 2);
         assert_eq!(ticks[0].x, 149);
         assert_eq!(ticks[1].x, 223);
+    }
+
+    #[test]
+    fn chip_selection_has_a_distinct_mark_without_moving_the_hit() {
+        let fonts = FontSet::new(painter(), painter());
+        let paint = |label: &str, selected| {
+            let node = chip(label, selected, Target::Settings);
+            let size = node.measure(&Ctx { fonts: &fonts });
+            let items = layout_at(&node, size.w, size.h, &fonts);
+            let text = items
+                .iter()
+                .find_map(|item| match item {
+                    Item::Text { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                text.x >= 2 && text.right() + 2 <= size.w,
+                "{label}: {text:?}"
+            );
+            items
+                .into_iter()
+                .find_map(|item| match item {
+                    Item::Rect {
+                        rect,
+                        style,
+                        tag: Some(Target::Settings),
+                    } => Some(((rect, text), style.border)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for label in ["Off", "Top", "Day", "Subtle", "Frequent"] {
+            let (off, plain) = paint(label, false);
+            let (on, mark) = paint(label, true);
+            assert_eq!(off, on);
+            assert!(plain.is_none());
+            let (_, ink) = mark.expect("selection mark");
+            assert!(theme::contrast(ink, theme::t().secondary_container) >= 3.0);
+        }
     }
 
     /// A fixed-height builder (one that passes width 0 to `Frame::size`) must
