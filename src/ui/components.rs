@@ -136,7 +136,19 @@ pub fn icon_button_colored(
 
 /// A 52×32 switch; `handle` is the animated 0..1 position (0 = off).
 pub fn switch_(on: bool, handle: f32, target: Target) -> Node {
+    switch_feedback(on, handle, target, Feedback::default())
+}
+
+/// [`switch_`] with explicit interaction feedback (the settings window keeps
+/// its own per-control state layers).
+pub fn switch_feedback(
+    on: bool,
+    handle: f32,
+    target: Target,
+    feedback: impl Into<Feedback>,
+) -> Node {
     let t = theme::t();
+    let feedback = feedback.into();
     let handle = handle.clamp(0.0, 1.0);
     let size = (16.0 + 8.0 * handle).round() as u32;
     let x = (8.0 + 12.0 * handle).round() as i32;
@@ -146,6 +158,7 @@ pub fn switch_(on: bool, handle: f32, target: Target) -> Node {
     } else {
         t.surface_container_highest
     };
+    let track = feedback.over(track, if on { t.on_primary } else { t.on_surface });
     let knob = if on { t.on_primary } else { t.outline };
     let mut f = Frame::new(
         Place::new(
@@ -168,14 +181,33 @@ pub fn switch_(on: bool, handle: f32, target: Target) -> Node {
 
 /// A slider track `width` px long with the value knob at `frac` (0..1).
 pub fn slider(width: u32, frac: f32, target: Target) -> Node {
+    slider_feedback(width, frac, target, Feedback::default())
+}
+
+/// [`slider`] with explicit interaction feedback.
+pub fn slider_feedback(
+    width: u32,
+    frac: f32,
+    target: Target,
+    feedback: impl Into<Feedback>,
+) -> Node {
     let t = theme::t();
+    let feedback = feedback.into();
     let frac = frac.clamp(0.0, 1.0);
     let w = width.max(20);
     let active = (w as f32 * frac).round() as u32;
     let thumb_x = ((w - 20) as f32 * frac).round() as i32;
+    let mut stack = Stack::new().align(Align::Start);
+    if let Some(veil) = feedback.veil(t.primary) {
+        stack = stack.child(
+            RectNode::new()
+                .size(w, 20)
+                .radius(theme::SHAPE_FULL)
+                .bg(veil),
+        );
+    }
     Frame::new(
-        Stack::new()
-            .align(Align::Start)
+        stack
             .child(
                 RectNode::new()
                     .size(w, 4)
@@ -839,12 +871,23 @@ pub fn divider(width: u32) -> Node {
 /// A 32 px chip. Some themes have nearly identical neutral and selected
 /// fills; mark only the selected choice with an inset stroke in its own ink.
 pub fn chip(label: &str, selected: bool, target: Target) -> Node {
+    chip_feedback(label, selected, target, Feedback::default())
+}
+
+/// [`chip`] with explicit interaction feedback.
+pub fn chip_feedback(
+    label: &str,
+    selected: bool,
+    target: Target,
+    feedback: impl Into<Feedback>,
+) -> Node {
     let t = theme::t();
     let (bg, ink) = if selected {
         (t.secondary_container, t.on_secondary_container)
     } else {
         (t.surface_container_high, t.on_surface_variant)
     };
+    let bg = feedback.into().over(bg, ink);
     let mut chip = Frame::new(
         TextNode::new(label)
             .size(theme::TYPE_BODY_MEDIUM)
@@ -885,6 +928,51 @@ mod tests {
             } if x == t => Some(*rect),
             _ => None,
         })
+    }
+
+    #[test]
+    fn feedback_retints_controls_without_resizing_their_hit_areas() {
+        let fonts = FontSet::new(painter(), painter());
+        let chip_area = |f: Feedback| {
+            let node = chip_feedback("Lively", true, Target::Settings, f);
+            let items = layout_at(&node, 90, 32, &fonts);
+            let r = rect_tagged(&items, &Target::Settings).expect("chip");
+            (r, items)
+        };
+        let (plain_r, plain) = chip_area(Feedback::default());
+        let (hov_r, hovered) = chip_area(Feedback(0.12));
+        assert_eq!(plain_r, hov_r);
+        assert_ne!(plain, hovered);
+        let plain_switch = layout_at(
+            &switch_feedback(false, 0.0, Target::Settings, Feedback::default()),
+            52,
+            32,
+            &fonts,
+        );
+        let hover_switch = layout_at(
+            &switch_feedback(false, 0.0, Target::Settings, Feedback(0.08)),
+            52,
+            32,
+            &fonts,
+        );
+        assert_ne!(plain_switch, hover_switch);
+        let plain_slider = layout_at(
+            &slider_feedback(180, 0.4, Target::Settings, Feedback::default()),
+            180,
+            20,
+            &fonts,
+        );
+        let hover_slider = layout_at(
+            &slider_feedback(180, 0.4, Target::Settings, Feedback(0.12)),
+            180,
+            20,
+            &fonts,
+        );
+        assert!(hover_slider.len() > plain_slider.len());
+        assert_eq!(
+            rect_tagged(&plain_slider, &Target::Settings),
+            rect_tagged(&hover_slider, &Target::Settings)
+        );
     }
 
     #[test]
