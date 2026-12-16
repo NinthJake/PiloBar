@@ -114,6 +114,226 @@ pub struct Buf<'a> {
     pub s: f32,
 }
 
+/// Reusable per-blit tap tables (no allocation per frame).
+struct CoverTaps {
+    x0: Vec<i32>,
+    x1: Vec<i32>,
+    wx: Vec<i32>,
+    rows: Vec<(u32, u32, u32)>,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn cover_lerp8(a: std::arch::x86_64::__m256i, b: std::arch::x86_64::__m256i, w: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let mask = _mm256_set1_epi32(0x00ff00ff);
+    let ag_mask = _mm256_set1_epi32(0xff00ff00u32 as i32);
+    let inv = _mm256_sub_epi32(_mm256_set1_epi32(256), w);
+    let a_rb = _mm256_and_si256(a, mask);
+    let b_rb = _mm256_and_si256(b, mask);
+    let rb = _mm256_srli_epi32(
+        _mm256_add_epi32(
+            _mm256_mullo_epi32(a_rb, inv),
+            _mm256_mullo_epi32(b_rb, w),
+        ),
+        8,
+    );
+    let rb = _mm256_and_si256(rb, mask);
+    let a_ag = _mm256_and_si256(_mm256_srli_epi32(a, 8), mask);
+    let b_ag = _mm256_and_si256(_mm256_srli_epi32(b, 8), mask);
+    let ag = _mm256_and_si256(
+        _mm256_add_epi32(
+            _mm256_mullo_epi32(a_ag, inv),
+            _mm256_mullo_epi32(b_ag, w),
+        ),
+        ag_mask,
+    );
+    _mm256_or_si256(rb, ag)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend4_avx(c: std::arch::x86_64::__m128i, d: std::arch::x86_64::__m128i, cov_v: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let one = _mm_set1_epi16(1);
+    let c257 = _mm_set1_epi16(257);
+    let c255 = _mm_set1_epi16(255);
+    let apply = |cc: __m128i, dd: __m128i| -> __m128i {
+        let mul = |x: __m128i, k: __m128i| -> __m128i {
+            let p = _mm_add_epi16(_mm_mullo_epi16(x, k), one);
+            _mm_mulhi_epu16(p, c257)
+        };
+        let sc = mul(cc, cov_v);
+        let sa = _mm_shufflehi_epi16(_mm_shufflelo_epi16(sc, 0xFF), 0xFF);
+        let inv = _mm_sub_epi16(c255, sa);
+        let db = mul(dd, inv);
+        _mm_add_epi16(sc, db)
+    };
+    let lo = apply(
+        _mm_unpacklo_epi8(c, zero),
+        _mm_unpacklo_epi8(d, zero),
+    );
+    let hi = apply(
+        _mm_unpackhi_epi8(c, zero),
+        _mm_unpackhi_epi8(d, zero),
+    );
+    _mm_packus_epi16(lo, hi)
+}
+
+/// Blend 4 opaque premultiplied source pixels (`c` alpha 255) over `d` with
+/// a constant coverage `cov`: `out = c*cov/255 + d*(255-cov)/255` per channel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend4_opaque_avx(
+    c: std::arch::x86_64::__m128i,
+    d: std::arch::x86_64::__m128i,
+    cov_v: std::arch::x86_64::__m128i,
+    inv_v: std::arch::x86_64::__m128i,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let one = _mm_set1_epi16(1);
+    let c257 = _mm_set1_epi16(257);
+    let mul = |x: __m128i, k: __m128i| -> __m128i {
+        let p = _mm_add_epi16(_mm_mullo_epi16(x, k), one);
+        _mm_mulhi_epu16(p, c257)
+    };
+    let half = |cc: __m128i, dd: __m128i| -> __m128i {
+        let sc = mul(cc, cov_v);
+        let db = mul(dd, inv_v);
+        _mm_add_epi16(sc, db)
+    };
+    let lo = half(
+        _mm_unpacklo_epi8(c, zero),
+        _mm_unpacklo_epi8(d, zero),
+    );
+    let hi = half(
+        _mm_unpackhi_epi8(c, zero),
+        _mm_unpackhi_epi8(d, zero),
+    );
+    _mm_packus_epi16(lo, hi)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn blit_cover_avx2(
+    dst: &mut [u32],
+    stride: usize,
+    buf_x0: u32,
+    buf_y0: u32,
+    buf_w: u32,
+    buf_h: u32,
+    r: Rect,
+    clip: Option<Rect>,
+    src: &[u32],
+    sw: u32,
+    taps: &CoverTaps,
+    eff: u8,
+    skew: f32,
+    window: f32,
+) {
+    use std::arch::x86_64::*;
+    let y_lo = r.y.max(buf_y0).max(clip.map_or(0, |c| c.y));
+    let y_hi = r.bottom().min(buf_h).min(clip.map_or(u32::MAX, |c| c.bottom()));
+    let x_lo_base = r.x.max(buf_x0).max(clip.map_or(0, |c| c.x));
+    let x_hi_base = r.right().min(buf_w).min(clip.map_or(u32::MAX, |c| c.right()));
+    if x_lo_base >= x_hi_base {
+        return;
+    }
+    let has_skew = skew.abs() > 1e-4;
+    let cov_v = _mm_set1_epi16(eff as i16);
+    let x0p = taps.x0.as_ptr();
+    let x1p = taps.x1.as_ptr();
+    let wxp = taps.wx.as_ptr();
+    let src_ptr = src.as_ptr() as *const i32;
+    for y in y_lo..y_hi {
+        let ry = (y - r.y) as usize;
+        let (sy0, sy1, wy) = *taps.rows.get_unchecked(ry);
+        let row0 = src_ptr.add(sy0 as usize * sw as usize);
+        let row1 = src_ptr.add(sy1 as usize * sw as usize);
+        let mut x_lo = x_lo_base;
+        let mut x_hi = x_hi_base;
+        if has_skew {
+            let t = (ry as f32 + 0.5) / r.h as f32;
+            let x0f = r.x as f32 + skew.max(0.0) * (1.0 - t);
+            x_lo = x_lo.max(x0f as u32);
+            x_hi = x_hi.min((x0f + window).ceil() as u32);
+            if x_lo >= x_hi {
+                continue;
+            }
+        }
+        let len = (x_hi - x_lo) as usize;
+        let xi0 = (x_lo - r.x) as usize;
+        let dst_row = dst.as_mut_ptr().add(y as usize * stride + x_lo as usize);
+        let wy_v = _mm256_set1_epi32(wy as i32);
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let idx0 = _mm256_loadu_si256(x0p.add(xi0 + i) as *const __m256i);
+            let idx1 = _mm256_loadu_si256(x1p.add(xi0 + i) as *const __m256i);
+            let wv = _mm256_loadu_si256(wxp.add(xi0 + i) as *const __m256i);
+            let a = _mm256_i32gather_epi32(row0, idx0, 4);
+            let b = _mm256_i32gather_epi32(row0, idx1, 4);
+            let c = _mm256_i32gather_epi32(row1, idx0, 4);
+            let d = _mm256_i32gather_epi32(row1, idx1, 4);
+            let top = cover_lerp8(a, b, wv);
+            let bot = cover_lerp8(c, d, wv);
+            let px8 = cover_lerp8(top, bot, wy_v);
+            let lo_src = _mm256_castsi256_si128(px8);
+            let hi_src = _mm256_extracti128_si256(px8, 1);
+            let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+            let opaque = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                _mm256_and_si256(px8, alpha_mask),
+                alpha_mask,
+            )) == -1;
+            if opaque && eff == 255 {
+                _mm_storeu_si128(dst_row.add(i) as *mut __m128i, lo_src);
+                _mm_storeu_si128(dst_row.add(i + 4) as *mut __m128i, hi_src);
+                i += 8;
+                continue;
+            }
+            let dlo = _mm_loadu_si128(dst_row.add(i) as *const __m128i);
+            let dhi = _mm_loadu_si128(dst_row.add(i + 4) as *const __m128i);
+            let (olo, ohi) = if opaque {
+                let inv_v = _mm_set1_epi16((255 - eff) as i16);
+                (
+                    blend4_opaque_avx(lo_src, dlo, cov_v, inv_v),
+                    blend4_opaque_avx(hi_src, dhi, cov_v, inv_v),
+                )
+            } else {
+                (
+                    blend4_avx(lo_src, dlo, cov_v),
+                    blend4_avx(hi_src, dhi, cov_v),
+                )
+            };
+            _mm_storeu_si128(dst_row.add(i) as *mut __m128i, olo);
+            _mm_storeu_si128(dst_row.add(i + 4) as *mut __m128i, ohi);
+            i += 8;
+        }
+        while i < len {
+            let x0 = *x0p.add(xi0 + i) as usize;
+            let x1 = *x1p.add(xi0 + i) as usize;
+            let wx = *wxp.add(xi0 + i) as u32;
+            let top = lerp_px(src[sy0 as usize * sw as usize + x0], src[sy0 as usize * sw as usize + x1], wx);
+            let bot = lerp_px(src[sy1 as usize * sw as usize + x0], src[sy1 as usize * sw as usize + x1], wx);
+            let c = lerp_px(top, bot, wy);
+            let mut one = [*dst_row.add(i)];
+            blend_cov_slice(&mut one, c, eff);
+            *dst_row.add(i) = one[0];
+            i += 1;
+        }
+    }
+}
+
+/// The packed bilinear lerp the renderer uses (weights 0..=256).
+#[inline(always)]
+fn lerp_px(a: Premul, b: Premul, w: u32) -> Premul {
+    let rb = ((a & 0x00ff00ff) * (256 - w) + (b & 0x00ff00ff) * w) >> 8 & 0x00ff00ff;
+    let ag = (((a >> 8) & 0x00ff00ff) * (256 - w) + ((b >> 8) & 0x00ff00ff) * w) & 0xff00ff00;
+    rb | ag
+}
+
 impl<'a> Buf<'a> {
     #[inline]
     /// A view over the whole of `px` (`w`×`h`, row stride `stride`).
@@ -311,7 +531,117 @@ impl<'a> Buf<'a> {
         // window one card-width wide inside the bounding rect.
         let window = (r.w as f32 - skew.max(0.0)).max(1.0);
         // Source positions and weights are the same down a column / along a
-        // row: work them out once, not per pixel.
+        // row: work them out once, not per pixel. Reused thread-local buffers
+        // keep the blit allocation-free.
+        thread_local! {
+            static TAPS: std::cell::RefCell<CoverTaps> = std::cell::RefCell::new(CoverTaps {
+                x0: Vec::new(),
+                x1: Vec::new(),
+                wx: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
+        let keep = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
+        if radius <= 0.0 {
+            TAPS.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let taps = &mut *guard;
+                taps.x0.clear();
+                taps.x1.clear();
+                taps.wx.clear();
+                taps.rows.clear();
+                taps.x0.reserve(r.w as usize);
+                taps.x1.reserve(r.w as usize);
+                taps.wx.reserve(r.w as usize);
+                for i in 0..r.w {
+                    let s = (ox + (i as f32 + 0.5) * k - 0.5).max(0.0);
+                    let f = s.floor();
+                    let a = (f as u32).min(sw - 1);
+                    taps.x0.push(a as i32);
+                    taps.x1.push(a.saturating_add(1).min(sw - 1) as i32);
+                    taps.wx.push(((s - f) * 256.0) as i32);
+                }
+                taps.rows.reserve(r.h as usize);
+                for i in 0..r.h {
+                    let s = (oy + (i as f32 + 0.5) * k - 0.5).max(0.0);
+                    let f = s.floor();
+                    let a = (f as u32).min(sh - 1);
+                    taps.rows
+                        .push((a, a.saturating_add(1).min(sh - 1), ((s - f) * 256.0) as u32));
+                }
+                let eff = ((255u32 * keep) >> 8) as u8;
+                #[cfg(target_arch = "x86_64")]
+                if is_x86_feature_detected!("avx2") {
+                    unsafe {
+                        blit_cover_avx2(
+                            self.px,
+                            self.stride as usize,
+                            self.x0,
+                            self.y0,
+                            self.w,
+                            self.h,
+                            r,
+                            clip,
+                            px,
+                            sw,
+                            taps,
+                            eff,
+                            skew,
+                            window,
+                        );
+                    }
+                    return;
+                }
+                // Portable scalar path.
+                let y_lo = r.y.max(self.y0).max(clip.map_or(0, |c| c.y));
+                let y_hi = r
+                    .bottom()
+                    .min(self.h)
+                    .min(clip.map_or(u32::MAX, |c| c.bottom()));
+                let x_lo_base = r.x.max(self.x0).max(clip.map_or(0, |c| c.x));
+                let x_hi_base = r
+                    .right()
+                    .min(self.w)
+                    .min(clip.map_or(u32::MAX, |c| c.right()));
+                if x_lo_base >= x_hi_base {
+                    return;
+                }
+                let has_skew = skew.abs() > 1e-4;
+                for y in y_lo..y_hi {
+                    let ry = (y - r.y) as usize;
+                    let (sy0, sy1, wy) = taps.rows[ry];
+                    let src_row0 = &px[sy0 as usize * sw as usize..];
+                    let src_row1 = &px[sy1 as usize * sw as usize..];
+                    let mut x_lo = x_lo_base;
+                    let mut x_hi = x_hi_base;
+                    if has_skew {
+                        let t = (ry as f32 + 0.5) / r.h as f32;
+                        let x0f = r.x as f32 + skew.max(0.0) * (1.0 - t);
+                        x_lo = x_lo.max(x0f as u32);
+                        x_hi = x_hi.min((x0f + window).ceil() as u32);
+                        if x_lo >= x_hi {
+                            continue;
+                        }
+                    }
+                    let xi0 = (x_lo - r.x) as usize;
+                    let len = (x_hi - x_lo) as usize;
+                    let dst_start = y as usize * self.stride as usize + x_lo as usize;
+                    let dst = &mut self.px[dst_start..dst_start + len];
+                    for (i, d) in dst.iter_mut().enumerate() {
+                        let x0 = taps.x0[xi0 + i] as usize;
+                        let x1 = taps.x1[xi0 + i] as usize;
+                        let wx = taps.wx[xi0 + i] as u32;
+                        let top = lerp_px(src_row0[x0], src_row0[x1], wx);
+                        let bot = lerp_px(src_row1[x0], src_row1[x1], wx);
+                        let c = lerp_px(top, bot, wy);
+                        let mut one = [*d];
+                        blend_cov_slice(&mut one, c, eff);
+                        *d = one[0];
+                    }
+                }
+            });
+            return;
+        }
         let taps = |n: u32, o: f32, last: u32| -> Vec<(u32, u32, u32)> {
             (0..n)
                 .map(|i| {
@@ -324,7 +654,6 @@ impl<'a> Buf<'a> {
         };
         let cols = taps(r.w, ox, sw - 1);
         let rows = taps(r.h, oy, sh - 1);
-        let keep = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
         let lerp = |a: u32, b: u32, w: u32| -> u32 {
             let rb = ((a & 0x00ff00ff) * (256 - w) + (b & 0x00ff00ff) * w) >> 8 & 0x00ff00ff;
             let ag =
@@ -647,6 +976,38 @@ impl<'a> Buf<'a> {
     }
 }
 
+
+/// Source-over one premultiplied pixel slice with a constant coverage value,
+/// using the exact arithmetic of [`Buf::blend_cov`].
+#[inline]
+fn blend_cov_slice(span: &mut [u32], src: Premul, cov: u8) {
+    let a = src >> 24;
+    let cov = cov as u32;
+    if cov == 255 && a == 255 {
+        for p in span.iter_mut() {
+            *p = src;
+        }
+        return;
+    }
+    let sa = a * cov / 255;
+    if sa == 0 {
+        return;
+    }
+    let inv = 255 - sa;
+    let sr = (src >> 16 & 0xFF) * cov / 255;
+    let sg = (src >> 8 & 0xFF) * cov / 255;
+    let sb = (src & 0xFF) * cov / 255;
+    for p in span.iter_mut() {
+        let d = *p;
+        let da = d >> 24;
+        let oa = sa + da * inv / 255;
+        let or_ = sr + (d >> 16 & 0xFF) * inv / 255;
+        let og = sg + (d >> 8 & 0xFF) * inv / 255;
+        let ob = sb + (d & 0xFF) * inv / 255;
+        *p = oa << 24 | or_ << 16 | og << 8 | ob;
+    }
+}
+
 /// sRGB transfer tables: 8-bit channel → linear light (0..=65535), and linear
 /// light → 8-bit channel. Built once; 64 KiB, which the bar's RSS can ignore.
 fn srgb_tables() -> &'static ([u16; 256], [u8; 65536]) {
@@ -880,6 +1241,196 @@ mod tests {
         let p = fb.pixel(5, 5);
         let r = (p >> 16) & 0xFF;
         assert!((110..=145).contains(&r), "half opacity, got {r}");
+    }
+
+    /// The original per-pixel cover blit, kept as the reference for the
+    /// fast/AVX2 path: same taps, same packed lerp, same `blend_cov`.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_cover_blit(
+        fb: &mut Framebuf,
+        r: Rect,
+        clip: Option<Rect>,
+        px: &[u32],
+        sw: u32,
+        sh: u32,
+        pan: f32,
+        skew: f32,
+        zoom: f32,
+        opacity: f32,
+    ) {
+        let k = (sw as f32 / r.w as f32).min(sh as f32 / r.h as f32) / zoom.clamp(0.1, 4.0);
+        let spare_x = (sw as f32 - r.w as f32 * k).max(0.0);
+        let spare_y = (sh as f32 - r.h as f32 * k).max(0.0);
+        let ox = spare_x / 2.0 + pan.clamp(-1.0, 1.0) * spare_x / 2.0;
+        let oy = spare_y / 2.0;
+        let window = (r.w as f32 - skew.max(0.0)).max(1.0);
+        let taps = |n: u32, o: f32, last: u32| -> Vec<(u32, u32, u32)> {
+            (0..n)
+                .map(|i| {
+                    let s = (o + (i as f32 + 0.5) * k - 0.5).max(0.0);
+                    let f = s.floor();
+                    let a = (f as u32).min(last);
+                    (a, (a + 1).min(last), ((s - f) * 256.0) as u32)
+                })
+                .collect()
+        };
+        let cols = taps(r.w, ox, sw - 1);
+        let rows = taps(r.h, oy, sh - 1);
+        let keep = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
+        let lerp = |a: u32, b: u32, w: u32| -> u32 {
+            let rb = ((a & 0x00ff00ff) * (256 - w) + (b & 0x00ff00ff) * w) >> 8 & 0x00ff00ff;
+            let ag =
+                (((a >> 8) & 0x00ff00ff) * (256 - w) + ((b >> 8) & 0x00ff00ff) * w) & 0xff00ff00;
+            rb | ag
+        };
+        for y in 0..r.h {
+            for x in 0..r.w {
+                let ax = r.x + x;
+                let ay = r.y + y;
+                if skew.abs() > 1e-4 {
+                    let t = (y as f32 + 0.5) / r.h as f32;
+                    let x0 = r.x as f32 + skew.max(0.0) * (1.0 - t);
+                    if ax < x0 as u32 || ax as f32 >= x0 + window {
+                        continue;
+                    }
+                }
+                if let Some(c) = clip {
+                    if ax < c.x || ay < c.y || ax >= c.right() || ay >= c.bottom() {
+                        continue;
+                    }
+                }
+                let (x0, x1, wx) = cols[x as usize];
+                let (y0, y1, wy) = rows[y as usize];
+                let (r0, r1) = ((y0 * sw) as usize, (y1 * sw) as usize);
+                let top = lerp(px[r0 + x0 as usize], px[r0 + x1 as usize], wx);
+                let bot = lerp(px[r1 + x0 as usize], px[r1 + x1 as usize], wx);
+                let c = lerp(top, bot, wy);
+                fb.view().blend_cov(ax, ay, c, ((255 * keep) >> 8) as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn cover_blit_fast_path_matches_the_scalar_reference() {
+        let (sw, sh) = (16u32, 12u32);
+        let opaque: Vec<u32> = (0..sw * sh)
+            .map(|i| {
+                let x = i % sw;
+                let y = i / sw;
+                0xFF00_0000
+                    | ((x * 13 + y * 5) & 0xFF) << 16
+                    | ((y * 17 + x * 3) & 0xFF) << 8
+                    | ((x * y + 40) & 0xFF)
+            })
+            .collect();
+        let translucent: Vec<u32> = (0..sw * sh)
+            .map(|i| {
+                let x = i % sw;
+                let y = i / sw;
+                let a = (60 + (x * 9 + y * 7) % 196) as u32;
+                let r = ((x * 13 + y * 5) % 256) as u32 * a / 255;
+                let g = ((y * 17 + x * 3) % 256) as u32 * a / 255;
+                let b = ((x * y + 40) % 256) as u32 * a / 255;
+                a << 24 | r << 16 | g << 8 | b
+            })
+            .collect();
+        struct Case {
+            r: Rect,
+            clip: Option<Rect>,
+            pan: f32,
+            skew: f32,
+            zoom: f32,
+            opacity: f32,
+        }
+        let cases = [
+            Case {
+                r: Rect::new(3, 2, 20, 14),
+                clip: Some(Rect::new(5, 3, 12, 10)),
+                pan: -0.7,
+                skew: 2.5,
+                zoom: 1.12,
+                opacity: 0.72,
+            },
+            Case {
+                r: Rect::new(0, 0, 30, 18),
+                clip: None,
+                pan: 0.0,
+                skew: 0.0,
+                zoom: 1.0,
+                opacity: 1.0,
+            },
+            Case {
+                r: Rect::new(4, 1, 17, 22),
+                clip: Some(Rect::new(0, 0, 32, 24)),
+                pan: 0.9,
+                skew: 4.0,
+                zoom: 1.12,
+                opacity: 1.0,
+            },
+            Case {
+                r: Rect::new(2, 2, 19, 13),
+                clip: None,
+                pan: -1.0,
+                skew: 1.0,
+                zoom: 1.3,
+                opacity: 0.2,
+            },
+        ];
+        for src in [&opaque, &translucent] {
+            for case in &cases {
+                let (pw, ph) = (40u32, 30u32);
+                let bg = |fb: &mut Framebuf| {
+                    for y in 0..ph {
+                        for x in 0..pw {
+                            fb.view().blend(
+                                x,
+                                y,
+                                [(x * 5) as u8, (y * 7) as u8, 90, 255],
+                            );
+                        }
+                    }
+                };
+                let mut fast = Framebuf::new(pw, ph);
+                bg(&mut fast);
+                let mut reference = fast.clone();
+                reference_cover_blit(
+                    &mut reference,
+                    case.r,
+                    case.clip,
+                    src,
+                    sw,
+                    sh,
+                    case.pan,
+                    case.skew,
+                    case.zoom,
+                    case.opacity,
+                );
+                fast.view().blit_cover(
+                    case.r,
+                    0.0,
+                    case.clip,
+                    src,
+                    sw,
+                    sh,
+                    case.pan,
+                    case.skew,
+                    case.zoom,
+                    case.opacity,
+                );
+                for y in 0..ph {
+                    for x in 0..pw {
+                        assert_eq!(
+                            fast.pixel(x, y),
+                            reference.pixel(x, y),
+                            "cover blit differs at ({x}, {y}) pan={} skew={} opacity={}",
+                            case.pan,
+                            case.skew,
+                            case.opacity
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
