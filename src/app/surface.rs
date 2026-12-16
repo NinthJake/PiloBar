@@ -314,12 +314,14 @@ impl Surf {
         surface.set_buffer_scale(s.round() as i32);
         surface.attach(Some(&wl), 0, 0);
         let damage = changed.unwrap_or(Rect::new(0, 0, lw, lh));
-        surface.damage(
-            damage.x as i32,
-            damage.y as i32,
-            damage.w as i32,
-            damage.h as i32,
-        );
+        if damage.w > 0 && damage.h > 0 {
+            surface.damage(
+                damage.x as i32,
+                damage.y as i32,
+                damage.w as i32,
+                damage.h as i32,
+            );
+        }
         if self.frame_cb.is_none() {
             self.frame_cb = Some(surface.frame(qh, id));
         }

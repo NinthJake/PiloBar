@@ -128,7 +128,23 @@ impl AppState {
                             } else {
                                 damage(&self.outs[i].overlay.prev_items, &scene.items, fonts)
                             };
-                            if prev_empty || changed.is_some() {
+                            // The carousel's spring tail can move sub-pixel for
+                            // several refreshes while the rounded card boxes,
+                            // fades and pans stay identical. Still commit a
+                            // no-op frame on the compositor's clock: skipping
+                            // identical frames would drop its frame callback,
+                            // and the eventual 1 px snap would land with no
+                            // frame in between (a visible cadence hole).
+                            let spring_active = self.model.panel
+                                == Some(crate::model::Panel::Wallpaper)
+                                && (self.wall_scroll.is_active()
+                                    || self.wall_cards.is_active());
+                            if prev_empty || changed.is_some() || spring_active {
+                                let changed = if changed.is_none() && !prev_empty {
+                                    Some(Rect::new(0, 0, 0, 0))
+                                } else {
+                                    changed
+                                };
                                 jobs.push(Job {
                                     idx: i,
                                     kind: Kind::Overlay,
