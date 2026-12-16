@@ -154,9 +154,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         let was_animating = app.any_active();
         let repeating = app.keyboard.repeating();
-        let timeout = if was_animating || repeating {
+        let timeout = if repeating {
             8
-        } else if app.frames_pending() {
+        } else if was_animating || app.frames_pending() {
+            // Frame callbacks wake the poll on the compositor's clock; the
+            // timeout only has to keep animations moving when no callback is
+            // coming (a hidden surface or a withheld frame).
             20
         } else if let Some(ms) = app.next_deadline_ms() {
             ms.min(60_000).max(1)

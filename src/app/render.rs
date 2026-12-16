@@ -21,12 +21,15 @@ struct Job {
 impl AppState {
     pub fn render(&mut self, qh: &QueueHandle<Self>) {
         // Pull fresh service state once per frame; only redraw what changed.
-        let snap = self.services.snapshot();
-        if snap.net != self.model.net
-            || snap.bt != self.model.bt
-            || snap.audio != self.model.audio
-            || snap.brightness != self.model.brightness
-        {
+        // The unchanged check locks and compares without cloning (this runs on
+        // every loop tick while an animation drains).
+        if !self.services.matches(
+            &self.model.net,
+            &self.model.bt,
+            &self.model.audio,
+            &self.model.brightness,
+        ) {
+            let snap = self.services.snapshot();
             let vol_drag = self
                 .services
                 .pending_volume
@@ -110,32 +113,42 @@ impl AppState {
 
             // ------------------------------------------------ overlay --
             {
-                let surf = &self.outs[i].overlay;
+                let overlay = &self.outs[i].overlay;
                 if overlay_wanted(self, i) {
-                    if surf.conf_px.is_none() {
+                    if overlay.conf_px.is_none() {
                         map.push((i, Kind::Overlay));
-                    } else if surf.ready() || surf.prev_items.is_empty() {
+                    } else if overlay.ready() || overlay.prev_items.is_empty() {
                         if let Some(scene) = crate::panels::build(self, i) {
-                            // The overlay is mostly transparent: repaint it in
-                            // full so a moved/closed panel cannot leave pixels
-                            // in the other buffer slot.
-                            jobs.push(Job {
-                                idx: i,
-                                kind: Kind::Overlay,
-                                items: scene.items,
-                                hits: scene.hits,
-                                input: vec![[
-                                    0,
-                                    0,
-                                    self.outs[i].screen_w as i32,
-                                    self.outs[i].screen_h as i32,
-                                ]],
-                                changed: None,
-                                scroll: None,
-                            });
+                            let prev_empty = self.outs[i].overlay.prev_items.is_empty();
+                            // Diff like the bar: a hover or a moving card only
+                            // repaints the region that changed, and an identical
+                            // frame is not presented at all.
+                            let changed = if prev_empty {
+                                None
+                            } else {
+                                damage(&self.outs[i].overlay.prev_items, &scene.items, fonts)
+                            };
+                            if prev_empty || changed.is_some() {
+                                jobs.push(Job {
+                                    idx: i,
+                                    kind: Kind::Overlay,
+                                    items: scene.items,
+                                    hits: scene.hits,
+                                    input: vec![[
+                                        0,
+                                        0,
+                                        self.outs[i].screen_w as i32,
+                                        self.outs[i].screen_h as i32,
+                                    ]],
+                                    changed,
+                                    scroll: None,
+                                });
+                            } else {
+                                self.outs[i].overlay.change = Change::Nothing;
+                            }
                         }
                     }
-                } else if surf.buffers.is_some() || surf.conf_px.is_some() {
+                } else if overlay.buffers.is_some() || overlay.conf_px.is_some() {
                     unmap.push((i, Kind::Overlay));
                 }
             }
