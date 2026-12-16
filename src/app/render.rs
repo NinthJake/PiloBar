@@ -21,12 +21,15 @@ struct Job {
 impl AppState {
     pub fn render(&mut self, qh: &QueueHandle<Self>) {
         // Pull fresh service state once per frame; only redraw what changed.
-        let snap = self.services.snapshot();
-        if snap.net != self.model.net
-            || snap.bt != self.model.bt
-            || snap.audio != self.model.audio
-            || snap.brightness != self.model.brightness
-        {
+        // The unchanged check locks and compares without cloning (this runs on
+        // every loop tick while an animation drains).
+        if !self.services.matches(
+            &self.model.net,
+            &self.model.bt,
+            &self.model.audio,
+            &self.model.brightness,
+        ) {
+            let snap = self.services.snapshot();
             let vol_drag = self
                 .services
                 .pending_volume
