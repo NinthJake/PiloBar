@@ -87,18 +87,22 @@ impl Damage {
     }
 
     pub fn frame(&mut self, slot: usize, changed: Rect) -> Rect {
-        let repaint = self
-            .pending
-            .get(slot)
-            .copied()
-            .flatten()
-            .map_or(changed, |p| Rect::union(p, changed));
+        // A zero-area change is a no-op frame (the overlay's spring tail):
+        // it must not be unioned into pending rects, because a zero rect at
+        // the origin would stretch every pending damage box to (0, 0).
+        let changed = (changed.w > 0 && changed.h > 0).then_some(changed);
+        let repaint = match (self.pending.get(slot).copied().flatten(), changed) {
+            (Some(p), Some(c)) => Rect::union(p, c),
+            (Some(p), None) => p,
+            (None, Some(c)) => c,
+            (None, None) => Rect::new(0, 0, 0, 0),
+        };
         for (i, p) in self.pending.iter_mut().enumerate() {
-            *p = if i == slot {
-                None
-            } else {
-                Some(p.map_or(changed, |q| Rect::union(q, changed)))
-            };
+            if i == slot {
+                *p = None;
+            } else if let Some(c) = changed {
+                *p = Some(p.map_or(c, |q| Rect::union(q, c)));
+            }
         }
         repaint
     }
@@ -314,12 +318,14 @@ impl Surf {
         surface.set_buffer_scale(s.round() as i32);
         surface.attach(Some(&wl), 0, 0);
         let damage = changed.unwrap_or(Rect::new(0, 0, lw, lh));
-        surface.damage(
-            damage.x as i32,
-            damage.y as i32,
-            damage.w as i32,
-            damage.h as i32,
-        );
+        if damage.w > 0 && damage.h > 0 {
+            surface.damage(
+                damage.x as i32,
+                damage.y as i32,
+                damage.w as i32,
+                damage.h as i32,
+            );
+        }
         if self.frame_cb.is_none() {
             self.frame_cb = Some(surface.frame(qh, id));
         }
@@ -722,6 +728,37 @@ mod scale_tests {
                 "buffer is the logical size x {s}"
             );
         }
+    }
+
+    #[test]
+    fn a_zero_area_change_never_stretches_pending_damage_to_the_origin() {
+        use super::{Damage, Rect};
+        let card = Rect::new(700, 327, 1100, 800);
+        let mut d = Damage {
+            pending: vec![Some(card), None],
+        };
+        // No-op frame on slot 0: repaints exactly the card delta, clears slot
+        // 0, and leaves slot 1's pending damage untouched.
+        let r = d.frame(0, Rect::new(0, 0, 0, 0));
+        assert_eq!(r, card);
+        assert_eq!(d.pending[0], None);
+        assert_eq!(d.pending[1], None);
+        // Next no-op on slot 1: empty repaint, still no origin stretch.
+        let r = d.frame(1, Rect::new(0, 0, 0, 0));
+        assert_eq!(r, Rect::new(0, 0, 0, 0));
+        assert_eq!(d.pending[1], None);
+        // A real change still unions and propagates to the other slot.
+        let delta = Rect::new(10, 20, 30, 40);
+        let r = d.frame(0, delta);
+        assert_eq!(r, delta);
+        assert_eq!(d.pending[0], None);
+        assert_eq!(d.pending[1], Some(delta));
+        // A no-op frame on slot 1 while a delta is pending repaints the delta
+        // (no stretch to the origin) and clears slot 1.
+        let r = d.frame(1, Rect::new(0, 0, 0, 0));
+        assert_eq!(r, delta);
+        assert_eq!(d.pending[1], None);
+        assert_eq!(d.pending[0], None);
     }
 
     #[test]
