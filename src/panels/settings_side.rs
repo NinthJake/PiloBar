@@ -30,7 +30,7 @@ use crate::ui::render::fb::Rect;
 use crate::ui::render::font::Family;
 use crate::ui::scene::style::Insets;
 use crate::ui::scene::{
-    self, Align, Column, Corners, Frame, HAlign, Node, Row as SRow, TextNode,
+    self, Align, Column, Frame, HAlign, Node, Row as SRow, TextNode,
 };
 use crate::ui::theme::{self, Feedback};
 
@@ -1006,18 +1006,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     d.fixed_scroll.set(scroll);
     d.fixed_scroll_max.set(scroll_max);
 
-    let (tl, bl) = match edge {
-        Edge::Top => (0.0, theme::SHAPE_LG),
-        Edge::Bottom => (theme::SHAPE_LG, 0.0),
-    };
     let card: Node = Frame::new(Node::Spacer)
         .size(w, h)
-        .corners(Corners {
-            tl,
-            bl,
-            tr: 0.0,
-            br: 0.0,
-        })
+        .corners(crate::panels::dashboard::card_corners(edge))
         .bg(config::alpha(
             tk.surface_container_base(),
             settings::opacity().clamp(0.0, 1.0),
@@ -1043,11 +1034,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
         &app.fonts,
     ));
 
-    let t = app.panel_t.value().clamp(0.0, 1.0);
-    let x_off = ((1.0 - t) * w as f32).round() as u32;
-    if x_off > 0 {
-        scene::translate_items(&mut items, x_off, 0);
-    }
+    let x_off = crate::panels::dashboard::slide_in(app, w, &mut items);
     let hits = hits_for(&items, scrolled, fixed_end, scroll, viewport);
     let visible_w = w.saturating_sub(x_off);
     let input = if visible_w == 0 {
@@ -1109,6 +1096,8 @@ impl AppState {
         if mode == DashMode::Settings {
             crate::services::power_profile_refresh(&self.services, None);
         }
+        // The two faces have their own widths.
+        self.apply_dashboard_edge();
         self.dirty_all();
     }
 
