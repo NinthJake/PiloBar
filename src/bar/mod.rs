@@ -194,11 +194,10 @@ fn bar_away(auto_hidden: bool, auto_slide: f32, picker_away: f32) -> (f32, bool)
 
 /// Width of the flush bar's docked rule: the whole bar, or only up to the
 /// dashboard (anchored at the right edge) while it is open.
-fn flush_rule_width(w: u32, sidebar_open: bool) -> u32 {
-    if sidebar_open {
-        w.saturating_sub(config::DASH_W)
-    } else {
-        w
+fn flush_rule_width(w: u32, sidebar: Option<u32>) -> u32 {
+    match sidebar {
+        Some(sw) => w.saturating_sub(sw),
+        None => w,
     }
 }
 
@@ -299,7 +298,7 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
             let y = if on_top { h - 2 } else { 0 };
             // The fill above still spans the whole bar; only the rule stops
             // at the sidebar so the two surfaces read as one.
-            let rule_w = flush_rule_width(w, sidebar_open);
+            let rule_w = flush_rule_width(w, sidebar_open.then(|| app.sidebar_w()));
             if rule_w > 0 {
                 items.push(Item::Rect {
                     rect: Rect::new(0, y, rule_w, 2),
@@ -484,11 +483,11 @@ mod tests {
     #[test]
     fn the_flush_rule_stops_where_the_sidebar_begins() {
         // Closed: the rule spans the bar exactly as before.
-        assert_eq!(flush_rule_width(2560, false), 2560);
+        assert_eq!(flush_rule_width(2560, None), 2560);
         // Open: it ends at screen_w - DASH_W, the sidebar's left edge.
-        assert_eq!(flush_rule_width(2560, true), 2560 - DASH_W);
+        assert_eq!(flush_rule_width(2560, Some(DASH_W)), 2560 - DASH_W);
         // A bar narrower than the sidebar draws no rule at all.
-        assert_eq!(flush_rule_width(DASH_W, true), 0);
-        assert_eq!(flush_rule_width(DASH_W - 10, true), 0);
+        assert_eq!(flush_rule_width(DASH_W, Some(DASH_W)), 0);
+        assert_eq!(flush_rule_width(DASH_W - 10, Some(DASH_W)), 0);
     }
 }

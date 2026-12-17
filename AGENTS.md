@@ -61,18 +61,23 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   (`model.dashboard.mode == DashMode::Settings`, `src/panels/settings_side.rs`):
   the gear and `pilo toggle settings` open it (the bar's network/sound icons
   or `toggle dashboard` switch it back to Control), `pilo toggle
-  settings-window` and the footer's "All settings…" open the old window. One
-  expandable group per Settings page (one open at a time), a search pill that
-  filters every control, controls are `Target::Set(Ctl)`. Keyboard: Tab/Up/Down
+  settings-window` and the footer's "All settings…" open the window. The
+  structure is `src/settings_groups.rs`, shared with the window: seven
+  `Group`s (Appearance, Bar, Clock & calendar, Launcher, Displays, System,
+  Pilo), each with sub-`Page`s (the window's heading tabs), and one
+  `CONTROLS` table (label → page) that both searches read. The sidebar always
+  opens with every group collapsed (one open at a time), has a search pill
+  over every control (labels not inline become a "Label ↗" button into the
+  window's page), and controls are `Target::Set(Ctl)`. Deep editors are
+  buttons that open the window on a sub-page (`Ctl::OpenPage`): Bar's "Widget
+  layout… ↗" (Layout), Displays' "Configure… ↗", Pilo's file/backup/reset
+  (`Ctl::OpenReset` opens the reset prompt). Displays' "Arrange…" runs
+  `toggle arrange`; its monitor chips toggle a monitor. Keyboard: Tab/Up/Down
   move a focus ring over `slots()`, Left/Right step a choice or nudge a
   slider, Enter/Space press, typing searches, Escape leaves search, then
-  focus, then closes. The Layout section is three expandable lists (Left/
-  Center/Right) over the window's own `settings::{add,remove,move}_widget`
-  (+ `move_widget_to` for the drag, `move_widget_across` for "Move to…"): drag
-  a row (`input.dragging_layout`, whole rows from the press), up/down/move/×
-  buttons, "Add widget"; each button is a focus stop. The Displays section reuses the window's
-  `display_*_op` edits; its Arrange row runs `toggle arrange` (the window's
-  Displays page until that panel exists).
+  focus, then closes. The window's Layout editor has drag, up/down, a "→"
+  move-to-next-section button and ×. Adding an inline sidebar row needs its
+  label in `CONTROLS` (a test checks it).
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared

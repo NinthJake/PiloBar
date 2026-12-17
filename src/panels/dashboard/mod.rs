@@ -68,6 +68,49 @@ pub struct DashboardScene {
     pub scroll: Option<DashScroll>,
 }
 
+/// The card's corners. Joined to a flush bar only the corners away from the
+/// bar are rounded and the fill is the bar's own, so the join has no seam; a
+/// floating card (centred/islands bar) is rounded all round.
+pub(crate) fn card_corners(edge: Edge) -> Corners {
+    let r = theme::SHAPE_LG;
+    if crate::app::sidebar_floating() {
+        return Corners {
+            tl: r,
+            tr: r,
+            bl: r,
+            br: r,
+        };
+    }
+    let (tl, bl) = match edge {
+        Edge::Top => (0.0, r),
+        Edge::Bottom => (r, 0.0),
+    };
+    Corners {
+        tl,
+        bl,
+        tr: 0.0,
+        br: 0.0,
+    }
+}
+
+/// Slide the content in from the right edge while the surface keeps its
+/// width (so no buffer reallocation and no Configure per frame). A floating
+/// card also travels its gap to the screen edge and fades, so no edge of it
+/// is ever cut. Returns the x offset the content is shifted by.
+pub(crate) fn slide_in(app: &AppState, w: u32, items: &mut Vec<Item>) -> u32 {
+    let t = app.panel_t.value().clamp(0.0, 1.0);
+    let floating = crate::app::sidebar_floating();
+    let travel = w + if floating { config::SIDEBAR_GAP } else { 0 };
+    let x_off = ((1.0 - t) * travel as f32).round() as u32;
+    if x_off > 0 {
+        scene::translate_items(items, x_off, 0);
+    }
+    if floating && config::motion_on() {
+        scene::fade_items(items, t);
+    }
+    x_off
+}
+
 pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     if app.model.dashboard.mode == crate::model::DashMode::Settings {
         return crate::panels::settings_side::build(app, out_idx);
@@ -163,18 +206,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
 
     // Joined to the bar: only the corners away from the bar are rounded, and
     // the fill is the bar's own so the join has no seam.
-    let (tl, bl) = match edge {
-        Edge::Top => (0.0, theme::SHAPE_LG),
-        Edge::Bottom => (theme::SHAPE_LG, 0.0),
-    };
     let card: Node = Frame::new(Node::Spacer)
         .size(w, h)
-        .corners(Corners {
-            tl,
-            bl,
-            tr: 0.0,
-            br: 0.0,
-        })
+        .corners(card_corners(edge))
         .bg(config::alpha(
             tk.surface_container_base(),
             crate::settings::opacity().clamp(0.0, 1.0),
@@ -242,11 +276,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
 
     // Slide: content enters from the right edge while the surface keeps its
     // width (so no buffer reallocation and no Configure per frame).
-    let t = app.panel_t.value().clamp(0.0, 1.0);
-    let x_off = ((1.0 - t) * w as f32).round() as u32;
-    if x_off > 0 {
-        scene::translate_items(&mut items, x_off, 0);
-    }
+    let x_off = slide_in(app, w, &mut items);
 
     let hits = hits_for(&items, scrolled, fixed_end, scroll, viewport);
     let visible_w = w.saturating_sub(x_off);
