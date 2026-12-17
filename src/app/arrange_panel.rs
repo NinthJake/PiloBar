@@ -50,11 +50,35 @@ impl AppState {
         let Some(d) = self.arrange_drag.take() else {
             return false;
         };
-        if let Some(notice) = d.finish(self) {
-            self.arrange_notice = notice;
+        if let Some(done) = d.finish(self) {
+            self.arrange_notice = done.notice.clone();
+            self.commit_dropped(&done);
         }
         self.arrange_dirty();
         true
+    }
+
+    /// Show a drop's layout at once, in the shared compositor state too (the
+    /// frame loop would otherwise put the old positions back on its next
+    /// sync), and ask for the real state to confirm it. A monitor move sends
+    /// no event of its own, so the confirmation is requested explicitly.
+    pub fn commit_dropped(&mut self, done: &crate::arrange::Dropped) {
+        let apply = |monitors: &mut Vec<crate::services::compositor::Monitor>| {
+            for (i, (x, y)) in &done.moved {
+                if let Some(m) = monitors.get_mut(*i) {
+                    m.x = *x;
+                    m.y = *y;
+                }
+            }
+        };
+        if let Ok(mut s) = self.comp_state.lock() {
+            apply(&mut s.monitors);
+        }
+        apply(&mut self.model.comp.monitors);
+        if let Some(b) = self.comp_backend.as_ref() {
+            b.refresh_soon();
+        }
+        self.dirty_all();
     }
 
     /// Escape cancels a drag in progress; true when it did.

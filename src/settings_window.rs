@@ -703,9 +703,9 @@ impl SettingsWindow {
         let Some(d) = self.display_drag.take() else {
             return;
         };
-        if let Some(notice) = d.finish(app) {
-            self.notice = notice;
-            app.dirty_all();
+        if let Some(done) = d.finish(app) {
+            self.notice = done.notice.clone();
+            app.commit_dropped(&done);
         }
         self.surf.change = Change::Full;
     }
