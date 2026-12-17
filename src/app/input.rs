@@ -346,10 +346,10 @@ impl AppState {
             let n = self.model.dashboard.history.len();
             if n > 0 {
                 let rows = self.model.dashboard.history_rows.get().max(1);
-                // An open row is taller, so fewer rows show: let the list
-                // reach the last entry then.
-                let page = if self.model.dashboard.history_open.is_some() { 1 } else { rows };
-                let max = n.saturating_sub(page) as i32;
+                // The open row pins where the list starts, so scrolling
+                // closes it instead of moving a hidden offset.
+                self.model.dashboard.history_open = None;
+                let max = n.saturating_sub(rows) as i32;
                 let cur = self.model.dashboard.history_scroll as i32;
                 let step = if up { -1 } else { 1 };
                 self.model.dashboard.history_scroll = (cur + step).clamp(0, max) as usize;

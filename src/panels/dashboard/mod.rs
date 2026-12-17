@@ -684,8 +684,9 @@ fn clear_all_button(app: &AppState) -> Node {
 
 /// The slot at the row's right: the age, replaced by the × while hovered.
 const TRAIL_W: u32 = 36;
-/// Room taken beside the text: insets, the 32 px chip and the two gaps.
-const ROW_SIDE: u32 = 32 + 32 + 12 + 12;
+/// Room taken beside the text: insets, the 32 px chip and the row's three gaps
+/// (a spacer has one on each side).
+const ROW_SIDE: u32 = 32 + 32 + 3 * 12;
 
 /// The open row's wrapped body and its height. The body is wrapped over the
 /// text column (a long word is elided) and cut to what the list can hold.
@@ -784,7 +785,8 @@ fn history_row(
         h.app.clone()
     };
     let first = crate::history::first_line(&h.body);
-    let summary = if h.summary.is_empty() {
+    let no_summary = h.summary.is_empty();
+    let summary = if no_summary {
         first.clone()
     } else {
         crate::history::plain(&h.summary)
@@ -834,7 +836,7 @@ fn history_row(
             (Align::Start, 8 + lt + 1 + ls + 4 + ls * n + 8)
         }
         None => {
-            let line = if first.is_empty() {
+            let line = if first.is_empty() || no_summary {
                 format!("{app_name} · {age}")
             } else {
                 first
