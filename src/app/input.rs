@@ -359,6 +359,9 @@ impl AppState {
                 self.dirty_all();
             }
         }
+        if self.arrange_drag.is_some() {
+            self.arrange_motion(x as f32, y as f32);
+        }
         self.update_hover();
     }
 
@@ -376,6 +379,12 @@ impl AppState {
             return;
         }
         if let Some(hit) = self.active_hit() {
+            if let Target::ArrangeMon(i) = hit.target {
+                if self.arrange_press(i, self.input.pos.0, self.input.pos.1) {
+                    self.input.pressed = None;
+                    return;
+                }
+            }
             if let Some(i) = Self::slider_focus_index(&hit.target) {
                 if self.model.dashboard.slider_focus != Some(i) {
                     self.model.dashboard.slider_focus = Some(i);
@@ -419,6 +428,10 @@ impl AppState {
                 w.on_release(self, self.input.pos.0, self.input.pos.1, 0);
                 self.settings_win = Some(w);
             }
+            return;
+        }
+        if self.arrange_release() {
+            self.input.pressed = None;
             return;
         }
         let released = self.active_hit();
@@ -861,7 +874,7 @@ impl AppState {
                 // it landed on, on release.
                 services::brightness_set(&self.services, self.model.brightness.percent, true);
             }
-            Target::DashHistory => {}
+            Target::DashHistory | Target::ArrangeMon(_) => {}
             Target::DashHistoryRow(i) => {
                 // One row open at a time; the same row again closes it.
                 let d = &mut self.model.dashboard;
@@ -1147,6 +1160,9 @@ impl AppState {
             {
                 self.model.dashboard.slider_focus = None;
                 self.dirty_all();
+                return;
+            }
+            if self.arrange_cancel() {
                 return;
             }
             if self.model.panel.is_some() {

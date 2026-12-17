@@ -1,5 +1,6 @@
 //! Orchestration: surface set-up, the frame loop, panel state, IPC.
 
+pub mod arrange_panel;
 pub mod control;
 pub mod input;
 pub mod outs;
@@ -133,6 +134,9 @@ pub struct AppState {
     /// The apply sequence (T30): the chosen card growing to the output, the
     /// layer landing under it, the bar, then the monitor going back.
     pub picker_fill: Option<PickerFill>,
+    /// The monitor being dragged on the arrange canvas, and its last result.
+    pub arrange_drag: Option<crate::arrange::DisplayDrag>,
+    pub arrange_notice: String,
     /// A picker prefetch the worker is decoding, so it is asked for once:
     /// (output, picture, width, height).
     pub wall_preview_asked: Option<(usize, PathBuf, u32, u32)>,
@@ -203,6 +207,8 @@ impl AppState {
             wall_cards: crate::panels::wallpaper::Carousel::default(),
             picker_screen: Takeover::default(),
             picker_fill: None,
+            arrange_drag: None,
+            arrange_notice: String::new(),
             wall_preview_asked: None,
             dash_off: Vec::new(),
         };
@@ -829,6 +835,7 @@ impl AppState {
             || self.flare.is_active()
             || self.panel_t.is_active()
             || self.picker_fill.is_some()
+            || self.arrange_drag.is_some()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
             || self.outs.iter().any(|o| o.picker_away.is_active())
@@ -908,6 +915,7 @@ impl AppState {
         if self.picker_fill.is_none() {
             self.panel_t.step(dt);
         }
+        self.arrange_step();
         self.step_wallpaper_anim(dt);
         // The picker's apply sequence (T30) rides the same clock: it reads the
         // wallpaper layer's state, so it steps after the fades.
@@ -1347,7 +1355,7 @@ impl AppState {
         }
         // The launcher gets immediate keyboard focus; other panels take it on
         // demand (clicking a text field).
-        let kb = if matches!(panel, Panel::Launcher | Panel::Wallpaper) {
+        let kb = if matches!(panel, Panel::Launcher | Panel::Wallpaper | Panel::Arrange) {
             KeyboardInteractivity::Exclusive
         } else {
             KeyboardInteractivity::OnDemand

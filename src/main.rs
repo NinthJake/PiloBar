@@ -10,6 +10,7 @@ mod app;
 mod bar;
 mod config;
 mod file_search;
+mod arrange;
 mod history;
 mod holidays;
 mod ipc;
