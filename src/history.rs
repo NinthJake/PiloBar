@@ -47,21 +47,23 @@ pub fn plain(body: &str) -> String {
     while let Some(c) = rest.chars().next() {
         if c == '<' {
             if let Some(end) = rest.find('>') {
-                let tag = rest[1..end].trim().trim_end_matches('/').trim().to_ascii_lowercase();
-                let name = tag.split_whitespace().next().unwrap_or("");
-                let name = name.trim_start_matches('/');
-                // Only a tag that is nothing but its name may be bare; the
-                // ones that take attributes may have them. "a<b and c>d"
-                // is text, not a <b> tag.
-                let bare = tag.trim_start_matches('/').trim() == name;
+                let tag = rest[1..end].trim().to_ascii_lowercase();
+                let name = tag.trim_start_matches('/');
+                let closing = tag.starts_with('/');
+                // The spec's markup only: <b> <i> <u> <br>, <a href=…> and
+                // <img src=… alt=…>, plus the closing tags. Anything else
+                // ("<a few>", "<b and c>") is text.
+                let attr = |n: &str| name.strip_prefix(n).filter(|r| r.starts_with(char::is_whitespace));
                 let known = !tag.contains('\n')
-                    && match name {
-                        "b" | "i" | "u" | "br" | "p" => bare,
-                        "a" | "img" | "span" => true,
-                        _ => false,
+                    && if closing {
+                        matches!(name, "b" | "i" | "u" | "a")
+                    } else {
+                        matches!(name.trim_end_matches('/').trim(), "b" | "i" | "u" | "br")
+                            || attr("a").is_some_and(|r| r.contains("href"))
+                            || attr("img").is_some_and(|r| r.contains("src"))
                     };
                 if known {
-                    if name == "br" {
+                    if name.trim_end_matches('/').trim() == "br" {
                         out.push('\n');
                     }
                     rest = &rest[end + 1..];
@@ -275,6 +277,8 @@ mod tests {
         assert_eq!(plain("<b>bold</b> <a href=\"x\">link</a><br/>next"), "bold link\nnext");
         assert_eq!(plain("1 < 2 & 3"), "1 < 2 & 3", "a bare < or & stays");
         assert_eq!(plain("a<b and c>d"), "a<b and c>d");
+        assert_eq!(plain("go <a few> words <p>x</p>"), "go <a few> words <p>x</p>");
+        assert_eq!(plain("<img src=\"x\" alt=\"y\"/>z"), "z");
         assert_eq!(plain("Tom & Jérôme ééé"), "Tom & Jérôme ééé");
         assert_eq!(plain("&amp;gt;"), "&gt;", "decoded once");
         assert_eq!(first_line("\n  \n 🔔 pilo\nworkspace 1"), "🔔 pilo");
