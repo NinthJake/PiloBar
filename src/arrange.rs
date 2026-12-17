@@ -35,6 +35,9 @@ impl CanvasMap {
 
 pub struct DisplayDrag {
     pub idx: usize,
+    /// The dragged monitor's name: the index shifts when an earlier output
+    /// unplugs, the name does not.
+    pub name: String,
     pub start_pointer: (f32, f32),
     pub start_pos: (i32, i32),
     pub pos: (i32, i32),
@@ -620,6 +623,7 @@ impl DisplayDrag {
             .collect();
         Some(DisplayDrag {
             idx: i,
+            name: m.name.clone(),
             start_pointer: (x, y),
             start_pos: (m.x, m.y),
             pos: (m.x, m.y),
@@ -630,6 +634,16 @@ impl DisplayDrag {
             push: Vec::new(),
             anim_at: Instant::now(),
         })
+    }
+
+    /// The dragged monitor is no longer at its index (unplugged, or an
+    /// earlier one was and the list shifted).
+    pub fn gone(&self, app: &AppState) -> bool {
+        app.model
+            .comp
+            .monitors
+            .get(self.idx)
+            .is_none_or(|m| m.name != self.name)
     }
 
     pub fn motion(&mut self, app: &AppState, x: f32, y: f32) {
@@ -729,6 +743,9 @@ impl DisplayDrag {
     /// to show, or `None` when nothing moved.
     pub fn finish(self, app: &AppState) -> Option<String> {
         let d = self;
+        if d.gone(app) {
+            return None;
+        }
         let m = app.model.comp.monitors.get(d.idx).cloned()?;
         let (w, h) = logical_size(&m);
 

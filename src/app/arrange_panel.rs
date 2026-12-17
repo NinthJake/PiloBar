@@ -35,7 +35,7 @@ impl AppState {
     pub fn arrange_motion(&mut self, x: f32, y: f32) {
         if let Some(mut d) = self.arrange_drag.take() {
             // The monitor unplugged mid-drag: the index may now be another.
-            if d.idx >= self.model.comp.monitors.len() {
+            if d.gone(self) {
                 self.arrange_dirty();
                 return;
             }
@@ -74,7 +74,7 @@ impl AppState {
             return;
         }
         if let Some(mut d) = self.arrange_drag.take() {
-            if d.idx >= self.model.comp.monitors.len() {
+            if d.gone(self) {
                 self.arrange_dirty();
                 return;
             }

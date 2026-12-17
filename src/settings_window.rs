@@ -676,7 +676,7 @@ impl SettingsWindow {
         if self
             .display_drag
             .as_ref()
-            .is_some_and(|d| d.idx >= app.model.comp.monitors.len())
+            .is_some_and(|d| d.gone(app))
         {
             // The monitor unplugged mid-drag: the index may now be another.
             self.display_drag = None;
