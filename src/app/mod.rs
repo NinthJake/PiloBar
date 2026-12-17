@@ -1182,14 +1182,11 @@ impl AppState {
     pub fn apply_dashboard_zone(&mut self) {
         let open = self.model.panel == Some(Panel::Dashboard);
         let t = self.panel_t.value().clamp(0.0, 1.0);
-        // A floating card also leaves its gap to the screen edge and a gap to
-        // the windows beside it.
-        let full = self.sidebar_w()
-            + if sidebar_floating() {
-                2 * config::SIDEBAR_GAP
-            } else {
-                0
-            };
+        // The compositor adds the anchored edge's margin (a floating card's
+        // gap to the screen) to the exclusive zone itself, so the zone is the
+        // width alone: the windows then sit exactly as far from the card as
+        // they do from a flush sidebar.
+        let full = self.sidebar_w();
         for (i, out) in self.outs.iter_mut().enumerate() {
             let zone = if open && self.model.panel_out == i {
                 (t * full as f32).round() as i32
