@@ -919,11 +919,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
 // --------------------------------------------------------------- actions --
 
 fn power_now(app: &AppState) -> String {
-    app.services
-        .power
-        .lock()
-        .map(|p| p.clone())
-        .unwrap_or_default()
+    app.model.dashboard.set_power.clone()
 }
 
 impl AppState {
@@ -959,8 +955,6 @@ impl AppState {
         d.slider_focus = None;
         if mode == DashMode::Settings {
             crate::services::power_profile_refresh(&self.services, None);
-        }
-        if mode == DashMode::Settings {
         }
         self.dirty_all();
     }

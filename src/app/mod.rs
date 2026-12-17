@@ -361,6 +361,12 @@ impl AppState {
         self.model.bt = snap.bt;
         self.model.audio = snap.audio;
         self.model.brightness = snap.brightness;
+        // The power profile arrives from its own thread: repaint on a change.
+        let power = self.services.power.lock().map(|p| p.clone()).unwrap_or_default();
+        if power != self.model.dashboard.set_power {
+            self.model.dashboard.set_power = power;
+            self.dirty_all();
+        }
         self.sync_comp();
     }
 

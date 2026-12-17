@@ -359,6 +359,8 @@ pub struct DashboardState {
     pub set_focus: Option<usize>,
     pub set_confirm_reset: bool,
     pub set_notice: String,
+    /// The power profile as last read (copied from the service thread's value).
+    pub set_power: String,
     /// How many focusable rows the last layout had (Tab wraps at it).
     pub set_rows: std::cell::Cell<usize>,
     /// Scroll the focused row into view on the next layout.
