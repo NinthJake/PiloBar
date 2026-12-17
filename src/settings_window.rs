@@ -156,7 +156,10 @@ pub enum Action {
     ResetConfirm,
     ResetCancel,
     SearchFocus,
-    GoTo(usize),
+    /// Go to a group's sub-page (from search).
+    GoTo(usize, usize),
+    /// Another sub-page of the current group (a heading tab).
+    SubPage(usize),
     /// A dialog surface: swallows the click so it does not reach the scrim.
     None,
     /// A click on a dialog's scrim: dismisses it.
@@ -164,18 +167,7 @@ pub enum Action {
     Close,
 }
 
-pub const CATEGORIES: [(&str, &str); 10] = [
-    ("Bar", glyph::LAYOUT),
-    ("Theming", glyph::THEME),
-    ("Clock / Calendar", glyph::CALENDAR),
-    ("Motion", glyph::BOLT),
-    ("Layout", glyph::APPS),
-    ("Launcher", glyph::SEARCH),
-    ("System", glyph::BOLT),
-    ("Displays", glyph::MONITOR),
-    ("Advanced", glyph::SETTINGS),
-    ("About", glyph::SETTINGS),
-];
+pub const CATEGORIES: [(&str, &str); 7] = crate::settings_groups::GROUPS;
 
 pub struct SettingsWindow {
     pub surf: Surf,
@@ -185,6 +177,8 @@ pub struct SettingsWindow {
     pub pending: Option<(u32, u32)>,
     pub size: (u32, u32),
     pub category: usize,
+    /// The sub-page of the group (`Group::subs()` index).
+    pub sub: usize,
     pub power_profile: String,
     pub power_performance: bool,
     pub confirm_reset: bool,
@@ -245,6 +239,7 @@ impl SettingsWindow {
             pending: None,
             size: (960, 660),
             category: 0,
+            sub: 0,
             power_profile: String::new(),
             power_performance: false,
             confirm_reset: false,
@@ -303,8 +298,10 @@ impl SettingsWindow {
 
     /// Show the window on a page, selected before the first layout so the
     /// drawer is already aligned to it (the dashboard's brightness action).
-    pub fn show_page(&mut self, page: usize) {
-        self.category = page.min(CATEGORIES.len() - 1);
+    pub fn show_page(&mut self, page: crate::settings_groups::Page) {
+        let (g, i) = page.locate();
+        self.category = g.index();
+        self.sub = i;
         self.show();
     }
 
@@ -370,7 +367,18 @@ impl SettingsWindow {
             start_page_entrance(&mut self.page_t, config::motion_scale());
         }
         self.category = next;
+        self.sub = 0;
         self.ensure_nav_visible(next);
+    }
+
+    /// Another sub-page of the current group (a heading tab).
+    fn go_to_sub(&mut self, sub: usize) {
+        let n = crate::settings_groups::Group::from_index(self.category).subs().len();
+        let next = sub.min(n.saturating_sub(1));
+        if next != self.sub {
+            start_page_entrance(&mut self.page_t, config::motion_scale());
+        }
+        self.sub = next;
     }
 
     /// Rows of the page drawer that fit at the current height.
@@ -645,8 +653,8 @@ impl SettingsWindow {
                     self.search_focus = false;
                 }
                 Key::Enter => {
-                    if let Some((_, cat)) = search_results(&self.search).first().copied() {
-                        self.activate(app, Action::GoTo(cat));
+                    if let Some((_, cat, sub)) = search_results(&self.search).first().copied() {
+                        self.activate(app, Action::GoTo(cat, sub));
                         return;
                     }
                 }
@@ -722,7 +730,7 @@ impl SettingsWindow {
     }
 
     fn activate(&mut self, app: &mut AppState, action: Action) {
-        if !matches!(action, Action::SearchFocus | Action::GoTo(_)) {
+        if !matches!(action, Action::SearchFocus | Action::GoTo(..)) {
             self.search_focus = false;
         }
         let old_edge = settings::edge();
@@ -858,7 +866,9 @@ impl SettingsWindow {
                 return;
             }
             Action::ResetPrompt => {
-                self.go_to_page(8);
+                let (g, i) = crate::settings_groups::Page::Files.locate();
+                self.go_to_page(g.index());
+                self.go_to_sub(i);
                 self.confirm_reset = true;
                 self.surf.change = Change::Full;
                 return;
@@ -884,8 +894,14 @@ impl SettingsWindow {
                 self.surf.change = Change::Full;
                 return;
             }
-            Action::GoTo(i) => {
+            Action::SubPage(i) => {
+                self.go_to_sub(i);
+                self.surf.change = Change::Full;
+                return;
+            }
+            Action::GoTo(i, sub) => {
                 self.go_to_page(i);
+                self.go_to_sub(sub);
                 self.search.clear();
                 self.search_focus = false;
                 self.surf.change = Change::Full;
@@ -1023,17 +1039,21 @@ impl SettingsWindow {
             HAlign::Left,
         );
 
-        match self.category {
-            0 => self.page_bar(app, &mut items, &mut hits, x, right),
-            1 => self.page_theming(app, &mut items, &mut hits, x, right),
-            2 => self.page_clock(app, &mut items, &mut hits, x, right),
-            3 => self.page_motion(app, &mut items, &mut hits, x, right),
-            4 => self.page_layout(app, &mut items, &mut hits, x, right),
-            5 => self.page_launcher(app, &mut items, &mut hits, x, right),
-            6 => self.page_system(app, &mut items, &mut hits, x, right),
-            7 => self.page_displays(app, &mut items, &mut hits, x, right),
-            8 => self.page_advanced(app, &mut items, &mut hits, x, right),
-            _ => self.page_about(app, &mut items, &mut hits, x, right),
+        self.sub_tabs(app, &mut items, &mut hits, right);
+        use crate::settings_groups::{Group, Page};
+        let subs = Group::from_index(self.category).subs();
+        match subs[self.sub.min(subs.len() - 1)] {
+            Page::BarStyle => self.page_bar_style(app, &mut items, &mut hits, x, right),
+            Page::BarBehaviour => self.page_bar_behaviour(app, &mut items, &mut hits, x, right),
+            Page::Palette => self.page_theming(app, &mut items, &mut hits, x, right),
+            Page::Clock => self.page_clock(app, &mut items, &mut hits, x, right),
+            Page::Motion => self.page_motion(app, &mut items, &mut hits, x, right),
+            Page::Layout => self.page_layout(app, &mut items, &mut hits, x, right),
+            Page::Launcher => self.page_launcher(app, &mut items, &mut hits, x, right),
+            Page::System => self.page_system(app, &mut items, &mut hits, x, right),
+            Page::Displays => self.page_displays(app, &mut items, &mut hits, x, right),
+            Page::Files => self.page_advanced(app, &mut items, &mut hits, x, right),
+            Page::About => self.page_about(app, &mut items, &mut hits, x, right),
         }
         let pt = self.page_t.value().clamp(0.0, 1.0);
         if pt < 1.0 {
@@ -1052,6 +1072,44 @@ impl SettingsWindow {
             self.reset_dialog(app, &mut items, &mut hits);
         }
         (items, hits)
+    }
+
+    /// The group's sub-page tabs, right-aligned on the heading row.
+    fn sub_tabs(
+        &self,
+        app: &AppState,
+        items: &mut Vec<scene::Item>,
+        hits: &mut Vec<(Rect, Action)>,
+        right: u32,
+    ) {
+        let subs = crate::settings_groups::Group::from_index(self.category).subs();
+        if subs.len() < 2 {
+            return;
+        }
+        let fonts = &app.fonts;
+        let mut widths = Vec::new();
+        for p in subs {
+            widths.push(
+                fonts.measure(Family::Sans, p.tab(), theme::TYPE_BODY_MEDIUM, theme::TRACK_LABEL)
+                    + theme::SPACE_MD * 2
+                    + 4,
+            );
+        }
+        let total: u32 = widths.iter().sum::<u32>() + theme::SPACE_SM * (subs.len() as u32 - 1);
+        let mut cx = right.saturating_sub(total);
+        for (i, p) in subs.iter().enumerate() {
+            let action = Action::SubPage(i);
+            let node = components::chip_feedback(
+                p.tab(),
+                self.sub == i,
+                Target::Settings,
+                self.feedback(&action),
+            );
+            let area = Rect::new(cx, 12, widths[i], 32);
+            items.extend(scene::layout(&node, area, fonts));
+            hits.push((area, action));
+            cx += widths[i] + theme::SPACE_SM;
+        }
     }
 
     /// The page list: 56 px M3 drawer items with a full-shape secondary
@@ -1150,9 +1208,9 @@ impl SettingsWindow {
                 HAlign::Left,
             );
         }
-        for (slot, (label, cat)) in results.iter().take(fits).enumerate() {
+        for (slot, (label, cat, sub)) in results.iter().take(fits).enumerate() {
             let area = Rect::new(8, NAV_TOP + slot as u32 * 52, SIDEBAR - 16, 52);
-            let action = Action::GoTo(*cat);
+            let action = Action::GoTo(*cat, *sub);
             let f = self.feedback(&action);
             let lead: Node = TextNode::new(CATEGORIES[*cat].1)
                 .size(config::FONT_SIZE)
@@ -1618,35 +1676,8 @@ impl SettingsWindow {
     ) {
         let fonts = &app.fonts;
         let tk = theme::t();
-        let st = settings::with(|s| s.clone());
+        let _st = settings::with(|s| s.clone());
         let mut y = PAGE_TOP;
-        let g = self.group(
-            items,
-            fonts,
-            x,
-            right,
-            y,
-            "Motion",
-            "The same choice as the Motion page.",
-            1,
-            0,
-        );
-        self.row_label(items, fonts, &g, 0, "Animations");
-        self.chips(
-            items,
-            hits,
-            fonts,
-            &g,
-            0,
-            &[
-                ("Lively", st.motion == "lively"),
-                ("Subtle", st.motion == "subtle"),
-                ("Off", st.motion == "off"),
-            ],
-            Action::Motion,
-        );
-
-        y = g.next();
         let g = self.group(
             items,
             fonts,
@@ -1794,7 +1825,8 @@ impl SettingsWindow {
         self.surf.change = Change::Full;
     }
 
-    fn page_bar(
+    /// How the bar looks: its silhouette, opacity and rounding.
+    fn page_bar_style(
         &self,
         app: &AppState,
         items: &mut Vec<scene::Item>,
@@ -1804,16 +1836,15 @@ impl SettingsWindow {
     ) {
         let fonts = &app.fonts;
         let s = settings::with(|s| s.clone());
-        let mut y = PAGE_TOP;
         let g = self.group(
             items,
             fonts,
             x,
             right,
-            y,
+            PAGE_TOP,
             "Chrome",
             "The bar's silhouette along the screen edge.",
-            3,
+            2,
             0,
         );
         self.row_label(items, fonts, &g, 0, "Chrome");
@@ -1844,18 +1875,8 @@ impl SettingsWindow {
             ],
             Action::Shape,
         );
-        self.row_label(items, fonts, &g, 2, "Edge");
-        self.chips(
-            items,
-            hits,
-            fonts,
-            &g,
-            2,
-            &[("Top", s.edge == "top"), ("Bottom", s.edge == "bottom")],
-            Action::Edge,
-        );
 
-        y = g.next();
+        let y = g.next();
         let g = self.group(
             items,
             fonts,
@@ -1863,8 +1884,8 @@ impl SettingsWindow {
             right,
             y,
             "Bar surface",
-            "Opacity, rounding, edge attachment and auto-hide.",
-            6,
+            "How opaque and how round the bar is.",
+            2,
             0,
         );
         self.row_label(items, fonts, &g, 0, "Opacity");
@@ -1887,45 +1908,92 @@ impl SettingsWindow {
             SliderKey::Rounding,
             &format!("{:.0} px", s.rounding),
         );
-        self.row_label(items, fonts, &g, 2, "Attach to screen edges");
+    }
+
+    /// How the bar behaves: its edge, attachment and auto-hide.
+    fn page_bar_behaviour(
+        &self,
+        app: &AppState,
+        items: &mut Vec<scene::Item>,
+        hits: &mut Vec<(Rect, Action)>,
+        x: u32,
+        right: u32,
+    ) {
+        let fonts = &app.fonts;
+        let s = settings::with(|s| s.clone());
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            PAGE_TOP,
+            "Edge",
+            "Which screen edge the bar sits on.",
+            1,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Edge");
+        self.chips(
+            items,
+            hits,
+            fonts,
+            &g,
+            0,
+            &[("Top", s.edge == "top"), ("Bottom", s.edge == "bottom")],
+            Action::Edge,
+        );
+
+        let y = g.next();
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Behaviour",
+            "Edge attachment, auto-hide and floating over windows.",
+            4,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Attach to screen edges");
         self.switch_row(
             items,
             hits,
             fonts,
             &g,
-            2,
+            0,
             ToggleKey::AttachEdges,
             s.attach_edges,
             Action::Toggle(ToggleKey::AttachEdges),
         );
-        self.row_label(items, fonts, &g, 3, "Auto-hide");
+        self.row_label(items, fonts, &g, 1, "Auto-hide");
+        self.switch_row(
+            items,
+            hits,
+            fonts,
+            &g,
+            1,
+            ToggleKey::AutoHide,
+            s.auto_hide,
+            Action::Toggle(ToggleKey::AutoHide),
+        );
+        self.row_label(items, fonts, &g, 2, "Auto-hide delay");
+        self.slider_row(
+            items,
+            hits,
+            fonts,
+            &g,
+            2,
+            SliderKey::AutoHideDelay,
+            &format!("{} ms", s.auto_hide_delay_ms),
+        );
+        self.row_label(items, fonts, &g, 3, "Float over windows");
         self.switch_row(
             items,
             hits,
             fonts,
             &g,
             3,
-            ToggleKey::AutoHide,
-            s.auto_hide,
-            Action::Toggle(ToggleKey::AutoHide),
-        );
-        self.row_label(items, fonts, &g, 4, "Auto-hide delay");
-        self.slider_row(
-            items,
-            hits,
-            fonts,
-            &g,
-            4,
-            SliderKey::AutoHideDelay,
-            &format!("{} ms", s.auto_hide_delay_ms),
-        );
-        self.row_label(items, fonts, &g, 5, "Float over windows");
-        self.switch_row(
-            items,
-            hits,
-            fonts,
-            &g,
-            5,
             ToggleKey::OverWindows,
             s.over_windows,
             Action::Toggle(ToggleKey::OverWindows),
@@ -2985,59 +3053,14 @@ fn layout_target_at(y: f32, first: u32, len: usize) -> usize {
 }
 
 
-const SEARCH_INDEX: &[(&str, usize)] = &[
-    ("Chrome", 0),
-    ("Shape", 0),
-    ("Edge", 0),
-    ("Opacity", 0),
-    ("Rounding", 0),
-    ("Attach to screen edges", 0),
-    ("Auto-hide", 0),
-    ("Auto-hide delay", 0),
-    ("Float over windows", 0),
-    ("Theme", 1),
-    ("Palette", 1),
-    ("24-hour clock", 2),
-    ("Bar shows", 2),
-    ("Short weekday", 2),
-    ("Week starts Monday", 2),
-    ("Week numbers", 2),
-    ("Swedish holidays", 2),
-    ("Holiday name in footer", 2),
-    ("Motion", 3),
-    ("Animations", 3),
-    ("Layout", 4),
-    ("Widgets", 4),
-    ("Launcher", 5),
-    ("Sort results", 5),
-    ("File search", 5),
-    ("System", 6),
-    ("Power profile", 6),
-    ("Battery", 6),
-    ("Balanced", 6),
-    ("Performance", 6),
-    ("Displays", 7),
-    ("Monitors", 7),
-    ("Resolution", 7),
-    ("Scale", 7),
-    ("Refresh rate", 7),
-    ("Settings file", 8),
-    ("Backup", 8),
-    ("Restore", 8),
-    ("Reset", 8),
-    ("About", 9),
-    ("Version", 9),
-];
 
-fn search_results(query: &str) -> Vec<(&'static str, usize)> {
-    let q = query.to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<(&'static str, usize)> = SEARCH_INDEX
-        .iter()
-        .filter(|(label, _)| label.to_lowercase().contains(&q))
-        .copied()
+fn search_results(query: &str) -> Vec<(&'static str, usize, usize)> {
+    let mut out: Vec<(&'static str, usize, usize)> = crate::settings_groups::search(query)
+        .into_iter()
+        .map(|c| {
+            let (g, sub) = c.page.locate();
+            (c.label, g.index(), sub)
+        })
         .collect();
     out.truncate(10);
     out
@@ -3116,8 +3139,8 @@ mod tests {
 
     #[test]
     fn settings_search_finds_pages() {
-        assert!(search_results("disp").iter().any(|(_, c)| *c == 7));
-        assert!(search_results("power").iter().any(|(_, c)| *c == 6));
+        assert!(search_results("disp").iter().any(|(_, c, _)| *c == 4));
+        assert!(search_results("power").iter().any(|(_, c, _)| *c == 5));
         assert!(search_results("").is_empty());
     }
 

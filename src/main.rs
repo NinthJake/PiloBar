@@ -19,6 +19,7 @@ mod notifications;
 mod panels;
 mod services;
 mod settings;
+mod settings_groups;
 mod settings_window;
 mod ui;
 mod wl;

@@ -46,8 +46,6 @@ pub struct Input {
     pub dragging_brightness: bool,
     /// A settings-sidebar slider is dragged.
     pub dragging_set: Option<crate::settings_window::SliderKey>,
-    /// A Layout row is dragged: section, widget, its index and y at the press.
-    pub dragging_layout: Option<(crate::settings::Section, crate::config::Widget, usize, f32)>,
     /// The pointer is on the settings toplevel.
     pub settings: bool,
 }
@@ -305,8 +303,7 @@ impl AppState {
             self.input.dragging_volume = false;
             self.input.dragging_mic = false;
             self.input.dragging_brightness = false;
-            self.input.dragging_layout = None;
-            if self.input.dragging_set.take().is_some() {
+                if self.input.dragging_set.take().is_some() {
                 crate::settings::save_now();
             }
         }
@@ -357,9 +354,6 @@ impl AppState {
                 services::request_mic_volume(v, &self.services);
                 self.dirty_all();
             }
-        }
-        if let Some((s, w, orig, y0)) = self.input.dragging_layout {
-            self.layout_drag_to(s, w, orig, y as f32 - y0);
         }
         if let Some(k) = self.input.dragging_set {
             if let Some((Target::Set(_), rect, _, _)) = self.input.pressed {
@@ -415,13 +409,6 @@ impl AppState {
                 Target::Set(crate::model::Ctl::Slider(k)) => Some(k),
                 _ => None,
             };
-            self.input.dragging_layout = match hit.target {
-                Target::Set(crate::model::Ctl::LayoutDrag(s, w)) => crate::settings::layout(s)
-                    .iter()
-                    .position(|x| *x == w)
-                    .map(|i| (s, w, i, self.input.pos.1)),
-                _ => None,
-            };
             if let Some(k) = self.input.dragging_set {
                 let x = self.input.pos.0;
                 self.set_slider_at(k, hit.rect, x);
@@ -470,7 +457,6 @@ impl AppState {
         self.input.dragging_volume = false;
         self.input.dragging_mic = false;
         self.input.dragging_brightness = false;
-        self.input.dragging_layout = None;
         if self.input.dragging_set.take().is_some() {
             crate::settings::save_now();
         }
@@ -928,7 +914,7 @@ impl AppState {
                 // Brightness: the Settings window on its Displays page.
                 0 => {
                     self.close_panel();
-                    self.open_settings_page(7); // CATEGORIES[7] is "Displays"
+                    self.open_settings_page(crate::settings_groups::Page::Displays);
                 }
                 // Volume and microphone: the sound panel.
                 1 | 2 => {

@@ -1678,7 +1678,7 @@ impl AppState {
     }
 
     /// Open the Settings window on a page (the dashboard's brightness row).
-    pub fn open_settings_page(&mut self, page: usize) {
+    pub fn open_settings_page(&mut self, page: crate::settings_groups::Page) {
         let (Some(qh), Some(comp), Some(xdg)) =
             (self.qh.clone(), self.comp.clone(), self.xdg.clone())
         else {
@@ -1691,6 +1691,15 @@ impl AppState {
         }
         if let Some(w) = self.settings_win.as_mut() {
             w.show_page(page);
+        }
+        self.dirty_all();
+    }
+
+    /// Open the window on its reset confirmation.
+    pub fn open_settings_reset(&mut self) {
+        self.open_settings_page(crate::settings_groups::Page::Files);
+        if let Some(w) = self.settings_win.as_mut() {
+            w.confirm_reset = true;
         }
         self.dirty_all();
     }

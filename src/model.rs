@@ -19,54 +19,25 @@ pub enum ChipGroup {
     Power,
 }
 
-/// A display edit button of the settings sidebar (index = monitor).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DispOp {
-    Toggle,
-    Resolution,
-    Scale,
-    Reset,
-}
-
 /// One control of the settings sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ctl {
-    /// A section header (index into the settings categories).
+    /// A group header (index into `settings_groups::Group::ALL`).
     Section(usize),
     Toggle(crate::settings_window::ToggleKey),
     Slider(crate::settings_window::SliderKey),
     Chip(ChipGroup, usize),
-    Display(DispOp, usize),
-    Identify,
+    /// Enable or disable monitor `i`.
+    DisplayToggle(usize),
+    /// Open the full-screen arrange overlay.
     Arrange,
-    OpenFile,
-    OpenFolder,
-    Backup,
-    Restore,
-    ResetAsk,
-    ResetYes,
-    ResetNo,
     Search,
     SearchClear,
     AllSettings,
-    /// Open the full editor on a page (Layout, until the sidebar has it).
-    EditorPage(usize),
-    /// A Layout sub-list header (expand/collapse).
-    LayoutSec(crate::settings::Section),
-    LayoutUp(crate::settings::Section, crate::config::Widget),
-    LayoutDown(crate::settings::Section, crate::config::Widget),
-    LayoutRemove(crate::settings::Section, crate::config::Widget),
-    /// Open the "Move to…" choices of one widget.
-    LayoutMoveMenu(crate::settings::Section, crate::config::Widget),
-    LayoutMoveTo(
-        crate::settings::Section,
-        crate::config::Widget,
-        crate::settings::Section,
-    ),
-    LayoutAddMenu(crate::settings::Section),
-    LayoutAdd(crate::settings::Section, crate::config::Widget),
-    /// The body of a widget row: press and drag it to reorder.
-    LayoutDrag(crate::settings::Section, crate::config::Widget),
+    /// Open the full editor window on a sub-page.
+    OpenPage(crate::settings_groups::Page),
+    /// Open the window on its reset confirmation.
+    OpenReset,
 }
 
 /// What the right-edge sidebar shows.
@@ -373,13 +344,7 @@ pub struct DashboardState {
     pub set_search_focus: bool,
     /// Keyboard focus: index into the rows the sidebar currently shows.
     pub set_focus: Option<usize>,
-    pub set_confirm_reset: bool,
     pub set_notice: String,
-    /// Layout sub-lists expanded (bit per `Section::ALL` index), the section
-    /// whose "Add widget" choices show, and the widget whose "Move to…" shows.
-    pub set_lay_open: u8,
-    pub set_lay_add: Option<crate::settings::Section>,
-    pub set_lay_move: Option<(crate::settings::Section, crate::config::Widget)>,
     /// The power profile as last read (copied from the service thread's value).
     pub set_power: String,
     /// How many focusable rows the last layout had (Tab wraps at it).

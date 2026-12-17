@@ -13,17 +13,16 @@
 //! Left/Right change a slider or step a choice row, Enter/Space presses,
 //! typing starts the search, Escape leaves search, then focus, then closes.
 
-use std::process::Command;
 
 use crate::app::input::Key;
 use crate::app::AppState;
 use crate::config::{self, glyph, Edge};
-use crate::model::{ChipGroup, Ctl, DashMode, DispOp, Panel, Target};
+use crate::model::{ChipGroup, Ctl, DashMode, Panel, Target};
+use crate::settings_groups::{Group, Page};
 use crate::panels::dashboard::{
     group, hits_for, DashScroll, DashboardScene, BODY_PAD, GAP, GROUP_HEAD_H, PAD,
 };
-use crate::config::Widget;
-use crate::settings::{self, Section};
+use crate::settings;
 use crate::settings_window::{SliderKey, ToggleKey, CATEGORIES};
 use crate::ui::components::{self, Button};
 use crate::ui::render::fb::Rect;
@@ -36,8 +35,6 @@ use crate::ui::theme::{self, Feedback};
 
 const ROW_H: u32 = 48;
 const SEARCH_H: u32 = 40;
-/// A Layout widget row; with `SPACE_SM` between rows it is the drag stride.
-const LAYOUT_ROW_H: u32 = 40;
 
 // ------------------------------------------------------------------ rows --
 
@@ -53,10 +50,6 @@ enum Row {
     Chips(Vec<(String, Ctl, bool)>),
     /// A small heading (a monitor's name).
     Heading(String),
-    /// A Layout sub-list header: section, expanded, widget count.
-    LayoutHead(Section, bool, usize),
-    /// A widget of a Layout list: section, widget, index, list length.
-    LayoutItem(Section, Widget, usize, usize),
     Note(String),
 }
 
@@ -120,77 +113,30 @@ fn choice(g: ChipGroup, power: &str) -> (Vec<String>, Option<usize>) {
     })
 }
 
-/// The Layout section: one expandable list per bar section, with the same
-/// edits the window's Layout page makes (`settings::{add,remove,move}_widget`).
-fn layout_rows(app: &AppState) -> Vec<Row> {
-    let d = &app.model.dashboard;
-    let mut v = Vec::new();
-    for (si, sec) in Section::ALL.iter().copied().enumerate() {
-        let items = settings::layout(sec);
-        let open = d.set_lay_open & (1 << si) != 0;
-        v.push(Row::LayoutHead(sec, open, items.len()));
-        if !open {
-            continue;
-        }
-        let len = items.len();
-        for (i, w) in items.iter().copied().enumerate() {
-            v.push(Row::LayoutItem(sec, w, i, len));
-            if d.set_lay_move == Some((sec, w)) {
-                v.push(Row::Chips(
-                    Section::ALL
-                        .iter()
-                        .copied()
-                        .filter(|t| *t != sec)
-                        .map(|t| (format!("Move to {}", t.label()), Ctl::LayoutMoveTo(sec, w, t), false))
-                        .collect(),
-                ));
-            }
-        }
-        let free: Vec<Widget> = Widget::ALL
-            .iter()
-            .copied()
-            .filter(|w| !items.contains(w))
-            .collect();
-        if !free.is_empty() {
-            let adding = d.set_lay_add == Some(sec);
-            v.push(Row::Chips(vec![(
-                if adding { "Cancel" } else { "Add widget" }.to_string(),
-                Ctl::LayoutAddMenu(sec),
-                adding,
-            )]));
-            if adding {
-                v.push(Row::Chips(
-                    free.into_iter()
-                        .map(|w| (w.label().to_string(), Ctl::LayoutAdd(sec, w), false))
-                        .collect(),
-                ));
-            }
-        }
-    }
-    v.push(Row::Button(
-        "Open the full editor".into(),
-        "Same lists in the settings window".into(),
-        Ctl::EditorPage(4),
-    ));
-    v
-}
-
 fn rows_for(sec: usize, app: &AppState) -> Vec<Row> {
     let d = &app.model.dashboard;
-    match sec {
-        0 => vec![
+    match Group::from_index(sec) {
+        Group::Appearance => vec![
+            Row::Choice("Palette", ChipGroup::Theme, vec![], None),
             Row::Choice("Chrome", ChipGroup::Chrome, vec![], None),
             Row::Choice("Shape", ChipGroup::Shape, vec![], None),
-            Row::Choice("Edge", ChipGroup::Edge, vec![], None),
             Row::Slider("Opacity", SliderKey::Opacity),
             Row::Slider("Rounding", SliderKey::Rounding),
+            Row::Choice("Motion", ChipGroup::Motion, vec![], None),
+        ],
+        Group::Bar => vec![
+            Row::Choice("Edge", ChipGroup::Edge, vec![], None),
             Row::Switch("Attach to screen edges", ToggleKey::AttachEdges),
             Row::Switch("Auto-hide", ToggleKey::AutoHide),
             Row::Slider("Auto-hide delay", SliderKey::AutoHideDelay),
             Row::Switch("Float over windows", ToggleKey::OverWindows),
+            Row::Button(
+                "Widget layout…".into(),
+                "Reorder, add and remove the bar's widgets".into(),
+                Ctl::OpenPage(Page::Layout),
+            ),
         ],
-        1 => vec![Row::Choice("Palette", ChipGroup::Theme, vec![], None)],
-        2 => vec![
+        Group::Clock => vec![
             Row::Switch("24-hour clock", ToggleKey::Clock24),
             Row::Choice("Bar shows", ChipGroup::ClockShow, vec![], None),
             Row::Switch("Short weekday", ToggleKey::ShortDay),
@@ -199,84 +145,51 @@ fn rows_for(sec: usize, app: &AppState) -> Vec<Row> {
             Row::Switch("Swedish holidays", ToggleKey::Holidays),
             Row::Switch("Holiday name in footer", ToggleKey::HolidayFooter),
         ],
-        3 => vec![Row::Choice("Motion", ChipGroup::Motion, vec![], None)],
-        4 => layout_rows(app),
-        5 => vec![
+        Group::Launcher => vec![
             Row::Choice("Result order", ChipGroup::LauncherSort, vec![], None),
             Row::Switch("File search", ToggleKey::FileSearch),
         ],
-        6 => vec![Row::Choice(
-            "Power profile",
-            ChipGroup::Power,
-            vec![],
-            None,
-        )],
-        7 => {
-            let mut v = Vec::new();
-            for (i, m) in app.model.comp.monitors.iter().enumerate() {
-                let hz = crate::arrange::fmt_hz(m.refresh);
-                v.push(Row::Heading(if m.disabled {
-                    format!("{} · disabled", m.name)
-                } else {
-                    format!("{} · {}×{} @ {hz} Hz", m.name, m.w, m.h)
-                }));
-                let mut chips = vec![(
-                    if m.disabled { "Enable" } else { "Enabled" }.to_string(),
-                    Ctl::Display(DispOp::Toggle, i),
-                    !m.disabled,
-                )];
-                if !m.disabled {
-                    chips.push((
-                        format!("{}×{}", m.w, m.h),
-                        Ctl::Display(DispOp::Resolution, i),
-                        false,
-                    ));
-                    chips.push((
-                        format!("Scale {}×", crate::arrange::fmt_scale(m.scale)),
-                        Ctl::Display(DispOp::Scale, i),
-                        false,
-                    ));
-                }
-                chips.push(("Reset".into(), Ctl::Display(DispOp::Reset, i), false));
-                v.push(Row::Chips(chips));
-            }
+        Group::Displays => {
+            // One chip per monitor (selected = enabled), then the two ways
+            // into the full editing: the arrange overlay and the window.
+            let mut v = vec![Row::Chips(
+                app.model
+                    .comp
+                    .monitors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let label = if m.disabled || m.w <= 0 {
+                            format!("{} · off", m.name)
+                        } else {
+                            format!("{} · {}×{}", m.name, m.w, m.h)
+                        };
+                        (label, Ctl::DisplayToggle(i), !m.disabled)
+                    })
+                    .collect(),
+            )];
             v.push(Row::Chips(vec![
-                ("Identify".into(), Ctl::Identify, false),
                 ("Arrange…".into(), Ctl::Arrange, false),
+                ("Configure… ↗".into(), Ctl::OpenPage(Page::Displays), false),
             ]));
             if !d.set_notice.is_empty() {
                 v.push(Row::Note(d.set_notice.clone()));
             }
             v
         }
-        8 => {
-            let mut v = vec![Row::Chips(vec![
-                ("Open file".into(), Ctl::OpenFile, false),
-                ("Open folder".into(), Ctl::OpenFolder, false),
-                ("Backup".into(), Ctl::Backup, false),
-                ("Restore".into(), Ctl::Restore, false),
-            ])];
-            if d.set_confirm_reset {
-                v.push(Row::Note("Reset every setting to its default?".into()));
-                v.push(Row::Chips(vec![
-                    ("Yes, reset".into(), Ctl::ResetYes, false),
-                    ("Cancel".into(), Ctl::ResetNo, false),
-                ]));
-            } else {
-                v.push(Row::Chips(vec![(
-                    "Reset defaults".into(),
-                    Ctl::ResetAsk,
-                    false,
-                )]));
-            }
-            if !d.set_notice.is_empty() {
-                v.push(Row::Note(d.set_notice.clone()));
-            }
-            v
-        }
-        _ => vec![
+        Group::System => vec![Row::Choice(
+            "Power profile",
+            ChipGroup::Power,
+            vec![],
+            None,
+        )],
+        Group::Pilo => vec![
             Row::Note(format!("Pilo {}", env!("CARGO_PKG_VERSION"))),
-            Row::Note("A Rust Wayland bar for Hyprland.".into()),
+            Row::Chips(vec![
+                ("Settings file… ↗".into(), Ctl::OpenPage(Page::Files), false),
+                ("Backup & restore… ↗".into(), Ctl::OpenPage(Page::Files), false),
+                ("Reset… ↗".into(), Ctl::OpenReset, false),
+            ]),
         ],
     }
 }
@@ -292,8 +205,6 @@ fn row_terms(r: &Row, app: &AppState) -> Vec<String> {
         }
         Row::Button(l, s, _) => vec![l.clone(), s.clone()],
         Row::Chips(c) => c.iter().map(|(l, _, _)| l.clone()).collect(),
-        Row::LayoutHead(s, _, _) => vec![s.label().to_string(), "widgets".into()],
-        Row::LayoutItem(_, w, _, _) => vec![w.label().to_string()],
         Row::Heading(_) | Row::Note(_) => vec![],
     }
 }
@@ -363,21 +274,6 @@ fn line_slots(l: &Line, app: &AppState) -> Vec<Slot> {
             }
             Row::Button(_, _, c) => vec![press(*c)],
             Row::Chips(c) => c.iter().map(|(_, c, _)| press(*c)).collect(),
-            Row::LayoutHead(s, _, _) => vec![press(Ctl::LayoutSec(*s))],
-            Row::LayoutItem(s, w, i, len) => {
-                // Up, down, move-to, remove: each its own focus stop (a
-                // missing arrow at the list's end is skipped).
-                let mut v = Vec::new();
-                if *i > 0 {
-                    v.push(press(Ctl::LayoutUp(*s, *w)));
-                }
-                if i + 1 < *len {
-                    v.push(press(Ctl::LayoutDown(*s, *w)));
-                }
-                v.push(press(Ctl::LayoutMoveMenu(*s, *w)));
-                v.push(press(Ctl::LayoutRemove(*s, *w)));
-                v
-            }
             Row::Heading(_) | Row::Note(_) => vec![],
         },
     }
@@ -597,84 +493,6 @@ fn row_node(app: &AppState, r: &Row, bw: u32, focus: &mut dyn FnMut(usize) -> Ve
                 .collect();
             wrap_chips(app, bw, chips)
         }
-        Row::LayoutHead(sec, open, n) => {
-            let ctl = Ctl::LayoutSec(*sec);
-            let f = focus(1)[0];
-            let row = SRow::new()
-                .gap(theme::SPACE_SM)
-                .child(label_text(sec.label(), tk.on_surface))
-                .child(label_text(&format!("· {n}"), tk.on_surface_variant))
-                .spacer()
-                .child(
-                    TextNode::new(if *open { glyph::CHEVRON_UP } else { glyph::CHEVRON_DOWN })
-                        .size(config::FONT_SIZE)
-                        .family(Family::Mono)
-                        .color(tk.on_surface_variant),
-                );
-            let mut fr = Frame::new(row)
-                .insets(Insets::xh(theme::SPACE_SM, 0))
-                .size(bw, 40)
-                .radius(theme::SHAPE_SM)
-                .tag(Target::Set(ctl));
-            if let Some(c) = fb(app, ctl).veil(tk.on_surface) {
-                fr = fr.bg(c);
-            }
-            ring(fr, f).into()
-        }
-        Row::LayoutItem(sec, w, i, len) => {
-            let body = Ctl::LayoutDrag(*sec, *w);
-            let mut btns = SRow::new().gap(theme::SPACE_XS);
-            let mut specs: Vec<(Ctl, &str)> = Vec::new();
-            if *i > 0 {
-                specs.push((Ctl::LayoutUp(*sec, *w), glyph::CHEVRON_UP));
-            }
-            if i + 1 < *len {
-                specs.push((Ctl::LayoutDown(*sec, *w), glyph::CHEVRON_DOWN));
-            }
-            specs.push((Ctl::LayoutMoveMenu(*sec, *w), "\u{f061}"));
-            specs.push((Ctl::LayoutRemove(*sec, *w), glyph::CLOSE));
-            let foc = focus(specs.len());
-            for ((ctl, g), f) in specs.into_iter().zip(foc) {
-                let mut b = Frame::new(
-                    TextNode::new(g)
-                        .size(config::FONT_SMALL)
-                        .family(Family::Mono)
-                        .color(tk.on_surface_variant)
-                        .width(28)
-                        .halign(HAlign::Center),
-                )
-                .size(32, 32)
-                .radius(theme::SHAPE_FULL)
-                .tag(Target::Set(ctl));
-                if let Some(c) = fb(app, ctl).veil(tk.on_surface) {
-                    b = b.bg(c);
-                }
-                btns = btns.child(ring(b, f));
-            }
-            let row = SRow::new()
-                .gap(theme::SPACE_SM)
-                .child(
-                    TextNode::new("\u{2261}")
-                        .size(config::FONT_SIZE)
-                        .family(Family::Mono)
-                        .color(tk.on_surface_variant)
-                        .width(20)
-                        .halign(HAlign::Center),
-                )
-                .child(label_text(w.label(), tk.on_surface))
-                .spacer()
-                .child(btns);
-            let mut fr = Frame::new(row)
-                .insets(Insets::xh(theme::SPACE_SM, 0))
-                .size(bw, LAYOUT_ROW_H)
-                .radius(theme::SHAPE_SM)
-                .bg(tk.surface_container_highest)
-                .tag(Target::Set(body));
-            if let Some(c) = fb(app, body).veil(tk.on_surface) {
-                fr = fr.bg(c);
-            }
-            fr.into()
-        }
         Row::Heading(t) => Frame::new(
             TextNode::new(crate::panels::elide(
                 Family::Sans,
@@ -711,19 +529,20 @@ fn row_node(app: &AppState, r: &Row, bw: u32, focus: &mut dyn FnMut(usize) -> Ve
 }
 
 fn summary(sec: usize, app: &AppState) -> String {
-    let _ = &app.model.dashboard;
-    match sec {
-        0 => settings::with(|s| format!("{} · {}", cap(&s.edge), cap(&s.chrome))),
-        1 => config::scheme_for(&settings::theme()).name.to_string(),
-        2 => settings::with(|s| if s.clock_24h { "24 h" } else { "12 h" }.to_string()),
-        3 => settings::with(|s| cap(&s.motion)),
-        5 => settings::with(|s| cap(&s.launcher_sort)),
-        6 => power_now(app).replace('-', " "),
-        7 => {
+    let d = &app.model.dashboard;
+    match Group::from_index(sec) {
+        Group::Appearance => config::scheme_for(&settings::theme()).name.to_string(),
+        Group::Bar => settings::with(|s| {
+            format!("{}{}", cap(&s.edge), if s.auto_hide { " · auto-hide" } else { "" })
+        }),
+        Group::Clock => settings::with(|s| if s.clock_24h { "24 h" } else { "12 h" }.to_string()),
+        Group::Launcher => settings::with(|s| cap(&s.launcher_sort)),
+        Group::Displays => {
             let n = app.model.comp.monitors.len();
             format!("{n} display{}", if n == 1 { "" } else { "s" })
         }
-        _ => String::new(),
+        Group::System => d.set_power.replace('-', " "),
+        Group::Pilo => format!("v{}", env!("CARGO_PKG_VERSION")),
     }
 }
 
@@ -1104,13 +923,12 @@ impl AppState {
     /// Reset the settings face's transient state (on open).
     pub fn reset_settings_side(&mut self) {
         let d = &mut self.model.dashboard;
+        // Every group starts collapsed, always.
+        d.set_open = None;
         d.set_query.clear();
         d.set_search_focus = false;
         d.set_focus = None;
-        d.set_confirm_reset = false;
         d.set_notice.clear();
-        d.set_lay_add = None;
-        d.set_lay_move = None;
         crate::services::power_profile_refresh(&self.services, None);
     }
 
@@ -1170,51 +988,9 @@ impl AppState {
         let r = crate::app::control::handle(self, "toggle arrange");
         if r.starts_with("error") {
             self.close_panel();
-            self.open_settings_page(7);
+            self.open_settings_page(Page::Displays);
         } else if self.model.panel == Some(Panel::Dashboard) {
             self.close_panel();
-        }
-    }
-
-    /// A layout edit: applied live like the window's Layout page (the bar
-    /// reads `settings::layout` every frame).
-    fn layout_edit(&mut self, f: impl FnOnce()) {
-        f();
-        let old_edge = settings::edge();
-        self.after_setting(old_edge);
-    }
-
-    /// The keyboard focus follows a moved row: onto the same arrow of the
-    /// widget in its new place, or the opposite one when that end of the list
-    /// has no such arrow (so pressing up repeatedly moves the same widget).
-    fn follow_moved(&mut self, same: Ctl, other: Ctl) {
-        if self.model.dashboard.set_focus.is_none() {
-            return;
-        }
-        let all = slots(self);
-        let pos = all
-            .iter()
-            .position(|s| s.ctl == same)
-            .or_else(|| all.iter().position(|s| s.ctl == other));
-        if let Some(i) = pos {
-            self.model.dashboard.set_focus = Some(i);
-            self.model.dashboard.set_follow.set(true);
-        }
-    }
-
-    /// Dragging a Layout row: it follows the pointer by whole rows, the
-    /// list reordering live; `dy` is the pointer travel since the press.
-    pub fn layout_drag_to(&mut self, s: Section, w: Widget, orig: usize, dy: f32) {
-        let stride = (LAYOUT_ROW_H + theme::SPACE_SM) as f32;
-        let len = settings::layout(s).len();
-        if len == 0 {
-            return;
-        }
-        let target = (orig as i32 + (dy / stride).round() as i32).clamp(0, len as i32 - 1) as usize;
-        let cur = settings::layout(s).iter().position(|x| *x == w);
-        if cur.is_some() && cur != Some(target) {
-            settings::move_widget_to(s, w, target);
-            self.after_setting(settings::edge());
         }
     }
 
@@ -1231,8 +1007,7 @@ impl AppState {
                 let d = &mut self.model.dashboard;
                 d.set_open = if d.set_open == Some(i) { None } else { Some(i) };
                 d.set_notice.clear();
-                d.set_confirm_reset = false;
-                if i == 6 {
+                if i == Group::System.index() {
                     crate::services::power_profile_refresh(&self.services, None);
                 }
                 self.dirty_all();
@@ -1254,60 +1029,18 @@ impl AppState {
             }
             Ctl::Slider(_) => {}
             Ctl::Chip(g, i) => self.apply_choice(g, i),
-            Ctl::Display(op, i) => {
-                let s = match op {
-                    DispOp::Toggle => crate::arrange::display_toggle_op(self, i),
-                    DispOp::Resolution => crate::arrange::display_resolution_op(self, i),
-                    DispOp::Scale => crate::arrange::display_scale_op(self, i),
-                    DispOp::Reset => crate::arrange::display_reset_op(self, i),
-                };
+            Ctl::DisplayToggle(i) => {
+                let s = crate::arrange::display_toggle_op(self, i);
                 notice(self, s);
             }
-            Ctl::Identify => {
-                self.identify_displays();
-                notice(self, "Display numbers are on screen for 5 seconds.".into());
-            }
             Ctl::Arrange => self.open_arrange(),
-            Ctl::OpenFile => {
-                let _ = Command::new("xdg-open").arg(settings::path()).spawn();
+            Ctl::OpenPage(p) => {
+                self.close_panel();
+                self.open_settings_page(p);
             }
-            Ctl::OpenFolder => {
-                if let Some(dir) = settings::path().parent() {
-                    let _ = Command::new("xdg-open").arg(dir).spawn();
-                }
-            }
-            Ctl::Backup => {
-                let s = if settings::backup() {
-                    "Backup written next to settings.json."
-                } else {
-                    "Backup failed."
-                };
-                notice(self, s.into());
-            }
-            Ctl::Restore => {
-                let old_edge = settings::edge();
-                let s = if settings::restore() {
-                    "Settings restored from backup."
-                } else {
-                    "No readable backup found."
-                };
-                self.after_setting(old_edge);
-                notice(self, s.into());
-            }
-            Ctl::ResetAsk => {
-                self.model.dashboard.set_confirm_reset = true;
-                self.dirty_all();
-            }
-            Ctl::ResetNo => {
-                self.model.dashboard.set_confirm_reset = false;
-                self.dirty_all();
-            }
-            Ctl::ResetYes => {
-                let old_edge = settings::edge();
-                settings::reset();
-                self.model.dashboard.set_confirm_reset = false;
-                self.after_setting(old_edge);
-                notice(self, "Every setting was reset.".into());
+            Ctl::OpenReset => {
+                self.close_panel();
+                self.open_settings_reset();
             }
             Ctl::Search => {
                 self.model.dashboard.set_search_focus = true;
@@ -1323,55 +1056,6 @@ impl AppState {
             Ctl::AllSettings => {
                 self.close_panel();
                 self.open_settings();
-            }
-            Ctl::LayoutSec(s) => {
-                let i = Section::ALL.iter().position(|x| *x == s).unwrap_or(0);
-                let d = &mut self.model.dashboard;
-                d.set_lay_open ^= 1 << i;
-                d.set_lay_add = None;
-                d.set_lay_move = None;
-                self.dirty_all();
-            }
-            Ctl::LayoutUp(s, w) => {
-                self.layout_edit(|| settings::move_widget(s, w, -1));
-                self.follow_moved(Ctl::LayoutUp(s, w), Ctl::LayoutDown(s, w));
-            }
-            Ctl::LayoutDown(s, w) => {
-                self.layout_edit(|| settings::move_widget(s, w, 1));
-                self.follow_moved(Ctl::LayoutDown(s, w), Ctl::LayoutUp(s, w));
-            }
-            Ctl::LayoutRemove(s, w) => {
-                self.model.dashboard.set_lay_move = None;
-                self.layout_edit(|| settings::remove_widget(s, w));
-            }
-            Ctl::LayoutMoveMenu(s, w) => {
-                let d = &mut self.model.dashboard;
-                d.set_lay_move = if d.set_lay_move == Some((s, w)) { None } else { Some((s, w)) };
-                d.set_lay_add = None;
-                self.dirty_all();
-            }
-            Ctl::LayoutMoveTo(s, w, t) => {
-                self.model.dashboard.set_lay_move = None;
-                // Show it where it landed.
-                if let Some(i) = Section::ALL.iter().position(|x| *x == t) {
-                    self.model.dashboard.set_lay_open |= 1 << i;
-                }
-                self.layout_edit(|| settings::move_widget_across(s, t, w));
-            }
-            Ctl::LayoutAddMenu(s) => {
-                let d = &mut self.model.dashboard;
-                d.set_lay_add = if d.set_lay_add == Some(s) { None } else { Some(s) };
-                d.set_lay_move = None;
-                self.dirty_all();
-            }
-            Ctl::LayoutAdd(s, w) => {
-                self.model.dashboard.set_lay_add = None;
-                self.layout_edit(|| settings::add_widget(s, w));
-            }
-            Ctl::LayoutDrag(..) => {}
-            Ctl::EditorPage(p) => {
-                self.close_panel();
-                self.open_settings_page(p);
             }
         }
     }
