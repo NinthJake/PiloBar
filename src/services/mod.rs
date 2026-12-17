@@ -1859,7 +1859,6 @@ mod tests {
             pending_mic: Mutex::new(None),
             pending_brightness: Mutex::new(None),
             power: Mutex::new(String::new()),
-        power: Mutex::new(String::new()),
             wake: write,
             bt_stdin: Mutex::new(None),
             bt_found: Mutex::new(HashSet::new()),
