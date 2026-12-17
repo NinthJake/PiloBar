@@ -34,6 +34,11 @@ impl AppState {
 
     pub fn arrange_motion(&mut self, x: f32, y: f32) {
         if let Some(mut d) = self.arrange_drag.take() {
+            // The monitor unplugged mid-drag: the index may now be another.
+            if d.idx >= self.model.comp.monitors.len() {
+                self.arrange_dirty();
+                return;
+            }
             d.motion(self, x, y);
             self.arrange_drag = Some(d);
             self.arrange_dirty();
@@ -65,9 +70,14 @@ impl AppState {
     pub fn arrange_step(&mut self) {
         if self.model.panel != Some(Panel::Arrange) {
             self.arrange_drag = None;
+            self.arrange_notice.clear();
             return;
         }
         if let Some(mut d) = self.arrange_drag.take() {
+            if d.idx >= self.model.comp.monitors.len() {
+                self.arrange_dirty();
+                return;
+            }
             let moving = d.animate(self);
             self.arrange_drag = Some(d);
             if moving {
