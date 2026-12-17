@@ -56,7 +56,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<ToastScene> {
         let title = if tst.summary.is_empty() {
             tst.app.clone()
         } else {
-            tst.summary.clone()
+            crate::history::plain(&tst.summary)
         };
         let app_line = if tst.app.is_empty() {
             String::new()
@@ -109,10 +109,11 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<ToastScene> {
         );
 
         let mut body = Column::new().gap(4).align(Align::Stretch).child(head);
-        if !tst.body.is_empty() {
+        let plain_body = crate::history::plain(&tst.body);
+        if !plain_body.trim().is_empty() {
             body = body.child(
                 TextNode::new(wrap(
-                    &tst.body,
+                    &plain_body,
                     inner,
                     3,
                     &app.fonts,
