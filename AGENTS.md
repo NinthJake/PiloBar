@@ -48,6 +48,15 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   through the available slider pills, arrows/PageUp/PageDown/Home/End change
   the focused value, Escape releases the focus first and closes on a second
   press. The network/sound panels stay reachable over IPC.
+- The arrange overlay (`Panel::Arrange`, `src/panels/arrange.rs`,
+  `pilo toggle arrange`) is a full-screen scrim and a large canvas of every
+  enabled monitor on the focused output's overlay. The drag logic is shared
+  with the settings window's Displays page in `src/arrange.rs`
+  (`DisplayDrag::{start,motion,animate,finish}`: magnetic snapping, hold a
+  second to make room, never-overlapping commit, ordered `hyprctl eval`
+  moves with parking for swaps, `monitors.lua` rewrite); the window and the
+  overlay only draw it and feed it the pointer (`app/arrange_panel.rs`). Esc
+  cancels a drag first and closes second; a click outside the card closes.
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared

@@ -46,6 +46,8 @@ pub enum Target {
     DashBt,
     DashBright,
     DashHistory,
+    /// A monitor card on the arrange canvas (index into `comp.monitors`).
+    ArrangeMon(usize),
     /// Hover of one history row (absolute index into the dashboard history).
     DashHistoryRow(usize),
     DashClearAll,
@@ -427,6 +429,8 @@ pub enum Panel {
     Wallpaper,
     Workspaces,
     Dashboard,
+    /// The full-screen monitor arrangement canvas.
+    Arrange,
 }
 
 impl Panel {
@@ -440,6 +444,7 @@ impl Panel {
             Panel::Wallpaper => "wallpaper",
             Panel::Workspaces => "workspaces",
             Panel::Dashboard => "dashboard",
+            Panel::Arrange => "arrange",
         }
     }
 
@@ -453,6 +458,7 @@ impl Panel {
             "wallpaper" | "wallpapers" => Panel::Wallpaper,
             "workspaces" | "workspace" => Panel::Workspaces,
             "dashboard" | "control" | "controlcenter" => Panel::Dashboard,
+            "arrange" | "arrangement" => Panel::Arrange,
             _ => return None,
         })
     }

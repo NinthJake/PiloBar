@@ -1,6 +1,7 @@
 //! Panels: calendar, network, sound, windows, launcher, settings — plus the
 //! notification toasts. Panels are pure scene builders, hosted by the overlay.
 
+pub mod arrange;
 pub mod calendar;
 pub mod dashboard;
 pub mod launcher;
@@ -35,6 +36,7 @@ pub fn inner_width(panel: Panel) -> u32 {
         Panel::Wallpaper => 846,
         Panel::Workspaces => workspaces::CARD_W * 2 + 10 + 32,
         Panel::Dashboard => config::DASH_W,
+        Panel::Arrange => 0,
     }
 }
 
@@ -156,6 +158,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     if panel == Panel::Wallpaper {
         return wallpaper::build(app, out_idx);
     }
+    if panel == Panel::Arrange {
+        return arrange::build(app, out_idx);
+    }
     if panel == Panel::Dashboard {
         // The dashboard draws on its own right-edge surface; the overlay is
         // only the full-screen click-outside backdrop beneath it. Layer-shell
@@ -201,6 +206,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         Panel::Wallpaper => unreachable!("the carousel is built above"),
         Panel::Workspaces => workspaces::build(app, inner),
         Panel::Dashboard => unreachable!("the dashboard has its own surface"),
+        Panel::Arrange => unreachable!("the arrange canvas is built above"),
     };
     let t = theme::t();
     let card: Node = Frame::new(content)
