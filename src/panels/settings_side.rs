@@ -1195,6 +1195,24 @@ impl AppState {
         self.after_setting(old_edge);
     }
 
+    /// The keyboard focus follows a moved row: onto the same arrow of the
+    /// widget in its new place, or the opposite one when that end of the list
+    /// has no such arrow (so pressing up repeatedly moves the same widget).
+    fn follow_moved(&mut self, same: Ctl, other: Ctl) {
+        if self.model.dashboard.set_focus.is_none() {
+            return;
+        }
+        let all = slots(self);
+        let pos = all
+            .iter()
+            .position(|s| s.ctl == same)
+            .or_else(|| all.iter().position(|s| s.ctl == other));
+        if let Some(i) = pos {
+            self.model.dashboard.set_focus = Some(i);
+            self.model.dashboard.set_follow.set(true);
+        }
+    }
+
     /// Dragging a Layout row: it follows the pointer by whole rows, the
     /// list reordering live; `dy` is the pointer travel since the press.
     pub fn layout_drag_to(&mut self, s: Section, w: Widget, orig: usize, dy: f32) {
@@ -1325,8 +1343,14 @@ impl AppState {
                 d.set_lay_move = None;
                 self.dirty_all();
             }
-            Ctl::LayoutUp(s, w) => self.layout_edit(|| settings::move_widget(s, w, -1)),
-            Ctl::LayoutDown(s, w) => self.layout_edit(|| settings::move_widget(s, w, 1)),
+            Ctl::LayoutUp(s, w) => {
+                self.layout_edit(|| settings::move_widget(s, w, -1));
+                self.follow_moved(Ctl::LayoutUp(s, w), Ctl::LayoutDown(s, w));
+            }
+            Ctl::LayoutDown(s, w) => {
+                self.layout_edit(|| settings::move_widget(s, w, 1));
+                self.follow_moved(Ctl::LayoutDown(s, w), Ctl::LayoutUp(s, w));
+            }
             Ctl::LayoutRemove(s, w) => {
                 self.model.dashboard.set_lay_move = None;
                 self.layout_edit(|| settings::remove_widget(s, w));
