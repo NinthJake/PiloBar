@@ -66,7 +66,11 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   filters every control, controls are `Target::Set(Ctl)`. Keyboard: Tab/Up/Down
   move a focus ring over `slots()`, Left/Right step a choice or nudge a
   slider, Enter/Space press, typing searches, Escape leaves search, then
-  focus, then closes. The Displays section reuses the window's
+  focus, then closes. The Layout section is three expandable lists (Left/
+  Center/Right) over the window's own `settings::{add,remove,move}_widget`
+  (+ `move_widget_to` for the drag, `move_widget_across` for "Move to…"): drag
+  a row (`input.dragging_layout`, whole rows from the press), up/down/move/×
+  buttons, "Add widget"; each button is a focus stop. The Displays section reuses the window's
   `display_*_op` edits; its Arrange row runs `toggle arrange` (the window's
   Displays page until that panel exists).
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
