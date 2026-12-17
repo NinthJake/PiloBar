@@ -624,6 +624,24 @@ mod snap_tests {
     }
 
     #[test]
+    pub fn a_corner_contact_is_slid_into_a_shared_border() {
+        // The T55 case: 1600x900 dropped at 1600,900 against a 1600x900
+        // monitor at 3200,0 — one corner touches, no border is shared.
+        let sizes = [(0, (1600.0, 900.0)), (1, (1600.0, 900.0))];
+        let layout = [(0, (1600, 900)), (1, (3200, 0))];
+        assert_eq!(pieces(&sizes, &layout).len(), 2, "a corner is not a link");
+        let out = close_gaps(&sizes, &layout, 0);
+        assert_eq!(pieces(&sizes, &out).len(), 1);
+    }
+
+    #[test]
+    pub fn normalise_puts_the_top_left_at_the_origin() {
+        let mut l = [(0, (3200, 400)), (1, (4800, 900))];
+        normalise(&mut l);
+        assert_eq!(l, [(0, (0, 0)), (1, (1600, 500))]);
+    }
+
+    #[test]
     pub fn a_connected_layout_is_left_alone() {
         let sizes = [(0, (1000.0, 1000.0)), (1, (1000.0, 1000.0))];
         let layout = [(0, (0, 0)), (1, (1000, 400))];
@@ -826,10 +844,9 @@ impl DisplayDrag {
             return None;
         }
 
-        // A drop must not strand a monitor: if the layout was one connected
-        // piece before and is not now, slide the stranded pieces back against
-        // the dropped monitor's piece (no stray gaps for the pointer to fall
-        // into).
+        // Every monitor must share a stretch of border with the rest (the
+        // pointer cannot cross a gap or a bare corner): slide stranded pieces
+        // back against the dropped monitor's piece.
         let sizes: Vec<(usize, (f32, f32))> = app
             .model
             .comp
@@ -839,16 +856,22 @@ impl DisplayDrag {
             .filter(|(_, m)| !m.disabled)
             .map(|(i, m)| (i, logical_size(m)))
             .collect();
-        if pieces(&sizes, &d.base).len() == 1 && pieces(&sizes, &proposed).len() > 1 {
+        if pieces(&sizes, &proposed).len() > 1 {
             proposed = close_gaps(&sizes, &proposed, d.idx);
         }
-
         let current = enabled_positions(app);
-        let moved: Vec<(usize, (i32, i32))> = proposed
-            .iter()
-            .filter(|(i, p)| current.iter().any(|(ci, cp)| ci == i && cp != p))
-            .copied()
-            .collect();
+        let diff = |layout: &[(usize, (i32, i32))]| -> Vec<(usize, (i32, i32))> {
+            layout
+                .iter()
+                .filter(|(i, p)| current.iter().any(|(ci, cp)| ci == i && cp != p))
+                .copied()
+                .collect()
+        };
+        // What the user did, before the layout is re-centred on the origin.
+        let others = diff(&proposed).iter().filter(|(i, _)| *i != d.idx).count();
+        // Keep the layout's top-left at 0,0 so positions never drift.
+        normalise(&mut proposed);
+        let moved = diff(&proposed);
         let final_pos = proposed
             .iter()
             .find(|(i, _)| *i == d.idx)
@@ -863,7 +886,6 @@ impl DisplayDrag {
             }
         }
         persist_displays();
-        let others = moved.iter().filter(|(i, _)| *i != d.idx).count();
         Some(Dropped {
             notice: if others == 0 {
                 format!("{} moved to {}x{}.", m.name, final_pos.0, final_pos.1)
@@ -879,6 +901,16 @@ impl DisplayDrag {
             },
             moved,
         })
+    }
+}
+
+/// Shift a layout so its top-left corner is at 0,0.
+pub fn normalise(layout: &mut [(usize, (i32, i32))]) {
+    let min_x = layout.iter().map(|(_, p)| p.0).min().unwrap_or(0);
+    let min_y = layout.iter().map(|(_, p)| p.1).min().unwrap_or(0);
+    for (_, p) in layout.iter_mut() {
+        p.0 -= min_x;
+        p.1 -= min_y;
     }
 }
 
@@ -999,14 +1031,22 @@ pub fn close_gaps(
                 0.0
             }
             .round() as i32;
-            // Close the horizontal gap first; a diagonal also lines the
-            // tops up so the two share a border, not just a corner.
-            let align = (rb.1 - ra.1).round() as i32;
-            let candidates: Vec<(i32, i32)> = if dx != 0 && dy != 0 {
-                vec![(dx, align), (dx, dy), (0, dy)]
-            } else {
-                vec![(dx, dy)]
-            };
+            // Closing the gap alone can leave only a corner touching, so
+            // also try lining the two up along the shared edge.
+            let top = (rb.1 - ra.1).round() as i32;
+            let bottom = ((rb.1 + rb.3) - (ra.1 + ra.3)).round() as i32;
+            let left = (rb.0 - ra.0).round() as i32;
+            let right = ((rb.0 + rb.2) - (ra.0 + ra.2)).round() as i32;
+            let mut candidates: Vec<(i32, i32)> = vec![(dx, dy)];
+            for ay in [top, bottom] {
+                candidates.push((dx, ay));
+            }
+            for ax in [left, right] {
+                candidates.push((ax, dy));
+            }
+            let shifted = |t: (i32, i32)| (ra.0 + t.0 as f32, ra.1 + t.1 as f32, ra.2, ra.3);
+            candidates.retain(|t| touching(shifted(*t), rb));
+            candidates.sort_by_key(|(x, y)| x.abs() + y.abs());
             for (tx, ty) in candidates {
                 let mut next = cur.clone();
                 for &k in piece {
