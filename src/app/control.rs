@@ -15,8 +15,17 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
             let Some(name) = rest.first() else {
                 return "error: toggle needs a panel".into();
             };
-            if matches!(*name, "settings" | "monitors" | "displays") {
+            if *name == "settings-window" && app.settings_open() {
+                app.close_settings();
+                return "ok".into();
+            }
+            if matches!(*name, "settings-window" | "monitors" | "displays") {
                 app.open_settings();
+                return "ok".into();
+            }
+            if *name == "settings" {
+                let out = app.focused_output();
+                app.toggle_settings_side(out);
                 return "ok".into();
             }
             let Some(panel) = Panel::from_key(name) else {
@@ -54,8 +63,15 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
             let Some(name) = rest.first() else {
                 return "error: open needs a panel".into();
             };
-            if matches!(*name, "settings" | "monitors" | "displays") {
+            if matches!(*name, "settings-window" | "monitors" | "displays") {
                 app.open_settings();
+                return "ok".into();
+            }
+            if *name == "settings" {
+                if !app.settings_side_open() || app.panel_closing {
+                    let out = app.focused_output();
+                    app.toggle_settings_side(out);
+                }
                 return "ok".into();
             }
             let Some(panel) = Panel::from_key(name) else {

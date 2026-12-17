@@ -285,7 +285,7 @@ fn network(app: &AppState, idx: usize) -> Node {
     } else {
         t.error
     };
-    let selected = app.model.panel == Some(Panel::Dashboard);
+    let selected = app.model.panel == Some(Panel::Dashboard) && !app.settings_side_open();
     let mut node = components::icon_button_colored(
         app.bar_feedback(idx, &Target::Network),
         g,
@@ -325,7 +325,7 @@ fn sound(app: &AppState, idx: usize) -> Node {
         idx,
         g,
         Target::Sound,
-        app.model.panel == Some(Panel::Dashboard),
+        app.model.panel == Some(Panel::Dashboard) && !app.settings_side_open(),
     )
 }
 
@@ -335,7 +335,7 @@ fn settings(app: &AppState, idx: usize) -> Node {
         idx,
         glyph::SETTINGS,
         Target::Settings,
-        app.settings_open(),
+        app.settings_open() || app.settings_side_open(),
     )
 }
 

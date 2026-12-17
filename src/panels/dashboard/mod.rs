@@ -31,14 +31,14 @@ use crate::ui::scene::{
 };
 use crate::ui::theme::{self, Feedback};
 
-const PAD: u32 = 16;
-const GAP: u32 = 8;
+pub(crate) const PAD: u32 = 16;
+pub(crate) const GAP: u32 = 8;
 /// The split-button row.
 const SPLIT_H: u32 = 40;
 /// A group header and every dashboard list row: M3's minimum touch target.
-const GROUP_HEAD_H: u32 = 48;
+pub(crate) const GROUP_HEAD_H: u32 = 48;
 /// The expanded body's horizontal inset.
-const BODY_PAD: u32 = 12;
+pub(crate) const BODY_PAD: u32 = 12;
 /// One notification row (an M3 list item).
 const NOTIF_ROW_H: u32 = 48;
 const NOTIF_GAP: u32 = 4;
@@ -69,6 +69,9 @@ pub struct DashboardScene {
 }
 
 pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
+    if app.model.dashboard.mode == crate::model::DashMode::Settings {
+        return crate::panels::settings_side::build(app, out_idx);
+    }
     let out = app.outs.get(out_idx)?;
     let (w, h) = out.dashboard.conf?;
     if w == 0 || h == 0 {
@@ -245,6 +248,37 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
         scene::translate_items(&mut items, x_off, 0);
     }
 
+    let hits = hits_for(&items, scrolled, fixed_end, scroll, viewport);
+    let visible_w = w.saturating_sub(x_off);
+    let input = if visible_w == 0 {
+        Vec::new()
+    } else {
+        vec![[x_off as i32, 0, visible_w as i32, h as i32]]
+    };
+    let scroll = scrolled.then_some(DashScroll {
+        fixed_end,
+        content_h: sections_h,
+        scroll,
+        viewport,
+    });
+    Some(DashboardScene {
+        items,
+        hits,
+        input,
+        scroll,
+    })
+}
+
+/// The pointer targets of a sidebar scene. The scrolling column
+/// (`items[1..fixed_end]`) is in content coordinates and is clipped to
+/// `viewport`.
+pub(crate) fn hits_for(
+    items: &[Item],
+    scrolled: bool,
+    fixed_end: usize,
+    scroll: u32,
+    viewport: Rect,
+) -> Vec<Hit> {
     let mut hits = Vec::new();
     for (idx, it) in items.iter().enumerate() {
         let Some((rect, target)) = hit_of(it) else {
@@ -280,24 +314,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
             });
         }
     }
-    let visible_w = w.saturating_sub(x_off);
-    let input = if visible_w == 0 {
-        Vec::new()
-    } else {
-        vec![[x_off as i32, 0, visible_w as i32, h as i32]]
-    };
-    let scroll = scrolled.then_some(DashScroll {
-        fixed_end,
-        content_h: sections_h,
-        scroll,
-        viewport,
-    });
-    Some(DashboardScene {
-        items,
-        hits,
-        input,
-        scroll,
-    })
+    hits
 }
 
 fn header(text: &str) -> Node {
@@ -498,6 +515,7 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
             glyph: if muted { muted_glyph } else { glyph },
             label,
             percent,
+            text: None,
             frac: app.dash_slider[i].value(),
             muted,
             focused: app.model.dashboard.slider_focus == Some(i),
@@ -629,7 +647,7 @@ fn plain_head(
 }
 
 /// Wrap a header row and an optional body in the M3 group surface.
-fn group(inner: u32, head: Node, body: Option<Node>) -> Node {
+pub(crate) fn group(inner: u32, head: Node, body: Option<Node>) -> Node {
     let mut col = Column::new().align(Align::Stretch).child(head);
     if let Some(body) = body {
         col = col.child(Pad::new(body).insets(Insets {

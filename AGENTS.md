@@ -57,6 +57,18 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   moves with parking for swaps, `monitors.lua` rewrite); the window and the
   overlay only draw it and feed it the pointer (`app/arrange_panel.rs`). Esc
   cancels a drag first and closes second; a click outside the card closes.
+- The settings sidebar is the dashboard surface in another face
+  (`model.dashboard.mode == DashMode::Settings`, `src/panels/settings_side.rs`):
+  the gear and `pilo toggle settings` open it (the bar's network/sound icons
+  or `toggle dashboard` switch it back to Control), `pilo toggle
+  settings-window` and the footer's "All settings…" open the old window. One
+  expandable group per Settings page (one open at a time), a search pill that
+  filters every control, controls are `Target::Set(Ctl)`. Keyboard: Tab/Up/Down
+  move a focus ring over `slots()`, Left/Right step a choice or nudge a
+  slider, Enter/Space press, typing searches, Escape leaves search, then
+  focus, then closes. The Displays section reuses the window's
+  `display_*_op` edits; its Arrange row runs `toggle arrange` (the window's
+  Displays page until that panel exists).
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared

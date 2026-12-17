@@ -361,6 +361,12 @@ impl AppState {
         self.model.bt = snap.bt;
         self.model.audio = snap.audio;
         self.model.brightness = snap.brightness;
+        // The power profile arrives from its own thread: repaint on a change.
+        let power = self.services.power.lock().map(|p| p.clone()).unwrap_or_default();
+        if power != self.model.dashboard.set_power {
+            self.model.dashboard.set_power = power;
+            self.dirty_all();
+        }
         self.sync_comp();
     }
 
@@ -1298,6 +1304,17 @@ impl AppState {
     // ---------------------------------------------------------- panels --
 
     pub fn toggle_panel(&mut self, panel: Panel, out_idx: usize, anchor: Option<(f32, f32, f32)>) {
+        if panel == Panel::Dashboard
+            && self.model.panel == Some(Panel::Dashboard)
+            && !self.panel_closing
+            && !self.model.dashboard.want_settings
+            && self.model.dashboard.mode == crate::model::DashMode::Settings
+        {
+            // The control dashboard asked for while the settings face shows:
+            // switch faces instead of closing.
+            self.switch_dash_mode(crate::model::DashMode::Control);
+            return;
+        }
         if self.model.panel == Some(panel) && !self.panel_closing {
             self.close_panel();
             return;
@@ -1398,6 +1415,17 @@ impl AppState {
                 .into_iter()
                 .map(|g| g.key)
                 .collect();
+        }
+        if panel == Panel::Dashboard {
+            let settings = std::mem::take(&mut self.model.dashboard.want_settings);
+            self.model.dashboard.mode = if settings {
+                crate::model::DashMode::Settings
+            } else {
+                crate::model::DashMode::Control
+            };
+            if settings {
+                self.reset_settings_side();
+            }
         }
         if panel == Panel::Dashboard {
             // Start the history at the newest entry and read the brightness

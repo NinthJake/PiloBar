@@ -5,6 +5,62 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Which choice row a settings-sidebar chip belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipGroup {
+    Chrome,
+    Shape,
+    Edge,
+    Motion,
+    Theme,
+    ClockShow,
+    WeekStart,
+    LauncherSort,
+    Power,
+}
+
+/// A display edit button of the settings sidebar (index = monitor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispOp {
+    Toggle,
+    Resolution,
+    Scale,
+    Reset,
+}
+
+/// One control of the settings sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ctl {
+    /// A section header (index into the settings categories).
+    Section(usize),
+    Toggle(crate::settings_window::ToggleKey),
+    Slider(crate::settings_window::SliderKey),
+    Chip(ChipGroup, usize),
+    Display(DispOp, usize),
+    Identify,
+    Arrange,
+    OpenFile,
+    OpenFolder,
+    Backup,
+    Restore,
+    ResetAsk,
+    ResetYes,
+    ResetNo,
+    Search,
+    SearchClear,
+    AllSettings,
+    /// Open the full editor on a page (Layout, until the sidebar has it).
+    EditorPage(usize),
+}
+
+/// What the right-edge sidebar shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DashMode {
+    #[default]
+    Control,
+    Settings,
+}
+
 /// What a pointer hit refers to. Indices point into the model vectors that
 /// produced the current frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +123,8 @@ pub enum Target {
     DashBtNearbyRow(usize),
     DashBtPromptYes,
     DashBtPromptNo,
+    /// A control of the settings sidebar (`panels::settings_side`).
+    Set(Ctl),
 
     WinFocus(usize),
     WinClose(usize),
@@ -289,6 +347,24 @@ pub struct NotifHistory {
 /// where the notification history is scrolled.
 #[derive(Clone, Debug, Default)]
 pub struct DashboardState {
+    pub mode: DashMode,
+    /// The next open of the sidebar is the settings one (set by the gear,
+    /// consumed by `toggle_panel`).
+    pub want_settings: bool,
+    /// The one settings section expanded.
+    pub set_open: Option<usize>,
+    pub set_query: String,
+    pub set_search_focus: bool,
+    /// Keyboard focus: index into the rows the sidebar currently shows.
+    pub set_focus: Option<usize>,
+    pub set_confirm_reset: bool,
+    pub set_notice: String,
+    /// The power profile as last read (copied from the service thread's value).
+    pub set_power: String,
+    /// How many focusable rows the last layout had (Tab wraps at it).
+    pub set_rows: std::cell::Cell<usize>,
+    /// Scroll the focused row into view on the next layout.
+    pub set_follow: std::cell::Cell<bool>,
     pub wifi_open: bool,
     pub bt_open: bool,
     pub history: Vec<NotifHistory>,

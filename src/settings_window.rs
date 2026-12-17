@@ -164,7 +164,7 @@ pub enum Action {
     Close,
 }
 
-const CATEGORIES: [(&str, &str); 10] = [
+pub const CATEGORIES: [(&str, &str); 10] = [
     ("Bar", glyph::LAYOUT),
     ("Theming", glyph::THEME),
     ("Clock / Calendar", glyph::CALENDAR),
@@ -1775,108 +1775,23 @@ impl SettingsWindow {
     }
 
     fn display_toggle(&mut self, app: &mut AppState, i: usize) {
-        let Some(m) = app.model.comp.monitors.get(i).cloned() else {
-            return;
-        };
-        if !m.disabled {
-            let active = app
-                .model
-                .comp
-                .monitors
-                .iter()
-                .filter(|m| !m.disabled)
-                .count();
-            if active <= 1 {
-                self.notice = "At least one display must stay enabled.".into();
-                self.surf.change = Change::Full;
-                return;
-            }
-        }
-        let lua = if m.disabled {
-            format!(
-                "hl.monitor({{ output = \"{}\", mode = \"{}\", position = \"{}x{}\", scale = \"{}\", disabled = false }})",
-                m.name,
-                mode_of(&m),
-                m.x,
-                m.y,
-                fmt_scale(m.scale)
-            )
-        } else {
-            format!("hl.monitor({{ output = \"{}\", disabled = true }})", m.name)
-        };
-        run_hypr_eval(&lua);
-        self.notice = format!(
-            "{} {}.",
-            m.name,
-            if m.disabled { "enabled" } else { "disabled" }
-        );
+        self.notice = display_toggle_op(app, i);
         self.surf.change = Change::Full;
-        app.dirty_all();
-        persist_displays();
     }
 
     fn display_resolution(&mut self, app: &mut AppState, i: usize) {
-        let Some(m) = app.model.comp.monitors.get(i).cloned() else {
-            return;
-        };
-        if m.disabled {
-            self.notice = "Enable the display before changing its resolution.".into();
-            self.surf.change = Change::Full;
-            return;
-        }
-        let mut res = unique_resolutions(&m.modes);
-        if res.is_empty() {
-            res.push((m.w.max(1) as u32, m.h.max(1) as u32));
-        }
-        let cur = res
-            .iter()
-            .position(|(w, h)| *w == m.w as u32 && *h == m.h as u32)
-            .unwrap_or(0);
-        let next = res[(cur + 1) % res.len()];
-        let mode = mode_for_resolution(&m.modes, next.0, next.1, m.refresh)
-            .unwrap_or_else(|| format!("{}x{}@{}", next.0, next.1, fmt_hz(m.refresh)));
-        run_monitor(&m, &mode, (m.x, m.y), m.scale);
-        self.notice = format!("{} set to {}×{}.", m.name, next.0, next.1);
+        self.notice = display_resolution_op(app, i);
         self.surf.change = Change::Full;
-        app.dirty_all();
-        persist_displays();
     }
 
     fn display_scale(&mut self, app: &mut AppState, i: usize) {
-        let Some(m) = app.model.comp.monitors.get(i).cloned() else {
-            return;
-        };
-        if m.disabled {
-            self.notice = "Enable the display before changing its scale.".into();
-            self.surf.change = Change::Full;
-            return;
-        }
-        let scales = [1.0f32, 1.25, 1.5, 2.0];
-        let cur = scales
-            .iter()
-            .position(|s| (s - m.scale).abs() < 0.01)
-            .unwrap_or(0);
-        let next = scales[(cur + 1) % scales.len()];
-        run_monitor(&m, &mode_of(&m), (m.x, m.y), next);
-        self.notice = format!("{} scale set to {}×.", m.name, fmt_scale(next));
+        self.notice = display_scale_op(app, i);
         self.surf.change = Change::Full;
-        app.dirty_all();
-        persist_displays();
     }
 
     fn display_reset(&mut self, app: &mut AppState, i: usize) {
-        let Some(m) = app.model.comp.monitors.get(i).cloned() else {
-            return;
-        };
-        let lua = format!(
-            "hl.monitor({{ output = \"{}\", mode = \"preferred\", position = \"auto\", scale = \"auto\" }})",
-            m.name
-        );
-        run_hypr_eval(&lua);
-        self.notice = format!("{} reset to its preferred mode.", m.name);
+        self.notice = display_reset_op(app, i);
         self.surf.change = Change::Full;
-        app.dirty_all();
-        persist_displays();
     }
 
     fn page_bar(
@@ -3069,50 +2984,6 @@ fn layout_target_at(y: f32, first: u32, len: usize) -> usize {
     idx.clamp(0.0, (len - 1) as f32) as usize
 }
 
-
-fn unique_resolutions(modes: &[String]) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for mode in modes {
-        let Some((wh, _)) = mode.split_once('@') else {
-            continue;
-        };
-        let Some((w, h)) = wh.split_once('x') else {
-            continue;
-        };
-        let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) else {
-            continue;
-        };
-        if !out.contains(&(w, h)) {
-            out.push((w, h));
-        }
-    }
-    out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    out
-}
-
-fn mode_for_resolution(modes: &[String], w: u32, h: u32, near: f32) -> Option<String> {
-    let mut best: Option<(f32, String)> = None;
-    for mode in modes {
-        let Some((wh, rest)) = mode.split_once('@') else {
-            continue;
-        };
-        let Some((mw, mh)) = wh.split_once('x') else {
-            continue;
-        };
-        let (Ok(mw), Ok(mh)) = (mw.parse::<u32>(), mh.parse::<u32>()) else {
-            continue;
-        };
-        if mw != w || mh != h {
-            continue;
-        }
-        let hz: f32 = rest.trim_end_matches("Hz").parse().unwrap_or(0.0);
-        let dist = (hz - near).abs();
-        if best.as_ref().is_none_or(|(d, _)| dist < *d) {
-            best = Some((dist, format!("{w}x{h}@{}", rest.trim_end_matches("Hz"))));
-        }
-    }
-    best.map(|(_, m)| m)
-}
 
 const SEARCH_INDEX: &[(&str, usize)] = &[
     ("Chrome", 0),

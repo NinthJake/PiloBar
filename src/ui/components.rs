@@ -511,6 +511,8 @@ pub struct SliderPill<'a> {
     pub label: &'a str,
     /// The real value shown at the right (may exceed 100 for volume).
     pub percent: u32,
+    /// Shown instead of `percent`% (a value that is not a percentage).
+    pub text: Option<&'a str>,
     /// The fill's 0..1 position (clamped to 100 %).
     pub frac: f32,
     pub muted: bool,
@@ -642,7 +644,10 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
     stack = stack.child(
         Place::new(
             Frame::new(
-                TextNode::new(format!("{}%", p.percent))
+                TextNode::new(match p.text {
+                    Some(t) => t.to_string(),
+                    None => format!("{}%", p.percent),
+                })
                     .size(theme::TYPE_LABEL_SMALL)
                     .family(Family::Mono)
                     .color(t.on_surface)
@@ -1098,6 +1103,7 @@ mod tests {
                 glyph: crate::config::glyph::VOLUME,
                 label: "Volume",
                 percent: 100,
+                text: None,
                 frac,
                 muted: false,
                 focused: false,

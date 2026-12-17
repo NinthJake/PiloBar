@@ -44,6 +44,8 @@ pub struct Input {
     pub dragging_volume: bool,
     pub dragging_mic: bool,
     pub dragging_brightness: bool,
+    /// A settings-sidebar slider is dragged.
+    pub dragging_set: Option<crate::settings_window::SliderKey>,
     /// The pointer is on the settings toplevel.
     pub settings: bool,
 }
@@ -301,6 +303,9 @@ impl AppState {
             self.input.dragging_volume = false;
             self.input.dragging_mic = false;
             self.input.dragging_brightness = false;
+            if self.input.dragging_set.take().is_some() {
+                crate::settings::save_now();
+            }
         }
         match kind {
             Kind::Bar => self.schedule_hide(),
@@ -350,6 +355,11 @@ impl AppState {
                 self.dirty_all();
             }
         }
+        if let Some(k) = self.input.dragging_set {
+            if let Some((Target::Set(_), rect, _, _)) = self.input.pressed {
+                self.set_slider_at(k, rect, x as f32);
+            }
+        }
         if self.input.dragging_brightness {
             if let Some((Target::DashBright, rect, _, _)) = self.input.pressed {
                 let p = (((x as f32 - rect.x as f32) / rect.w.max(1) as f32) * 100.0)
@@ -395,6 +405,14 @@ impl AppState {
             self.input.dragging_volume = matches!(hit.target, Target::VolSlider);
             self.input.dragging_mic = matches!(hit.target, Target::MicSlider);
             self.input.dragging_brightness = matches!(hit.target, Target::DashBright);
+            self.input.dragging_set = match hit.target {
+                Target::Set(crate::model::Ctl::Slider(k)) => Some(k),
+                _ => None,
+            };
+            if let Some(k) = self.input.dragging_set {
+                let x = self.input.pos.0;
+                self.set_slider_at(k, hit.rect, x);
+            }
             if self.input.dragging_volume {
                 let v = ((self.input.pos.0 - hit.rect.x as f32) / hit.rect.w.max(1) as f32)
                     .clamp(0.0, 1.0);
@@ -439,6 +457,9 @@ impl AppState {
         self.input.dragging_volume = false;
         self.input.dragging_mic = false;
         self.input.dragging_brightness = false;
+        if self.input.dragging_set.take().is_some() {
+            crate::settings::save_now();
+        }
         if let (Some((target, rect, button, _)), Some(hit)) = (pressed, released) {
             if same_target(&hit.target, &target) {
                 self.click(target, rect, button);
@@ -682,7 +703,7 @@ impl AppState {
         if on_bar
             && self.model.panel == Some(Panel::Dashboard)
             && !self.panel_closing
-            && !matches!(target, Target::Network | Target::Sound)
+            && !matches!(target, Target::Network | Target::Sound | Target::Settings)
         {
             self.close_panel();
         }
@@ -767,12 +788,18 @@ impl AppState {
                     && self.model.panel_out == idx
                     && !self.panel_closing
                 {
-                    self.close_panel();
+                    if self.model.dashboard.mode == crate::model::DashMode::Settings {
+                        // The settings face gives way to the control one.
+                        self.switch_dash_mode(crate::model::DashMode::Control);
+                    } else {
+                        self.close_panel();
+                    }
                 } else {
                     self.toggle_panel(Panel::Dashboard, idx, None);
                 }
             }
-            Target::Settings => self.open_settings(),
+            Target::Settings => self.toggle_settings_side(idx),
+            Target::Set(ctl) => self.set_click(ctl),
             Target::ClosePanel => self.close_panel(),
             Target::PanelBody => {}
             Target::CalPrev => self.shift_month(-1),
@@ -1155,6 +1182,9 @@ impl AppState {
                 self.dirty_all();
                 return;
             }
+            if self.settings_side_open() && self.settings_escape() {
+                return;
+            }
             if self.model.panel == Some(Panel::Dashboard)
                 && self.model.dashboard.slider_focus.is_some()
             {
@@ -1183,6 +1213,10 @@ impl AppState {
     /// The dashboard only takes text while its Wi-Fi passphrase field is
     /// open; everything else goes through the targets.
     fn dashboard_key(&mut self, key: Key) {
+        if self.model.dashboard.mode == crate::model::DashMode::Settings {
+            self.settings_key(key);
+            return;
+        }
         if let Some(ssid) = self.model.dashboard.wifi_edit.clone() {
             match key {
                 Key::Enter => {
@@ -1325,7 +1359,7 @@ impl AppState {
         }
     }
 
-    fn edit_text(s: &mut String, key: Key) -> bool {
+    pub(crate) fn edit_text(s: &mut String, key: Key) -> bool {
         match key {
             Key::Text(t) => {
                 s.push_str(&t);
