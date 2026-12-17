@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod dashboard;
 pub mod launcher;
 pub mod network;
+pub mod settings_side;
 pub mod sound;
 pub mod toasts;
 pub mod wallpaper;

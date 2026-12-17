@@ -44,6 +44,9 @@ pub struct Shared {
     pub pending_volume: Mutex<Option<(f32, Instant)>>,
     pub pending_mic: Mutex<Option<(f32, Instant)>>,
     pub pending_brightness: Mutex<Option<BrightnessCmd>>,
+    /// The power profile last read from `powerprofilesctl` (a Python CLI,
+    /// ~350 ms a call, so only ever read on a thread).
+    pub power: Mutex<String>,
     /// The services wake pipe's write end, duplicated for service threads
     /// (DDC reads, Bluetooth scan/pair) that wake the UI on their own.
     pub wake: OwnedFd,
@@ -123,6 +126,7 @@ pub fn start() -> Worker {
         pending_volume: Mutex::new(None),
         pending_mic: Mutex::new(None),
         pending_brightness: Mutex::new(None),
+        power: Mutex::new(String::new()),
         wake: duplicate(&write),
         bt_stdin: Mutex::new(None),
         bt_found: Mutex::new(HashSet::new()),
@@ -340,6 +344,28 @@ fn brightness_loop(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
             notify(&shared.wake);
         }
     }
+}
+
+/// Read the power profile (after setting it, when `set` is given) off the
+/// frame thread and wake the UI with the answer.
+pub fn power_profile_refresh(shared: &Arc<Shared>, set: Option<&'static str>) {
+    let sh = shared.clone();
+    let _ = std::thread::Builder::new()
+        .name("pilo-power".into())
+        .spawn(move || {
+            if let Some(p) = set {
+                let _ = Command::new("powerprofilesctl")
+                    .args(["set", p])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            let now = run("powerprofilesctl", &["get"]).unwrap_or_default();
+            if let Ok(mut p) = sh.power.lock() {
+                *p = now.trim().to_string();
+            }
+            notify(&sh.wake);
+        });
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
@@ -1832,6 +1858,8 @@ mod tests {
             pending_volume: Mutex::new(None),
             pending_mic: Mutex::new(None),
             pending_brightness: Mutex::new(None),
+            power: Mutex::new(String::new()),
+        power: Mutex::new(String::new()),
             wake: write,
             bt_stdin: Mutex::new(None),
             bt_found: Mutex::new(HashSet::new()),
