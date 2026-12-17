@@ -15,6 +15,10 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
             let Some(name) = rest.first() else {
                 return "error: toggle needs a panel".into();
             };
+            if *name == "settings-window" && app.settings_open() {
+                app.close_settings();
+                return "ok".into();
+            }
             if matches!(*name, "settings-window" | "monitors" | "displays") {
                 app.open_settings();
                 return "ok".into();

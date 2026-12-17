@@ -3,6 +3,7 @@
 use wayland_client::QueueHandle;
 
 use crate::app::surface::{sid, Kind};
+use crate::config;
 use crate::app::{overlay_wanted, toasts_wanted, AppState, Change};
 use crate::ui::render::fb::{Buf, Rect};
 use crate::ui::scene::{damage, CpuRenderer, Item};
@@ -150,12 +151,22 @@ impl AppState {
                                     kind: Kind::Overlay,
                                     items: scene.items,
                                     hits: scene.hits,
-                                    input: vec![[
-                                        0,
-                                        0,
-                                        self.outs[i].screen_w as i32,
-                                        self.outs[i].screen_h as i32,
-                                    ]],
+                                    input: {
+                                        let (sw, sh) =
+                                            (self.outs[i].screen_w as i32, self.outs[i].screen_h as i32);
+                                        if self.model.panel == Some(crate::model::Panel::Dashboard) {
+                                            // The sidebar's backdrop leaves the bar
+                                            // clickable, so its icons can switch
+                                            // faces instead of just dismissing.
+                                            let bar = config::BAR_H as i32;
+                                            match crate::settings::edge() {
+                                                config::Edge::Top => vec![[0, bar, sw, (sh - bar).max(0)]],
+                                                config::Edge::Bottom => vec![[0, 0, sw, (sh - bar).max(0)]],
+                                            }
+                                        } else {
+                                            vec![[0, 0, sw, sh]]
+                                        }
+                                    },
                                     changed,
                                     scroll: None,
                                 });
