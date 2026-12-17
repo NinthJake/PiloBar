@@ -37,6 +37,79 @@ pub fn clear(history: &mut Vec<NotifHistory>) {
     history.clear();
 }
 
+/// A notification body as plain text: the simple markup tags the
+/// specification allows (`<b>`, `<i>`, `<u>`, `<a href>`, `<img>`, `<br>`)
+/// are dropped (`<br>` becomes a line break) and the five XML entities and
+/// numeric character references are decoded. Carriage returns go too.
+pub fn plain(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(c) = rest.chars().next() {
+        if c == '<' {
+            if let Some(end) = rest.find('>') {
+                let tag = rest[1..end].trim().trim_end_matches('/').trim().to_ascii_lowercase();
+                let name = tag.split_whitespace().next().unwrap_or("");
+                let name = name.trim_start_matches('/');
+                // Only a tag that is nothing but its name may be bare; the
+                // ones that take attributes may have them. "a<b and c>d"
+                // is text, not a <b> tag.
+                let bare = tag.trim_start_matches('/').trim() == name;
+                let known = !tag.contains('\n')
+                    && match name {
+                        "b" | "i" | "u" | "br" | "p" => bare,
+                        "a" | "img" | "span" => true,
+                        _ => false,
+                    };
+                if known {
+                    if name == "br" {
+                        out.push('\n');
+                    }
+                    rest = &rest[end + 1..];
+                    continue;
+                }
+            }
+        } else if c == '&' {
+            let window = rest.char_indices().nth(12).map_or(rest.len(), |(i, _)| i);
+            if let Some(end) = rest[..window].find(';') {
+                let ent = &rest[1..end];
+                let dec = match ent {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ => ent
+                        .strip_prefix("#x")
+                        .or_else(|| ent.strip_prefix("#X"))
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
+                        .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
+                        .and_then(char::from_u32),
+                };
+                if let Some(d) = dec {
+                    out.push(d);
+                    rest = &rest[end + 1..];
+                    continue;
+                }
+            }
+        }
+        if c != '\r' {
+            out.push(c);
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// The first non-empty line of a body, as plain text.
+pub fn first_line(body: &str) -> String {
+    plain(body)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 /// "now", "3m", "2h", "5d", "3w" for the history rows.
 pub fn relative_time(now: u64, at: u64) -> String {
     let secs = now.saturating_sub(at);
@@ -194,6 +267,17 @@ mod tests {
             None => std::env::remove_var("XDG_STATE_HOME"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_decodes_entities_and_strips_simple_tags() {
+        assert_eq!(plain("a &gt; b &amp;&amp; c &#65;&#x42;"), "a > b && c AB");
+        assert_eq!(plain("<b>bold</b> <a href=\"x\">link</a><br/>next"), "bold link\nnext");
+        assert_eq!(plain("1 < 2 & 3"), "1 < 2 & 3", "a bare < or & stays");
+        assert_eq!(plain("a<b and c>d"), "a<b and c>d");
+        assert_eq!(plain("Tom & Jérôme ééé"), "Tom & Jérôme ééé");
+        assert_eq!(plain("&amp;gt;"), "&gt;", "decoded once");
+        assert_eq!(first_line("\n  \n 🔔 pilo\nworkspace 1"), "🔔 pilo");
     }
 
     #[test]

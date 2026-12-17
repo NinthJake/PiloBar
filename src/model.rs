@@ -291,6 +291,8 @@ pub struct DashboardState {
     pub history: Vec<NotifHistory>,
     /// Index of the newest entry shown at the top of the list.
     pub history_scroll: usize,
+    /// The one history row (absolute index) expanded to its full body.
+    pub history_open: Option<usize>,
     /// How many rows the last dashboard layout fitted; the wheel uses it to
     /// stop the list at the last full page instead of scrolling into blank.
     pub history_rows: std::cell::Cell<usize>,
