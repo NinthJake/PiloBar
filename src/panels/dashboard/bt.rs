@@ -63,7 +63,7 @@ fn device_row(app: &AppState, inner: u32, d: &BtDevice, target: Target) -> Node 
         .size(config::FONT_SIZE)
         .family(Family::Mono)
         .color(if d.connected {
-            tk.primary
+            tk.success
         } else {
             tk.on_surface_variant
         })
@@ -94,7 +94,7 @@ fn scroll_hint(total: usize, scroll: usize, visible: usize, what: &str) -> Node 
 pub fn build(app: &AppState, inner: u32) -> Node {
     let tk = theme::t();
     let bt = &app.model.bt;
-    let mut col = Column::new().gap(8).align(Align::Stretch);
+    let mut col = Column::new().gap(theme::SPACE_SM).align(Align::Stretch);
 
     // The split button carries the value; the body opens with the status.
     let paired = bt.devices.iter().filter(|d| d.paired).count();
@@ -111,11 +111,11 @@ pub fn build(app: &AppState, inner: u32) -> Node {
 
     if bt.available && bt.powered {
         let scan_label = if bt.scanning { "Stop scan" } else { "Scan" };
-        let mut actions = Row::new().gap(8).child(components::button(
+        let mut actions = Row::new().gap(theme::SPACE_SM).child(components::button(
             Button::Text,
             scan_label,
             Target::DashBtScan,
-            app.input.hover.as_ref() == Some(&Target::DashBtScan),
+            app.panel_feedback(&Target::DashBtScan),
         ));
         if bt.scanning {
             // The bounded scan runs at most 20 s; its state line uses the
@@ -125,7 +125,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     .size(theme::TYPE_BODY_SMALL)
                     .tracking(theme::TRACK_BODY)
                     .family(Family::Sans)
-                    .color(tk.secondary),
+                    .color(tk.on_surface_variant),
             );
         }
         col = col.child(actions);
@@ -207,7 +207,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 .size(theme::TYPE_BODY_SMALL)
                 .tracking(theme::TRACK_BODY)
                 .family(Family::Sans)
-                .color(tk.secondary),
+                .color(tk.on_surface_variant),
         );
     } else {
         col = col.child(hint("No devices found"));

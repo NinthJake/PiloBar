@@ -20,12 +20,12 @@ use crate::config::{self, glyph, Widget};
 use crate::model::Target;
 use crate::services::compositor::Monitor;
 use crate::settings::{self, Section};
-use crate::ui::anim::Anim;
+use crate::ui::anim::{Anim, Tween};
 use crate::ui::components::{self, Button};
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::{Family, FontSet};
 use crate::ui::scene::{self, Ctx, HAlign, Node, TextNode, VAlign};
-use crate::ui::theme::{self, Layer, Motion};
+use crate::ui::theme::{self, Feedback, Layer, Motion, StateLayers, Transition};
 
 /// Surface id used for buffers/frame callbacks of the settings toplevel.
 pub const SID: u32 = 0xFFFF_FF00;
@@ -203,6 +203,10 @@ pub struct SettingsWindow {
     sliders: [Anim; 3],
     /// First visible row of the page drawer when the window is too short.
     nav_scroll: usize,
+    /// M3 interaction state layer for each settings control.
+    states: StateLayers<Action>,
+    /// Navigation entrance for the selected page (retargeted on changes).
+    page_t: Tween,
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +329,8 @@ impl SettingsWindow {
             switches: [theme::spring(Motion::Standard); 9],
             sliders: [theme::spring(Motion::Standard); 3],
             nav_scroll: 0,
+            states: StateLayers::default(),
+            page_t: Tween::new(1.0, config::DUR_MED),
         }
     }
 
@@ -336,6 +342,11 @@ impl SettingsWindow {
         self.open = true;
         self.search.clear();
         self.search_focus = false;
+        self.hover = None;
+        self.pressed = None;
+        self.states = StateLayers::default();
+        self.page_t.set(0.0);
+        Transition::Panel.drive(&mut self.page_t, 1.0, config::motion_scale());
         if self.power_profile.is_empty() {
             self.refresh_power();
         }
@@ -366,30 +377,44 @@ impl SettingsWindow {
         self.show();
     }
 
-    /// Advance the switch and slider springs. Returns whether anything is
-    /// still moving; the caller marks the window dirty from there.
+    /// Advance control feedback, the page entrance and the switch/slider
+    /// springs, including their landing frames.
     pub fn step(&mut self, dt: f32) {
         if !self.open {
             return;
         }
         let st = settings::with(|s| s.clone());
-        let mut active = false;
+        let scale = config::motion_scale();
+        let mut moved = false;
         for (i, key) in TOGGLE_KEYS.iter().enumerate() {
-            self.switches[i].to(if toggle_on(&st, *key) { 1.0 } else { 0.0 });
-            active |= self.switches[i].step(dt);
+            moved |=
+                self.switches[i].follow(if toggle_on(&st, *key) { 1.0 } else { 0.0 }, dt, scale);
         }
         for (i, key) in SLIDER_KEYS.iter().enumerate() {
             let target = slider_frac(&st, *key);
             // While the pointer drags this slider the thumb must sit under
             // it, not spring after it; elsewhere it eases to the value.
-            if self.drag.is_some_and(|(k, _)| k == *key) {
-                self.sliders[i].set(target);
-            } else {
-                self.sliders[i].to(target);
-            }
-            active |= self.sliders[i].step(dt);
+            let direct = self.drag.is_some_and(|(k, _)| k == *key);
+            moved |= self.sliders[i].follow(target, dt, if direct { 0.0 } else { scale });
         }
-        if active {
+        let current = if let Some((action, _)) = self.pressed.as_ref() {
+            Some((action.clone(), Layer::Pressed))
+        } else if let Some((key, _)) = self.drag {
+            Some((Action::Slider(key), Layer::Dragged))
+        } else if let Some(d) = self.display_drag.as_ref() {
+            Some((Action::DisplayDrag(d.idx), Layer::Dragged))
+        } else if let Some(d) = self.layout_drag.as_ref() {
+            Some((Action::DragWidget(d.section, d.widget), Layer::Pressed))
+        } else {
+            self.hover.as_ref().map(|a| (a.clone(), Layer::Hover))
+        };
+        self.states.step(current, dt, scale, |_| moved = true);
+        let before = self.page_t.value();
+        self.page_t.step(dt);
+        if self.page_t.value() != before {
+            moved = true;
+        }
+        if moved {
             self.surf.change = Change::Full;
         }
     }
@@ -397,7 +422,24 @@ impl SettingsWindow {
     pub fn anim_active(&self) -> bool {
         self.open
             && (self.switches.iter().any(|a| a.is_active())
-                || self.sliders.iter().any(|a| a.is_active()))
+                || self.sliders.iter().any(|a| a.is_active())
+                || self.states.active()
+                || self.page_t.is_active())
+    }
+
+    fn feedback(&self, action: &Action) -> Feedback {
+        self.states.get(action)
+    }
+
+    /// Change page and drive the shared page entrance. An active entrance
+    /// retargets from its live value; a settled one snaps in before entering.
+    fn go_to_page(&mut self, page: usize) {
+        let next = page.min(CATEGORIES.len() - 1);
+        if next != self.category {
+            start_page_entrance(&mut self.page_t, config::motion_scale());
+        }
+        self.category = next;
+        self.ensure_nav_visible(next);
     }
 
     /// Rows of the page drawer that fit at the current height.
@@ -535,8 +577,9 @@ impl SettingsWindow {
         // A pointer leave also ends the settings input (see Input::on_leave),
         // so an unfinished row drag must not survive it.
         let dropped = self.layout_drag.take().is_some_and(|d| d.moved);
-        if self.hover.is_some() || dropped {
+        if self.hover.is_some() || self.pressed.is_some() || dropped {
             self.hover = None;
+            self.pressed = None;
             self.surf.change = Change::Full;
         }
     }
@@ -604,10 +647,11 @@ impl SettingsWindow {
             self.apply_slider(app, key, rect, x);
         } else {
             self.pressed = Some((action, rect));
+            self.surf.change = Change::Full;
         }
     }
 
-    pub fn on_release(&mut self, app: &mut AppState, _x: f32, _y: f32, _button: u32) {
+    pub fn on_release(&mut self, app: &mut AppState, x: f32, y: f32, _button: u32) {
         if self.display_drag.is_some() {
             self.finish_display_drag(app);
             return;
@@ -634,7 +678,11 @@ impl SettingsWindow {
         let Some((action, _)) = self.pressed.take() else {
             return;
         };
-        self.activate(app, action);
+        self.surf.change = Change::Full;
+        // M3 buttons activate only when the release lands on the same control.
+        if self.hit_at(x, y).is_some_and(|(_, hit)| hit == action) {
+            self.activate(app, action);
+        }
     }
 
     pub fn on_key(&mut self, app: &mut AppState, key: crate::app::input::Key) {
@@ -915,8 +963,7 @@ impl SettingsWindow {
         let old_edge = settings::edge();
         match action {
             Action::Category(i) => {
-                self.category = i.min(CATEGORIES.len() - 1);
-                self.ensure_nav_visible(self.category);
+                self.go_to_page(i);
                 self.search.clear();
                 self.search_focus = false;
                 self.surf.change = Change::Full;
@@ -1046,8 +1093,7 @@ impl SettingsWindow {
                 return;
             }
             Action::ResetPrompt => {
-                self.category = 8;
-                self.ensure_nav_visible(self.category);
+                self.go_to_page(8);
                 self.confirm_reset = true;
                 self.surf.change = Change::Full;
                 return;
@@ -1074,8 +1120,7 @@ impl SettingsWindow {
                 return;
             }
             Action::GoTo(i) => {
-                self.category = i.min(CATEGORIES.len() - 1);
-                self.ensure_nav_visible(self.category);
+                self.go_to_page(i);
                 self.search.clear();
                 self.search_focus = false;
                 self.surf.change = Change::Full;
@@ -1140,13 +1185,19 @@ impl SettingsWindow {
             HAlign::Left,
         );
 
-        // M3 search bar: 56 px, full shape, surface-container-high.
+        // M3 search bar: 56 px, full shape, surface-container-high, with a
+        // state layer and an inset primary focus ring while typing.
         let field = Rect::new(12, SEARCH_Y, SIDEBAR - 24, SEARCH_H);
+        let sf = self.feedback(&Action::SearchFocus);
+        let mut field_style = scene::Style::default()
+            .bg(sf.over(tk.surface_container_high, tk.on_surface))
+            .radius(theme::SHAPE_FULL);
+        if self.search_focus {
+            field_style = field_style.border(2.0, tk.primary);
+        }
         items.push(scene::Item::Rect {
             rect: field,
-            style: scene::Style::default()
-                .bg(tk.surface_container_high)
-                .radius(theme::SHAPE_FULL),
+            style: field_style,
             tag: None,
         });
         text(
@@ -1191,6 +1242,9 @@ impl SettingsWindow {
 
         let x = SIDEBAR + 24;
         let right = w.saturating_sub(24);
+        // Page content enters together on every navigation change.
+        let page_from = items.len();
+        let hit_from = hits.len();
         let title = CATEGORIES[self.category.min(CATEGORIES.len() - 1)].0;
         text_t(
             &mut items,
@@ -1215,6 +1269,17 @@ impl SettingsWindow {
             7 => self.page_displays(app, &mut items, &mut hits, x, right),
             8 => self.page_advanced(app, &mut items, &mut hits, x, right),
             _ => self.page_about(app, &mut items, &mut hits, x, right),
+        }
+        let pt = self.page_t.value().clamp(0.0, 1.0);
+        if pt < 1.0 {
+            scene::fade_items(&mut items[page_from..], pt);
+            let dy = ((1.0 - pt) * 4.0).round() as u32;
+            if dy > 0 {
+                scene::translate_items(&mut items[page_from..], 0, dy);
+                for (r, _) in &mut hits[hit_from..] {
+                    r.y = r.y.saturating_add(dy);
+                }
+            }
         }
         // Dialogs sit on a scrim, after every page hit, so their buttons win
         // the reverse hit search.
@@ -1244,17 +1309,20 @@ impl SettingsWindow {
                 NAV_ITEM_H,
             );
             let selected = self.category == i;
-            let hovered = self.hover == Some(Action::Category(i));
+            let action = Action::Category(i);
+            let f = self.feedback(&action);
             let (label, g) = CATEGORIES[i];
-            if selected || hovered {
-                let bg = if selected {
-                    tk.secondary_container
-                } else {
-                    theme::state(tk.on_surface, Layer::Hover, tk.surface_container_low)
-                };
+            let (base, ink) = if selected {
+                (tk.secondary_container, tk.on_secondary_container)
+            } else {
+                (tk.surface_container_low, tk.on_surface)
+            };
+            if selected || f.0 > 0.001 {
                 items.push(scene::Item::Rect {
                     rect: area,
-                    style: scene::Style::default().bg(bg).radius(theme::SHAPE_FULL),
+                    style: scene::Style::default()
+                        .bg(f.over(base, ink))
+                        .radius(theme::SHAPE_FULL),
                     tag: None,
                 });
             }
@@ -1289,7 +1357,7 @@ impl SettingsWindow {
                 HAlign::Left,
             );
             let hit = Rect::intersect(area, Rect::new(0, 0, SIDEBAR, self.size.1));
-            hits.push((hit, Action::Category(i)));
+            hits.push((hit, action));
         }
     }
 
@@ -1319,7 +1387,8 @@ impl SettingsWindow {
         }
         for (slot, (label, cat)) in results.iter().take(fits).enumerate() {
             let area = Rect::new(8, NAV_TOP + slot as u32 * 52, SIDEBAR - 16, 52);
-            let hovered = self.hover == Some(Action::GoTo(*cat));
+            let action = Action::GoTo(*cat);
+            let f = self.feedback(&action);
             let lead: Node = TextNode::new(CATEGORIES[*cat].1)
                 .size(config::FONT_SIZE)
                 .family(Family::Mono)
@@ -1339,10 +1408,10 @@ impl SettingsWindow {
                 CATEGORIES[*cat].0,
                 None,
                 Target::Settings,
-                hovered,
+                f,
             );
             items.extend(scene::layout(&node, area, fonts));
-            hits.push((area, Action::GoTo(*cat)));
+            hits.push((area, action));
         }
     }
 
@@ -1518,8 +1587,7 @@ impl SettingsWindow {
                 rect: map.area,
                 style: scene::Style::default()
                     .bg(tk.surface_container_low)
-                    .radius(theme::SHAPE_LG)
-                    .border(1.0, tk.outline_variant),
+                    .radius(theme::SHAPE_LG),
                 tag: None,
             });
             // When neighbours make room the layout can grow past the canvas,
@@ -1547,17 +1615,23 @@ impl SettingsWindow {
             // The dragged monitor stays on top so it can pass over the rest.
             cards.sort_by_key(|(_, _, _, selected)| *selected);
             for (i, m, r, selected) in cards {
-                let hovered = !selected && self.hover == Some(Action::DisplayDrag(i));
+                let action = Action::DisplayDrag(i);
+                let f = self.feedback(&action);
+                let active = !selected && f.0 > 0.001;
                 items.push(scene::Item::Rect {
                     rect: r,
                     style: scene::Style::default()
                         // Opaque while dragged so the labels of monitors it
                         // passes over do not show through it.
-                        .bg(tk.surface_container_high)
+                        .bg(if selected {
+                            tk.surface_container_high
+                        } else {
+                            f.over(tk.surface_container_high, tk.on_surface)
+                        })
                         .radius(theme::SHAPE_SM)
                         .border(
                             if selected { 2.0 } else { 1.0 },
-                            if selected || hovered {
+                            if selected || active {
                                 tk.primary
                             } else {
                                 tk.outline_variant
@@ -1612,7 +1686,7 @@ impl SettingsWindow {
                         HAlign::Center,
                     );
                 }
-                hits.push((r, Action::DisplayDrag(i)));
+                hits.push((r, action));
             }
             let hint = if drag.is_some_and(|d| !d.push.is_empty()) {
                 "Making room — move the monitor away to undo, or release to keep."
@@ -1698,9 +1772,15 @@ impl SettingsWindow {
                 52,
                 32,
             );
-            let node = components::switch_(on, if on { 1.0 } else { 0.0 }, Target::Settings);
+            let action = Action::DisplayToggle(i);
+            let node = components::switch_feedback(
+                on,
+                if on { 1.0 } else { 0.0 },
+                Target::Settings,
+                self.feedback(&action),
+            );
             items.extend(scene::layout(&node, sa, fonts));
-            hits.push((sa, Action::DisplayToggle(i)));
+            hits.push((sa, action));
             if m.disabled {
                 text_t(
                     items,
@@ -2205,12 +2285,14 @@ impl SettingsWindow {
                 card_h,
             );
             let selected = settings::theme() == theme.id;
-            let hovered = self.hover == Some(Action::Theme(i));
+            let action = Action::Theme(i);
+            let f = self.feedback(&action);
+            let active = f.0 > 0.001;
             // The card previews its own theme, through the same M3 roles.
             let preview = theme::of(theme);
             let border = if selected {
                 (2.0, preview.primary)
-            } else if hovered {
+            } else if active {
                 (1.0, preview.primary)
             } else {
                 (1.0, preview.outline_variant)
@@ -2223,16 +2305,10 @@ impl SettingsWindow {
                     .border(border.0, border.1),
                 tag: None,
             });
-            if hovered && !selected {
+            if let Some(veil) = f.veil(preview.on_surface) {
                 items.push(scene::Item::Rect {
                     rect: area,
-                    style: scene::Style::default()
-                        .bg(theme::state(
-                            preview.on_surface,
-                            Layer::Hover,
-                            preview.surface,
-                        ))
-                        .radius(theme::SHAPE_LG),
+                    style: scene::Style::default().bg(veil).radius(theme::SHAPE_LG),
                     tag: None,
                 });
             }
@@ -2274,7 +2350,7 @@ impl SettingsWindow {
                     HAlign::Center,
                 );
             }
-            hits.push((area, Action::Theme(i)));
+            hits.push((area, action));
         }
     }
 
@@ -2497,17 +2573,17 @@ impl SettingsWindow {
             let mut y = LAYOUT_ROWS_Y;
             for (pos, w) in active.iter().enumerate() {
                 let area = Rect::new(rx, y, row_w, WIDGET_ROW_H);
-                let hovered = self.hover == Some(Action::DragWidget(*section, *w));
+                let action = Action::DragWidget(*section, *w);
+                let f = self.feedback(&action);
+                let hovered = f.0 > 0.001;
                 let held = self
                     .layout_drag
                     .as_ref()
                     .is_some_and(|d| d.moved && d.section == *section && d.widget == *w);
                 let bg = if held {
                     tk.surface_container
-                } else if hovered {
-                    theme::state(tk.on_surface, Layer::Hover, tk.surface_container)
                 } else {
-                    tk.surface_container_high
+                    f.over(tk.surface_container_high, tk.on_surface)
                 };
                 items.push(scene::Item::Rect {
                     rect: area,
@@ -2545,7 +2621,7 @@ impl SettingsWindow {
                 );
                 // The row body starts the drag; the arrows and × are pushed
                 // after it so they still win the reverse hit search.
-                hits.push((area, Action::DragWidget(*section, *w)));
+                hits.push((area, action));
                 let up = Rect::new(area.right().saturating_sub(54), area.y + 4, 16, 16);
                 let down = Rect::new(area.right().saturating_sub(36), area.y + 4, 16, 16);
                 let del = Rect::new(area.right().saturating_sub(18), area.y + 4, 16, 16);
@@ -2564,7 +2640,15 @@ impl SettingsWindow {
                     ),
                     (del, glyph::CLOSE, Action::RemoveWidget(*section, *w), false),
                 ] {
-                    let hov = self.hover == Some(a);
+                    let f = self.feedback(&a);
+                    let hov = f.0 > 0.001;
+                    if let Some(veil) = f.veil(tk.on_surface) {
+                        items.push(scene::Item::Rect {
+                            rect: r,
+                            style: scene::Style::default().bg(veil).radius(theme::SHAPE_SM),
+                            tag: None,
+                        });
+                    }
                     text(
                         items,
                         fonts,
@@ -2619,7 +2703,16 @@ impl SettingsWindow {
                 y += 18;
                 for w in inactive {
                     let area = Rect::new(rx, y, row_w, 24);
-                    let hov = self.hover == Some(Action::AddWidget(*section, *w));
+                    let action = Action::AddWidget(*section, *w);
+                    let f = self.feedback(&action);
+                    let hov = f.0 > 0.001;
+                    if let Some(veil) = f.veil(tk.on_surface) {
+                        items.push(scene::Item::Rect {
+                            rect: area,
+                            style: scene::Style::default().bg(veil).radius(theme::SHAPE_SM),
+                            tag: None,
+                        });
+                    }
                     text(
                         items,
                         fonts,
@@ -2649,7 +2742,7 @@ impl SettingsWindow {
                         Family::Sans,
                         HAlign::Left,
                     );
-                    hits.push((area, Action::AddWidget(*section, *w)));
+                    hits.push((area, action));
                     y += 24;
                 }
             }
@@ -2922,7 +3015,12 @@ impl SettingsWindow {
         for (i, ((label, selected), w)) in opts.iter().zip(widths.iter()).enumerate() {
             let area = Rect::new(px, py, *w, 32);
             let action = make(i);
-            let node = components::chip(label, *selected, Target::Settings);
+            let node = components::chip_feedback(
+                label,
+                *selected,
+                Target::Settings,
+                self.feedback(&action),
+            );
             items.extend(scene::layout(&node, area, fonts));
             hits.push((area, action));
             px += *w + gap;
@@ -2948,7 +3046,8 @@ impl SettingsWindow {
             32,
         );
         let handle = self.switches[toggle_index(key)].value();
-        let node = components::switch_(on, handle, Target::Settings);
+        let node =
+            components::switch_feedback(on, handle, Target::Settings, self.feedback(&action));
         items.extend(scene::layout(&node, area, fonts));
         hits.push((area, action));
     }
@@ -2983,9 +3082,10 @@ impl SettingsWindow {
             HAlign::Right,
         );
         let frac = self.sliders[slider_index(key)].value();
-        let node = components::slider(180, frac, Target::Settings);
+        let action = Action::Slider(key);
+        let node = components::slider_feedback(180, frac, Target::Settings, self.feedback(&action));
         items.extend(scene::layout(&node, track, fonts));
-        hits.push((Rect::new(track.x, r.y, 180, ROW_H), Action::Slider(key)));
+        hits.push((Rect::new(track.x, r.y, 180, ROW_H), action));
     }
 
     fn action_button(
@@ -2998,13 +3098,13 @@ impl SettingsWindow {
         action: Action,
         danger: bool,
     ) {
-        let hovered = self.hover == Some(action);
+        let f = self.feedback(&action);
         let kind = if danger {
             Button::Tonal
         } else {
             Button::Outlined
         };
-        self.place_button(items, hits, fonts, area, label, kind, hovered, action);
+        self.place_button(items, hits, fonts, area, label, kind, f, action);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3016,10 +3116,10 @@ impl SettingsWindow {
         area: Rect,
         label: &str,
         kind: Button,
-        hovered: bool,
+        feedback: Feedback,
         action: Action,
     ) {
-        let node = components::button(kind, label, Target::Settings, hovered);
+        let node = components::button(kind, label, Target::Settings, feedback);
         let ctx = Ctx { fonts };
         let m = node.measure(&ctx);
         let w = m.w.min(area.w.max(1));
@@ -3089,7 +3189,7 @@ impl SettingsWindow {
             HAlign::Left,
         );
         let by = dy + dh - 64;
-        let cancel = self.hover == Some(Action::ResetCancel);
+        let cancel = self.feedback(&Action::ResetCancel);
         self.place_button(
             items,
             hits,
@@ -3100,7 +3200,7 @@ impl SettingsWindow {
             cancel,
             Action::ResetCancel,
         );
-        let reset = self.hover == Some(Action::ResetConfirm);
+        let reset = self.feedback(&Action::ResetConfirm);
         self.place_button(
             items,
             hits,
@@ -3138,6 +3238,18 @@ impl Group {
     fn next(&self) -> u32 {
         self.bottom + CARD_GAP
     }
+}
+
+/// Retarget the page entrance from its current opacity when still running,
+/// or snap to the start and enter when the previous page is settled.
+fn start_page_entrance(t: &mut Tween, scale: f32) {
+    if t.is_active() {
+        let live = t.value();
+        t.set(live);
+    } else {
+        t.set(0.0);
+    }
+    Transition::Panel.drive(t, 1.0, scale);
 }
 
 fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
@@ -3438,6 +3550,35 @@ mod tests {
             mode_for_resolution(&mon(0, 0, 0.0).modes, 2560, 1440, 60.0).as_deref(),
             Some("2560x1440@59.95")
         );
+    }
+
+    #[test]
+    fn a_page_entrance_retargets_from_its_live_opacity() {
+        let mut t = Tween::new(1.0, config::DUR_MED);
+        start_page_entrance(&mut t, 1.0);
+        assert!(t.is_active(), "a settled page enters from zero");
+        for _ in 0..5 {
+            t.step(1.0 / 60.0);
+        }
+        let live = t.value();
+        assert!(live > 0.0 && live < 1.0, "mid entrance: {live}");
+        // Rapid page switches: every retarget continues from the current
+        // value instead of dropping back to zero.
+        let mut last = live;
+        for _ in 0..4 {
+            start_page_entrance(&mut t, 1.0);
+            assert_eq!(t.value(), last, "retarget keeps the live opacity");
+            assert!(t.is_active());
+            for _ in 0..3 {
+                t.step(1.0 / 60.0);
+            }
+            assert!(t.value() > last, "and continues toward the page");
+            last = t.value();
+        }
+        // Motion off still lands immediately.
+        start_page_entrance(&mut t, 0.0);
+        assert_eq!(t.value(), 1.0);
+        assert!(!t.is_active());
     }
 
     #[test]

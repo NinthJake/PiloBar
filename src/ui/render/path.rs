@@ -4,12 +4,10 @@
 //! below center. Where the bump meets the bar the profile is convex corner →
 //! straight → **concave 90° fillet** → straight bump side (the "90 straight
 //! -90" shoulder), NOT a single smooth S-curve. We build that outline (arcs
-//! flattened to segments) and fill it with `ab_glyph_rasterizer`'s coverage,
-//! which is the same AA polygon rasterizer `ab_glyph` uses for glyphs.
+//! flattened to segments) and fill it with an anti-aliased polygon rasterizer
+//! that matches `ab_glyph_rasterizer`'s coverage (font-rs scan conversion).
 //!
 //! Pure + testable: rasterizes into any [`Buf`].
-
-use ab_glyph_rasterizer::{point, Rasterizer};
 
 use super::fb::{premul, Buf, Rect};
 
@@ -543,21 +541,7 @@ pub fn fill_outline(buf: &mut Buf, outline: &[P], color: [u8; 4]) {
     let oy = (y0 - M).floor();
     let w = ((x1 + M).ceil() - ox) as usize;
     let h = ((y1 + M).ceil() - oy) as usize;
-    let mut rz = Rasterizer::new(w, h);
-    for i in 0..outline.len() {
-        let (ax, ay) = outline[i];
-        let (bx, by) = outline[(i + 1) % outline.len()];
-        rz.draw_line(point(ax - ox, ay - oy), point(bx - ox, by - oy));
-    }
-    let src = premul(color);
-    let (ox, oy) = (ox as i64, oy as i64);
-    rz.for_each_pixel_2d(|px, py, v| {
-        let cov = (v.clamp(0.0, 1.0) * 255.0) as u32;
-        let (x, y) = (ox + px as i64, oy + py as i64);
-        if cov != 0 && x >= 0 && y >= 0 {
-            buf.blend_cov(x as u32, y as u32, src, cov as u8);
-        }
-    });
+    raster_blend(buf, outline, ox, oy, w, h, color);
 }
 
 /// Fill a horizontal stadium (fully rounded pill) at float coordinates, so
@@ -1210,12 +1194,159 @@ mod tests {
         }
     }
 
+
     #[test]
     fn shoulder_is_filled_not_gapped() {
         // The concave fillet region between bar bottom and bump side must be
         // covered (no transparent notch cut into the bar at the join).
         let fb = notch_fb(120, 60);
         assert_ne!(fb.pixel(45, 41), 0, "shoulder region filled");
+    }
+
+    /// Reference coverage from the crate the renderer used before (font-rs
+    /// scan conversion); the fast rasterizer must match it bit for bit.
+    fn ab_glyph_coverage(outline: &[P], ox: f32, oy: f32, w: usize, h: usize) -> Vec<u32> {
+        use ab_glyph_rasterizer::{point, Rasterizer};
+        let mut rz = Rasterizer::new(w, h);
+        for i in 0..outline.len() {
+            let a = outline[i];
+            let b = outline[(i + 1) % outline.len()];
+            rz.draw_line(point(a.0 - ox, a.1 - oy), point(b.0 - ox, b.1 - oy));
+        }
+        let mut out = vec![0u32; w * h];
+        rz.for_each_pixel_2d(|x, y, v| {
+            out[y as usize * w + x as usize] = (v.clamp(0.0, 1.0) * 255.0) as u32;
+        });
+        out
+    }
+
+    fn fast_coverage(outline: &[P], ox: f32, oy: f32, w: usize, h: usize) -> Vec<u32> {
+        let mut rz = FastRaster::default();
+        rz.reset(w, h);
+        for i in 0..outline.len() {
+            let a = outline[i];
+            let b = outline[(i + 1) % outline.len()];
+            rz.draw_line((a.0 - ox, a.1 - oy), (b.0 - ox, b.1 - oy));
+        }
+        let mut out = vec![0u32; w * h];
+        let mut acc = 0.0f32;
+        for y in 0..h {
+            for x in 0..w {
+                acc += rz.a[y * w + x];
+                out[y * w + x] = cov_of(acc);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fast_rasterizer_matches_ab_glyph_coverage() {
+        // A rounded card outline (arcs flattened) and a shadow/frame quad
+        // with fractional coordinates, both in their own 2 px padded grid.
+        let cases: Vec<Vec<P>> = vec![
+            round_rect_outline(10.0, 8.0, 400.0, 150.0, [28.0; 4]),
+            vec![
+                (12.3, 7.7),
+                (430.2, 7.9),
+                (418.9, 320.4),
+                (0.4, 320.1),
+            ],
+            vec![(2.5, 2.5), (33.25, 2.75), (30.0, 40.5), (1.0, 38.0)],
+        ];
+        for outline in &cases {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y) in outline {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+            let ox = (x0 - 2.0).floor();
+            let oy = (y0 - 2.0).floor();
+            let w = ((x1 + 2.0).ceil() - ox) as usize;
+            let h = ((y1 + 2.0).ceil() - oy) as usize;
+            let fast = fast_coverage(outline, ox, oy, w, h);
+            let reference = ab_glyph_coverage(outline, ox, oy, w, h);
+            assert_eq!(fast, reference, "coverage differs for {w}x{h} polygon");
+        }
+    }
+
+    #[test]
+    fn fast_outline_render_matches_ab_glyph_and_blend_cov() {
+        use crate::ui::render::fb::{premul, Framebuf};
+        let outline = vec![
+            (12.3, 7.7),
+            (430.2, 7.9),
+            (418.9, 320.4),
+            (0.4, 320.1),
+        ];
+        let (ox, oy) = (-2.0f32, 5.0f32);
+        let (w, h) = (434usize, 318usize);
+        let color = [0, 0, 0, 26];
+        let coverage = ab_glyph_coverage(&outline, ox, oy, w, h);
+        let mut reference = Framebuf::new(64, 48);
+        for y in 0..48 {
+            for x in 0..64 {
+                reference
+                    .view()
+                    .blend(x, y, [(x * 5) as u8, (y * 4) as u8, 120, 160]);
+            }
+        }
+        let mut fast = reference.clone();
+        let src = premul(color);
+        let (oxi, oyi) = (ox as i32, oy as i32);
+        for y in 0..h {
+            for x in 0..w {
+                let cov = coverage[y * w + x];
+                if cov != 0 {
+                    reference
+                        .view()
+                        .blend_cov((oxi + x as i32) as u32, (oyi + y as i32) as u32, src, cov as u8);
+                }
+            }
+        }
+        fill_polygon(&mut fast.view(), &outline, color);
+        for y in 0..48 {
+            for x in 0..64 {
+                assert_eq!(
+                    fast.pixel(x, y),
+                    reference.pixel(x, y),
+                    "outline render differs at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_span_fill_matches_blend_cov() {
+        use crate::ui::render::fb::premul;
+        let color = [200, 100, 50, 160];
+        let mut fb = Framebuf::new(32, 12);
+        for y in 0..12 {
+            for x in 0..32 {
+                fb.view().blend(
+                    x,
+                    y,
+                    [(20 + x * 3) as u8, (30 + y * 11) as u8, 40, 255],
+                );
+            }
+        }
+        let mut reference = fb.clone();
+        for y in 2..10 {
+            for x in 3..29 {
+                reference.view().blend_cov(x, y, premul(color), 255);
+            }
+        }
+        fill_round_rect(&mut fb.view(), Rect::new(3, 2, 26, 8), [0.0; 4], color);
+        for y in 0..12 {
+            for x in 0..32 {
+                assert_eq!(
+                    fb.pixel(x, y),
+                    reference.pixel(x, y),
+                    "plain rect fill differs at ({x}, {y})"
+                );
+            }
+        }
     }
 }
 
@@ -1273,9 +1404,165 @@ fn round_rect_outline(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Vec<P>
     o
 }
 
-/// Fill a rounded rectangle with per-corner radii.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn blend_span_avx2(span: &mut [u32], sa: u32, sr: u32, sg: u32, sb: u32) {
+    use std::arch::x86_64::*;
+    let inv = 255 - sa;
+    let n = span.len();
+    let mut k = 0usize;
+    let zero = _mm256_setzero_si256();
+    let one = _mm256_set1_epi16(1);
+    let inv_v = _mm256_set1_epi16(inv as i16);
+    let sc = _mm256_set1_epi64x(
+        (sb as i64) | (sg as i64) << 16 | (sr as i64) << 32 | (sa as i64) << 48,
+    );
+    let src_px = _mm256_set1_epi32((sa << 24 | sr << 16 | sg << 8 | sb) as i32);
+    let c257 = _mm256_set1_epi16(257);
+    let div255 = |x: __m256i| -> __m256i {
+        let p = _mm256_add_epi16(_mm256_mullo_epi16(x, inv_v), one);
+        _mm256_mulhi_epu16(p, c257)
+    };
+    while k + 8 <= n {
+        let v = _mm256_loadu_si256(span.as_ptr().add(k).cast());
+        if _mm256_testz_si256(v, v) != 0 {
+            _mm256_storeu_si256(span.as_mut_ptr().add(k).cast(), src_px);
+            k += 8;
+            continue;
+        }
+        let lo = _mm256_unpacklo_epi8(v, zero);
+        let hi = _mm256_unpackhi_epi8(v, zero);
+        let rl = _mm256_add_epi16(sc, div255(lo));
+        let rh = _mm256_add_epi16(sc, div255(hi));
+        let out = _mm256_packus_epi16(rl, rh);
+        _mm256_storeu_si256(span.as_mut_ptr().add(k).cast(), out);
+        k += 8;
+    }
+    while k < n {
+        let d = span[k];
+        if d == 0 {
+            span[k] = sa << 24 | sr << 16 | sg << 8 | sb;
+        } else {
+            let da = d >> 24;
+            let oa = sa + da * inv / 255;
+            let or_ = sr + (d >> 16 & 0xFF) * inv / 255;
+            let og = sg + (d >> 8 & 0xFF) * inv / 255;
+            let ob = sb + (d & 0xFF) * inv / 255;
+            span[k] = oa << 24 | or_ << 16 | og << 8 | ob;
+        }
+        k += 1;
+    }
+}
+
+/// Source-over one premultiplied sRGB span in place: every pixel becomes
+/// `src + dst * inv / 255` per channel (alpha included), with `src` already
+/// premultiplied and scaled by coverage and `inv = 255 - src.a`. This is
+/// exactly what [`Buf::blend_cov`] computes per pixel; SSE2 does four pixels
+/// at a time with 16-bit lanes (the division by 255 is the exact
+/// `(x + 1 + (x >> 8)) >> 8` for 0..=65025).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn blend_span_px(span: &mut [u32], sa: u32, sr: u32, sg: u32, sb: u32) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { blend_span_avx2(span, sa, sr, sg, sb) };
+        return;
+    }
+    let inv = 255 - sa;
+    let n = span.len();
+    let mut k = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let zero = _mm_setzero_si128();
+        let one = _mm_set1_epi16(1);
+        let inv_v = _mm_set1_epi16(inv as i16);
+        let sc = _mm_setr_epi16(
+            sb as i16, sg as i16, sr as i16, sa as i16, sb as i16, sg as i16, sr as i16,
+            sa as i16,
+        );
+        let c257 = _mm_set1_epi16(257);
+        let div255 = |x: __m128i| -> __m128i {
+            let p = _mm_add_epi16(_mm_mullo_epi16(x, inv_v), one);
+            _mm_mulhi_epu16(p, c257)
+        };
+        let src_px = _mm_set1_epi32((sa << 24 | sr << 16 | sg << 8 | sb) as i32);
+        while k + 4 <= n {
+            let v = _mm_loadu_si128(span.as_ptr().add(k).cast());
+            let eq = _mm_cmpeq_epi8(v, zero);
+            if _mm_movemask_epi8(eq) == 0xffff {
+                // All four destinations are clear (the common case for the
+                // picker scrim over a freshly cleared buffer): source over
+                // zero is just the premultiplied source colour.
+                _mm_storeu_si128(span.as_mut_ptr().add(k).cast(), src_px);
+                k += 4;
+                continue;
+            }
+            let lo = _mm_unpacklo_epi8(v, zero);
+            let hi = _mm_unpackhi_epi8(v, zero);
+            let rl = _mm_add_epi16(sc, div255(lo));
+            let rh = _mm_add_epi16(sc, div255(hi));
+            let out = _mm_packus_epi16(rl, rh);
+            _mm_storeu_si128(span.as_mut_ptr().add(k).cast(), out);
+            k += 4;
+        }
+    }
+    while k < n {
+        let d = span[k];
+        if d == 0 {
+            span[k] = sa << 24 | sr << 16 | sg << 8 | sb;
+        } else {
+            let da = d >> 24;
+            let oa = sa + da * inv / 255;
+            let or_ = sr + (d >> 16 & 0xFF) * inv / 255;
+            let og = sg + (d >> 8 & 0xFF) * inv / 255;
+            let ob = sb + (d & 0xFF) * inv / 255;
+            span[k] = oa << 24 | or_ << 16 | og << 8 | ob;
+        }
+        k += 1;
+    }
+}
+
+/// Blend a fully covered horizontal span of `row` with the color (cov 255).
+#[inline]
+fn blend_span(px: &mut [u32], stride: usize, row: u32, x0: u32, x1: u32, color: [u8; 4]) {
+    if x0 >= x1 {
+        return;
+    }
+    let src = premul(color);
+    let a = src >> 24;
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+    let start = row as usize * stride + x0 as usize;
+    let end = row as usize * stride + x1 as usize;
+    let span = &mut px[start..end];
+    if a == 255 {
+        span.fill(src);
+        return;
+    }
+    blend_span_px(span, a, sr, sg, sb);
+}
+
+/// Fill a rounded rectangle with per-corner radii. Axis-aligned rectangles
+/// take a direct span blend; rounded ones rasterize the same polygon outline
+/// as before (fast rasterizer, constant-coverage spans blended in bulk).
 pub fn fill_round_rect(buf: &mut Buf, r: Rect, radii: [f32; 4], color: [u8; 4]) {
     if r.w == 0 || r.h == 0 || color[3] == 0 {
+        return;
+    }
+    let m = (r.w as f32 / 2.0).min(r.h as f32 / 2.0);
+    let [tl, tr, br, bl] = radii.map(|x| x.max(0.0).min(m));
+    if tl <= 0.0 && tr <= 0.0 && br <= 0.0 && bl <= 0.0 {
+        let x0 = r.x.max(buf.x0).min(buf.w);
+        let x1 = r.right().min(buf.w).max(x0);
+        let y0 = r.y.max(buf.y0).min(buf.h);
+        let y1 = r.bottom().min(buf.h).max(y0);
+        let stride = buf.stride as usize;
+        for y in y0..y1 {
+            blend_span(&mut buf.px, stride, y, x0, x1, color);
+        }
         return;
     }
     let o = round_rect_outline(r.x as f32, r.y as f32, r.w as f32, r.h as f32, radii);
@@ -1309,4 +1596,289 @@ pub fn fill_polygon(buf: &mut Buf, points: &[(f32, f32)], color: [u8; 4]) {
         return;
     }
     fill_outline(buf, points, color);
+}
+
+/// Straight-edge coverage rasterizer in the same scan-conversion as
+/// `ab_glyph_rasterizer` (font-rs): edge coverage accumulated into a flat f32
+/// grid, pixels taken from the running sum. Owned here so the pixel walk can
+/// skip untouched cells and blend whole constant-coverage runs at once.
+struct FastRaster {
+    w: usize,
+    h: usize,
+    a: Vec<f32>,
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl Default for FastRaster {
+    fn default() -> Self {
+        Self {
+            w: 0,
+            h: 0,
+            a: Vec::new(),
+            words: 0,
+            bits: Vec::new(),
+        }
+    }
+}
+
+impl FastRaster {
+    /// Prepare a `w` x `h` grid, clearing only the cells the previous grid
+    /// wrote (the rest of the array is already zero). Reuses the buffers.
+    fn reset(&mut self, w: usize, h: usize) {
+        let words = (w + 63) / 64;
+        if self.w > 0 && self.h > 0 && self.words > 0 {
+            for (wi, &word) in self.bits.iter().enumerate() {
+                let mut bits = word;
+                let y = wi / self.words;
+                let wword = wi - y * self.words;
+                while bits != 0 {
+                    let x = (wword * 64 + bits.trailing_zeros() as usize) as usize;
+                    if x < self.w && y < self.h {
+                        self.a[y * self.w + x] = 0.0;
+                    }
+                    bits &= bits - 1;
+                }
+            }
+            let tail_from = self.w * self.h;
+            for v in self.a.iter_mut().skip(tail_from).take(4) {
+                *v = 0.0;
+            }
+        }
+        let need_a = w * h + 4;
+        if self.a.len() < need_a {
+            self.a.resize(need_a, 0.0);
+        }
+        let need_bits = h * words;
+        self.bits.clear();
+        self.bits.resize(need_bits, 0);
+        self.w = w;
+        self.h = h;
+        self.words = words;
+    }
+
+    #[inline(always)]
+    fn add(&mut self, idx: isize, v: f32) {
+        if idx < 0 || idx as usize >= self.a.len() {
+            return;
+        }
+        let i = idx as usize;
+        self.a[i] += v;
+        if i < self.w * self.h {
+            let y = i / self.w;
+            let x = i - y * self.w;
+            self.bits[y * self.words + (x >> 6)] |= 1u64 << (x & 63);
+        }
+    }
+
+    fn draw_line(&mut self, p0: (f32, f32), p1: (f32, f32)) {
+        if (p0.1 - p1.1).abs() <= f32::EPSILON {
+            return;
+        }
+        let (dir, p0, p1) = if p0.1 < p1.1 {
+            (1.0f32, p0, p1)
+        } else {
+            (-1.0f32, p1, p0)
+        };
+        let dxdy = (p1.0 - p0.0) / (p1.1 - p0.1);
+        let mut x = p0.0;
+        let y0 = p0.1 as usize;
+        if p0.1 < 0.0 {
+            x -= p0.1 * dxdy;
+        }
+        let height = self.h as usize;
+        let end_y = height.min(p1.1.ceil() as usize);
+        for y in y0..end_y {
+            let linestart = y * self.w;
+            let dy = ((y + 1) as f32).min(p1.1) - (y as f32).max(p0.1);
+            let xnext = x + dxdy * dy;
+            let d = dy * dir;
+            let (x0, x1) = if x < xnext { (x, xnext) } else { (xnext, x) };
+            let x0floor = x0.floor();
+            let x0i = x0floor as i32;
+            let x1ceil = x1.ceil();
+            let x1i = x1ceil as i32;
+            let linestart_x0i = linestart as isize + x0i as isize;
+            if linestart_x0i < 0 {
+                continue;
+            }
+            if x1i <= x0i + 1 {
+                let xmf = 0.5 * (x + xnext) - x0floor;
+                self.add(linestart_x0i, d - d * xmf);
+                self.add(linestart_x0i + 1, d * xmf);
+            } else {
+                let s = (x1 - x0).recip();
+                let x0f = x0 - x0floor;
+                let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f);
+                let x1f = x1 - x1ceil + 1.0;
+                let am = 0.5 * s * x1f * x1f;
+                self.add(linestart_x0i, d * a0);
+                if x1i == x0i + 2 {
+                    self.add(linestart_x0i + 1, d * (1.0 - a0 - am));
+                } else {
+                    let a1 = s * (1.5 - x0f);
+                    self.add(linestart_x0i + 1, d * (a1 - a0));
+                    for xi in x0i + 2..x1i - 1 {
+                        self.add(linestart as isize + xi as isize, d * s);
+                    }
+                    let a2 = a1 + (x1i - x0i - 3) as f32 * s;
+                    self.add(
+                        linestart as isize + (x1i - 1) as isize,
+                        d * (1.0 - a2 - am),
+                    );
+                }
+                self.add(linestart as isize + x1i as isize, d * am);
+            }
+            x = xnext;
+        }
+    }
+}
+
+#[inline(always)]
+fn cov_of(acc: f32) -> u32 {
+    (acc.abs().clamp(0.0, 1.0) * 255.0) as u32
+}
+
+/// Blend a run of pixels with one coverage value, using the exact arithmetic
+/// of [`Buf::blend_cov`] (equivalent to calling it per pixel).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn blend_run(
+    px: &mut [u32],
+    stride: usize,
+    row: u32,
+    x0: u32,
+    x1: u32,
+    a: u32,
+    sr: u32,
+    sg: u32,
+    sb: u32,
+    cov: u32,
+) {
+    if x0 >= x1 || cov == 0 {
+        return;
+    }
+    let start = row as usize * stride + x0 as usize;
+    let end = row as usize * stride + x1 as usize;
+    let span = &mut px[start..end];
+    if cov == 255 {
+        if a == 255 {
+            span.fill(0xFF << 24 | sr << 16 | sg << 8 | sb);
+            return;
+        }
+        blend_span_px(span, a, sr, sg, sb);
+        return;
+    }
+    let sa = a * cov / 255;
+    if sa == 0 {
+        return;
+    }
+    blend_span_px(span, sa, sr * cov / 255, sg * cov / 255, sb * cov / 255);
+}
+
+/// Rasterize `outline` on a grid of `w` x `h` cells whose top-left is
+/// `(ox, oy)` in surface coordinates and blend it into `buf`. The coverage
+/// grid is owned by a reused scratch rasterizer, so a frame allocates nothing
+/// per shape.
+#[allow(clippy::too_many_arguments)]
+fn raster_blend(
+    buf: &mut Buf,
+    outline: &[P],
+    ox: f32,
+    oy: f32,
+    w: usize,
+    h: usize,
+    color: [u8; 4],
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let oxi = ox as i32;
+    let oyi = oy as i32;
+    let bx0 = buf.x0 as i32;
+    let bx1 = buf.w as i32;
+    let by0 = buf.y0 as i32;
+    let by1 = buf.h as i32;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<FastRaster> =
+            std::cell::RefCell::new(FastRaster::default());
+    }
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let rz = &mut *guard;
+        rz.reset(w, h);
+        for i in 0..outline.len() {
+            let (ax, ay) = outline[i];
+            let (bx, by) = outline[(i + 1) % outline.len()];
+            rz.draw_line((ax - ox, ay - oy), (bx - ox, by - oy));
+        }
+        let src = premul(color);
+        let a = src >> 24;
+        let sr = (src >> 16) & 0xFF;
+        let sg = (src >> 8) & 0xFF;
+        let sb = src & 0xFF;
+        let stride = buf.stride as usize;
+        let px = &mut buf.px[..];
+        let mut acc = 0.0f32;
+        let words = rz.words;
+        for y in 0..h {
+            let gy = oyi + y as i32;
+            let in_rows = gy >= by0 && gy < by1;
+            let row_off = y * w;
+            let row_bits = &rz.bits[y * words..(y + 1) * words];
+            let mut run_start = 0usize;
+            let mut cov = cov_of(acc);
+            if in_rows {
+                let mut flush = |rs: usize, xe: usize, cov: u32| {
+                    if xe > rs {
+                        let gx0 = (oxi + rs as i32).max(bx0);
+                        let gx1 = (oxi + xe as i32).min(bx1);
+                        if gx0 < gx1 {
+                            blend_run(
+                                px,
+                                stride,
+                                gy as u32,
+                                gx0 as u32,
+                                gx1 as u32,
+                                a,
+                                sr,
+                                sg,
+                                sb,
+                                cov,
+                            );
+                        }
+                    }
+                };
+                for (wi, &word) in row_bits.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        let x = wi * 64 + tz;
+                        if x < w {
+                            flush(run_start, x, cov);
+                            acc += rz.a[row_off + x];
+                            cov = cov_of(acc);
+                            run_start = x;
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+                flush(run_start, w, cov);
+            } else {
+                // Still advance the running sum over this row's touched
+                // cells so the next visible row sees the same accumulator.
+                for (wi, &word) in row_bits.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        let x = wi * 64 + tz;
+                        if x < w {
+                            acc += rz.a[row_off + x];
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    });
 }

@@ -8,6 +8,7 @@ use crate::model::{Panel, Target};
 use crate::services;
 use crate::services::compositor;
 use crate::ui::render::fb::Rect;
+use crate::ui::theme::{Feedback, Layer, StateLayers};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
@@ -37,6 +38,7 @@ pub struct Input {
     /// Pointer position in that surface's coordinates.
     pub pos: (f32, f32),
     pub hover: Option<Target>,
+    layers: StateLayers<(usize, Kind, Target)>,
     pub pressed: Option<(Target, Rect, u32, (f32, f32))>,
     /// A slider is dragged: updates follow motion, not clicks.
     pub dragging_volume: bool,
@@ -50,7 +52,123 @@ fn contains(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x as f32 && x < r.right() as f32 && y >= r.y as f32 && y < r.bottom() as f32
 }
 
+fn pick_hit(hits: &[Hit], x: f32, y: f32, scale: f32) -> Option<&Hit> {
+    hits.iter().rev().find(|h| {
+        let r = h.rect;
+        if !contains(r, x, y) {
+            return false;
+        }
+        let Target::WallPick(_, _, bits) = h.target else {
+            return true;
+        };
+        // Match blit_cover's scanline mask. A transparent corner lets the
+        // next image in reverse paint order receive the click.
+        let px = |v: u32| (v as f32 * scale).round();
+        let skew = f32::from_bits(bits) * scale;
+        let t = ((y * scale).floor() - px(r.y) + 0.5) / (px(r.bottom()) - px(r.y));
+        let left = px(r.x) + skew * (1.0 - t);
+        let width = (px(r.right()) - px(r.x) - skew).max(1.0);
+        let column = (x * scale).floor();
+        column >= left.floor() && column < left + width
+    })
+}
+
+fn same_target(a: &Target, b: &Target) -> bool {
+    match (a, b) {
+        // A moving card can change skew between press and release.
+        (Target::WallPick(i, k, _), Target::WallPick(j, l, _)) => i == j && k == l,
+        _ => a == b,
+    }
+}
+
+#[test]
+fn slanted_picker_corners_pass_clicks_to_the_visible_copy() {
+    use crate::panels::wallpaper::{card_box, layout, static_look};
+    let p = layout(1920, 1080);
+    let hits = [-1isize, 1, 0].map(|index| {
+        let d = index as f32;
+        let look = static_look(&p, d);
+        let card = card_box(&p, d, look.w, look.h);
+        Hit {
+            rect: card.rect(),
+            target: Target::WallPick(index.unsigned_abs(), index, (card.skew as f32).to_bits()),
+        }
+    });
+    assert!(contains(hits[2].rect, 770.0, 360.0));
+    for scale in [1.0, 2.0, 4.0] {
+        assert_eq!(pick_hit(&hits, 770.0, 360.0, scale), Some(&hits[0]));
+        assert_eq!(pick_hit(&hits, 1150.0, 720.0, scale), Some(&hits[1]));
+        assert_eq!(pick_hit(&hits, 820.0, 360.0, scale), Some(&hits[2]));
+    }
+    assert!(same_target(&hits[0].target, &Target::WallPick(1, -1, 0)));
+    assert!(!same_target(&hits[0].target, &hits[1].target));
+}
+
 impl AppState {
+    pub fn bar_feedback(&self, idx: usize, target: &Target) -> Feedback {
+        self.input.layers.get(&(idx, Kind::Bar, target.clone()))
+    }
+
+    pub fn panel_feedback(&self, target: &Target) -> Feedback {
+        let kind = if self.model.panel == Some(Panel::Dashboard) {
+            Kind::Dashboard
+        } else {
+            Kind::Overlay
+        };
+        self.input
+            .layers
+            .get(&(self.model.panel_out, kind, target.clone()))
+    }
+
+    pub fn toast_feedback(&self, out_idx: usize, target: &Target) -> Feedback {
+        self.input
+            .layers
+            .get(&(out_idx, Kind::Toasts, target.clone()))
+    }
+
+    pub(super) fn feedback_active(&self) -> bool {
+        self.input.layers.active()
+    }
+
+    pub(super) fn step_feedback(&mut self, dt: f32, scale: f32) {
+        let current =
+            self.input
+                .active
+                .zip(self.input.hover.as_ref())
+                .and_then(|((idx, kind), target)| {
+                    let picker_footer = matches!(
+                        target,
+                        Target::WallAuto | Target::WallShuffle | Target::WallInterval
+                    );
+                    if matches!(target, Target::ClosePanel | Target::PanelBody)
+                        || (kind == Kind::Overlay
+                            && self.model.panel == Some(Panel::Wallpaper)
+                            && !picker_footer)
+                    {
+                        return None;
+                    }
+                    let pressed = self.input.pressed.as_ref().is_some_and(|p| &p.0 == target);
+                    Some((
+                        (idx, kind, target.clone()),
+                        if pressed {
+                            Layer::Pressed
+                        } else {
+                            Layer::Hover
+                        },
+                    ))
+                });
+        self.input
+            .layers
+            .step(current, dt, scale, |(idx, kind, _)| {
+                if let Some(out) = self.outs.get_mut(*idx).filter(|o| o.connected) {
+                    let surf = out.surf_mut(*kind);
+                    if surf.conf.is_some() && !surf.unmapped {
+                        surf.change = crate::app::Change::Full;
+                    }
+                }
+            });
+    }
+
     fn hits_for(&self, idx: usize, kind: Kind) -> &[Hit] {
         let Some(out) = self.outs.get(idx) else {
             return &[];
@@ -65,11 +183,8 @@ impl AppState {
     }
 
     fn hit_at(&self, idx: usize, kind: Kind, x: f32, y: f32) -> Option<Hit> {
-        self.hits_for(idx, kind)
-            .iter()
-            .rev()
-            .find(|h| contains(h.rect, x, y))
-            .cloned()
+        let scale = self.outs.get(idx)?.overlay.scale;
+        pick_hit(self.hits_for(idx, kind), x, y, scale).cloned()
     }
 
     fn active_hit(&self) -> Option<Hit> {
@@ -312,7 +427,7 @@ impl AppState {
         self.input.dragging_mic = false;
         self.input.dragging_brightness = false;
         if let (Some((target, rect, button, _)), Some(hit)) = (pressed, released) {
-            if hit.target == target {
+            if same_target(&hit.target, &target) {
                 self.click(target, rect, button);
             }
         }
@@ -956,12 +1071,12 @@ impl AppState {
                     self.launch_hit(hit);
                 }
             }
-            Target::WallPick(i) => {
+            Target::WallPick(i, index, _) => {
                 if i < self.model.wallpapers.len() {
                     if i == self.model.wall_sel {
-                        self.wall_apply_selected();
+                        self.wall_apply_selected(index);
                     } else {
-                        self.wall_select(i);
+                        self.wall_select_copy(i, index as f32);
                     }
                 }
             }
@@ -1189,7 +1304,7 @@ impl AppState {
             Key::PageDown => self.wall_nav(12),
             Key::Home => self.wall_select(0),
             Key::End => self.wall_select(n - 1),
-            Key::Enter => self.wall_apply_selected(),
+            Key::Enter => self.wall_apply_selected(self.wall_scroll.target() as isize),
             _ => {}
         }
     }

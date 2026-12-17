@@ -110,6 +110,19 @@ impl Anim {
         (self.value - self.target).abs() > self.eps || self.vel.abs() > self.vel_eps
     }
 
+    /// Settings-aware control motion. Report the settling frame as damage
+    /// too. Pass zero while directly manipulating a value.
+    pub fn follow(&mut self, target: f32, dt: f32, scale: f32) -> bool {
+        let before = self.value;
+        if scale > 0.0 {
+            self.to(target);
+            self.step(dt / scale);
+        } else {
+            self.set(target);
+        }
+        self.value != before
+    }
+
     /// Advance by `dt` seconds. Returns true if still animating.
     pub fn step(&mut self, dt: f32) -> bool {
         if !self.is_active() {
@@ -199,14 +212,14 @@ pub struct Tween {
 }
 
 impl Tween {
-    /// InOutCubic over `dur_s` seconds.
+    /// InOutSine over `dur_s` seconds. Zero duration disables motion.
     pub fn new(v: f32, dur_s: f32) -> Self {
         Self {
             from: v,
             to: v,
             value: v,
             t: 1.0,
-            dur: dur_s.max(0.001),
+            dur: dur_s.max(0.0),
             ease: Ease::InOutSine,
         }
     }
@@ -232,7 +245,10 @@ impl Tween {
     }
 
     pub fn set_duration(&mut self, dur_s: f32) {
-        self.dur = dur_s.max(0.001);
+        self.dur = dur_s.max(0.0);
+        if self.dur == 0.0 {
+            self.set(self.to);
+        }
     }
 
     /// Jump to `v` with no animation (e.g. while dragging a slider, where
@@ -253,7 +269,9 @@ impl Tween {
     }
 
     pub fn to(&mut self, target: f32) {
-        if target != self.to {
+        if self.dur == 0.0 || target == self.value {
+            self.set(target);
+        } else if target != self.to {
             self.from = self.value;
             self.to = target;
             self.t = 0.0;
@@ -271,7 +289,11 @@ impl Tween {
         // Like the springs: one late frame can't skip a big chunk.
         let dt = dt.min(0.05);
         self.t = (self.t + dt / self.dur).min(1.0);
-        self.value = self.from + (self.to - self.from) * self.ease.apply(self.t);
+        self.value = if self.is_active() {
+            self.from + (self.to - self.from) * self.ease.apply(self.t)
+        } else {
+            self.to
+        };
         self.is_active()
     }
 }

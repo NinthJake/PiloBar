@@ -175,6 +175,16 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
 
 ## Hard gotchas
 
+- **Check selection contrast with the pressed layer on.** Everforest's 20%
+  steel fill gives even full foreground only about 4.02:1 under a 12% state
+  layer. Use `theme::t()`'s secondary container and matching ink together:
+  `theme::of` chooses their tint for the pressed case. For pointer feedback
+  use `app.bar_feedback(output, &target)` or `app.panel_feedback(&target)`;
+  apply `over` to a known fill or `veil` once over a transparent row.
+- **An empty bar scene can be the final frame.** Sliding a top bar fully
+  offscreen drops every item. Use `Surf::ready()` to schedule the bar, never
+  `prev_items.is_empty()` — Configure already requests a full draw, and a
+  buffer release alone must not trigger another transparent frame.
 - **The wallpaper surface is `Kind::Wall` at buffer scale 1.** Its layer
   Configure is the physical output size, so the dispatch branch forces
   `surf.scale = 1` instead of the output scale and falls back to

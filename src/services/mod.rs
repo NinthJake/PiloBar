@@ -63,6 +63,26 @@ impl Shared {
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
     }
+
+    /// Whether the worker state still equals the UI's copy, without cloning
+    /// it (the per-frame check runs much more often than the state changes).
+    pub fn matches(
+        &self,
+        net: &NetState,
+        bt: &BtState,
+        audio: &AudioState,
+        brightness: &BrightnessState,
+    ) -> bool {
+        self.state
+            .lock()
+            .map(|s| {
+                s.net == *net
+                    && s.bt == *bt
+                    && s.audio == *audio
+                    && s.brightness == *brightness
+            })
+            .unwrap_or(false)
+    }
 }
 
 pub struct Worker {
@@ -1803,6 +1823,33 @@ pub fn set_fast(shared: &Shared, net: bool, audio: bool, bt: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_compares_the_worker_state_without_cloning() {
+        let (read, write) = wake_pipe();
+        let shared = Shared {
+            state: Mutex::new(Snapshot::default()),
+            pending_volume: Mutex::new(None),
+            pending_mic: Mutex::new(None),
+            pending_brightness: Mutex::new(None),
+            wake: write,
+            bt_stdin: Mutex::new(None),
+            bt_found: Mutex::new(HashSet::new()),
+            bt_scan: AtomicBool::new(false),
+            fast_net: AtomicBool::new(false),
+            fast_audio: AtomicBool::new(false),
+            fast_bt: AtomicBool::new(false),
+        };
+        drop(read);
+        let snap = Snapshot::default();
+        assert!(shared.matches(&snap.net, &snap.bt, &snap.audio, &snap.brightness));
+        if let Ok(mut s) = shared.state.lock() {
+            s.net.ssid = "changed".into();
+        }
+        assert!(!shared.matches(&snap.net, &snap.bt, &snap.audio, &snap.brightness));
+        let next = shared.snapshot();
+        assert_eq!(next.net.ssid, "changed");
+    }
 
     #[test]
     fn the_iwd_command_never_contains_the_passphrase() {

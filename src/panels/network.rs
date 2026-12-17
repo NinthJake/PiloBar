@@ -8,7 +8,7 @@ use crate::panels::header;
 use crate::ui::components::{self, Button};
 use crate::ui::render::font::Family;
 use crate::ui::scene::style::Insets;
-use crate::ui::scene::{Align, Column, Corners, Frame, Node, Row, TextNode};
+use crate::ui::scene::{Align, Column, Frame, Node, Row, TextNode};
 use crate::ui::theme;
 
 pub fn build(app: &AppState, inner: u32) -> Node {
@@ -47,11 +47,11 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 })
                 .size(config::FONT_TITLE)
                 .family(Family::Mono)
-                .color(tk.on_primary_container),
+                .color(tk.on_surface),
             )
             .size(40, 40)
             .radius(theme::SHAPE_FULL)
-            .bg(tk.primary_container),
+            .bg(tk.surface_container_high),
         )
         .child(
             Column::new()
@@ -78,9 +78,8 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 .color(tk.on_surface_variant),
         );
 
-    let hov = |t: &Target| app.input.hover.as_ref() == Some(t);
     let mut actions = Row::new()
-        .gap(10)
+        .gap(theme::SPACE_MD)
         .child(components::switch_(
             n.powered,
             if n.powered { 1.0 } else { 0.0 },
@@ -90,19 +89,19 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             Button::Text,
             "Scan",
             Target::NetRefresh,
-            hov(&Target::NetRefresh),
+            app.panel_feedback(&Target::NetRefresh),
         ));
     if connected {
         actions = actions.child(components::button(
             Button::Text,
             "Disconnect",
             Target::NetDisconnect,
-            hov(&Target::NetDisconnect),
+            app.panel_feedback(&Target::NetDisconnect),
         ));
     }
 
     let mut col = Column::new()
-        .gap(12)
+        .gap(theme::SPACE_MD)
         .align(Align::Stretch)
         .child(header("Network"))
         .child(status)
@@ -113,7 +112,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             let masked: String = "•".repeat(app.model.net_pass.chars().count().min(24));
             let empty = app.model.net_pass.is_empty();
             let field = Frame::new(
-                Row::new().gap(6).child(
+                Row::new().gap(theme::SPACE_XS).child(
                     TextNode::new(if masked.is_empty() {
                         "type the passphrase…".to_string()
                     } else {
@@ -129,18 +128,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 ),
             )
             .size(inner, 44)
-            .insets(Insets::xh(12, 0))
-            .corners(Corners {
-                tl: theme::SHAPE_XS,
-                tr: theme::SHAPE_XS,
-                bl: 0.0,
-                br: 0.0,
-            })
+            .insets(Insets::xh(theme::SPACE_MD, 0))
+            .radius(theme::SHAPE_SM)
             .bg(tk.surface_container_highest)
-            .border(1.0, tk.primary);
+            .border(2.0, tk.primary);
             col = col.child(
                 Column::new()
-                    .gap(6)
+                    .gap(theme::SPACE_XS)
                     .align(Align::Stretch)
                     .child(
                         TextNode::new(format!("Password · {}", net.ssid))
@@ -185,7 +179,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             .size(config::FONT_SIZE)
             .family(Family::Mono)
             .color(if net.connected {
-                tk.primary
+                tk.success
             } else {
                 tk.on_surface_variant
             })
@@ -216,13 +210,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         col = col.child(hint("No Bluetooth adapter"));
     } else {
         let head = Row::new()
-            .gap(12)
+            .gap(theme::SPACE_MD)
             .child(
                 TextNode::new(glyph::BLUETOOTH)
                     .size(config::FONT_SIZE)
                     .family(Family::Mono)
                     .color(if bt.powered {
-                        tk.primary
+                        tk.on_surface
                     } else {
                         tk.on_surface_variant
                     }),
@@ -244,7 +238,11 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 if bt.powered { 1.0 } else { 0.0 },
                 Target::BtRadio,
             ));
-        col = col.child(Frame::new(head).insets(Insets::xh(16, 0)).size(inner, 52));
+        col = col.child(
+            Frame::new(head)
+                .insets(Insets::xh(theme::SPACE_LG, 0))
+                .size(inner, 52),
+        );
         if bt.powered {
             if bt.devices.is_empty() {
                 col = col.child(hint("No paired devices"));
@@ -254,7 +252,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                     .size(config::FONT_SIZE)
                     .family(Family::Mono)
                     .color(if d.connected {
-                        tk.primary
+                        tk.success
                     } else {
                         tk.on_surface_variant
                     })
