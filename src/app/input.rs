@@ -77,7 +77,7 @@ impl AppState {
         self.hit_at(idx, kind, self.input.pos.0, self.input.pos.1)
     }
 
-    fn update_hover(&mut self) {
+    pub(crate) fn update_hover(&mut self) {
         let hit = self.active_hit().map(|h| h.target);
         if hit != self.input.hover {
             self.input.hover = hit.clone();

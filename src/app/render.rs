@@ -235,6 +235,7 @@ impl AppState {
             self.settings_win = Some(w);
         }
 
+        let mut rehover = false;
         for job in jobs {
             let dash_off = &mut self.dash_off;
             let committed = {
@@ -296,9 +297,19 @@ impl AppState {
                     Kind::Identify | Kind::Wall => {}
                 }
                 out.surf_mut(job.kind).prev_items = job.items;
+                // A wheel scroll moves the rows under a still pointer: the
+                // hover (and the × it shows) must follow the new layout.
+                if job.kind == Kind::Dashboard
+                    && self.input.active == Some((job.idx, Kind::Dashboard))
+                {
+                    rehover = true;
+                }
             }
         }
 
+        if rehover {
+            self.update_hover();
+        }
         self.render_wallpapers(&shm, &comp, qh);
     }
 }
