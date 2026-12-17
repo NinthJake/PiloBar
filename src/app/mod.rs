@@ -264,6 +264,8 @@ impl AppState {
                 at: crate::history::now_secs(),
             };
             crate::history::push(&mut self.model.dashboard.history, entry);
+            // Indices shifted; a row open by index would point at another.
+            self.model.dashboard.history_open = None;
             crate::history::save(&self.model.dashboard.history);
             // Rasterize the history icon now, off the first dashboard frame.
             let _ = self.icons.get(&icon, 26);
@@ -1376,6 +1378,7 @@ impl AppState {
             // Start the history at the newest entry and read the brightness
             // of the monitor this sidebar was invoked from.
             self.model.dashboard.history_scroll = 0;
+            self.model.dashboard.history_open = None;
             self.model.dashboard.fixed_scroll.set(0);
             self.model.dashboard.wifi_scroll = 0;
             self.model.dashboard.bt_pair_scroll = 0;

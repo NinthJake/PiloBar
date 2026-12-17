@@ -682,25 +682,97 @@ fn clear_all_button(app: &AppState) -> Node {
     components::button(Button::Text, "Clear all", Target::DashClearAll, hov)
 }
 
+/// The slot at the row's right: the age, replaced by the × while hovered.
+const TRAIL_W: u32 = 36;
+/// Room taken beside the text: insets, the 32 px chip and the two gaps.
+const ROW_SIDE: u32 = 32 + 32 + 12 + 12;
+
+/// The open row's wrapped body and its height. The body is wrapped over the
+/// text column (a long word is elided) and cut to what the list can hold.
+fn expanded_body(app: &AppState, inner: u32, h: &NotifHistory, list_h: u32) -> (String, u32) {
+    let tw = inner.saturating_sub(ROW_SIDE + TRAIL_W).max(40);
+    let (_, lt) = app.fonts.metrics(Family::Sans, theme::TYPE_BODY_MEDIUM);
+    let (_, ls) = app.fonts.metrics(Family::Sans, theme::TYPE_BODY_SMALL);
+    let fixed = 8 + lt + 1 + ls + 4 + 8;
+    let max_lines = (list_h.saturating_sub(fixed) / ls.max(1)).max(1) as usize;
+    let plain = crate::history::plain(&h.body);
+    let mut lines: Vec<String> = Vec::new();
+    for para in plain.lines() {
+        let room = max_lines - lines.len();
+        if room == 0 {
+            break;
+        }
+        if para.trim().is_empty() {
+            continue;
+        }
+        let wrapped = crate::panels::wrap(para, tw, room, &app.fonts, theme::TYPE_BODY_SMALL);
+        for l in wrapped.lines() {
+            lines.push(crate::panels::elide(
+                Family::Sans,
+                l,
+                tw,
+                &app.fonts,
+                theme::TYPE_BODY_SMALL,
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    let height = (fixed + ls * lines.len() as u32).clamp(NOTIF_ROW_H, list_h.max(NOTIF_ROW_H));
+    (lines.join("\n"), height)
+}
+
 fn history_list(app: &AppState, inner: u32, rows: usize) -> Node {
     let hist = &app.model.dashboard.history;
-    let start = app
-        .model
-        .dashboard
-        .history_scroll
-        .min(hist.len().saturating_sub(rows));
-    let now = crate::history::now_secs();
-    let mut col = Column::new().gap(NOTIF_GAP);
     if hist.is_empty() {
         return Column::new().into();
     }
-    for (idx, h) in hist.iter().enumerate().skip(start).take(rows) {
-        col = col.child(history_row(app, inner, h, now, idx));
+    let list_h = history_height(rows);
+    let open = app.model.dashboard.history_open.filter(|&o| o < hist.len());
+    let mut start = app
+        .model
+        .dashboard
+        .history_scroll
+        .min(hist.len().saturating_sub(if open.is_some() { 1 } else { rows }));
+    let mut open_row = None;
+    if let Some(o) = open {
+        let (body, eh) = expanded_body(app, inner, &hist[o], list_h);
+        // Scroll just far enough that the open row is whole in the list.
+        let before = (list_h.saturating_sub(eh) + NOTIF_GAP) / (NOTIF_ROW_H + NOTIF_GAP);
+        start = start.max(o.saturating_sub(before as usize));
+        open_row = Some((o, body, eh));
+    }
+    let now = crate::history::now_secs();
+    let mut col = Column::new().gap(NOTIF_GAP);
+    let mut used = 0u32;
+    for (idx, h) in hist.iter().enumerate().skip(start) {
+        let (node, rh) = match &open_row {
+            Some((o, body, eh)) if *o == idx => {
+                (history_row(app, inner, h, now, idx, Some(body)), *eh)
+            }
+            _ => (history_row(app, inner, h, now, idx, None), NOTIF_ROW_H),
+        };
+        let need = used + rh + if used > 0 { NOTIF_GAP } else { 0 };
+        if need > list_h && used > 0 {
+            break;
+        }
+        used = need;
+        col = col.child(node);
     }
     col.into()
 }
 
-fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: usize) -> Node {
+/// One history row. Collapsed: the summary over the body's first line, the
+/// age at the right. Open (`body` given): the whole wrapped body.
+fn history_row(
+    app: &AppState,
+    inner: u32,
+    h: &NotifHistory,
+    now: u64,
+    index: usize,
+    body: Option<&str>,
+) -> Node {
     let tk = theme::t();
     let hovered = match app.input.hover.as_ref() {
         Some(Target::DashHistoryRow(i)) | Some(Target::DashClearOne(i)) => *i == index,
@@ -711,11 +783,13 @@ fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: us
     } else {
         h.app.clone()
     };
+    let first = crate::history::first_line(&h.body);
     let summary = if h.summary.is_empty() {
-        h.body.clone()
+        first.clone()
     } else {
-        h.summary.clone()
+        crate::history::plain(&h.summary)
     };
+    let age = crate::history::relative_time(now, h.at);
     let leading: Node = if h.icon.is_empty() {
         icon_chip(tk.primary_container, tk.on_primary_container)
     } else {
@@ -724,31 +798,74 @@ fn history_row(app: &AppState, inner: u32, h: &NotifHistory, now: u64, index: us
             None => icon_chip(tk.primary_container, tk.on_primary_container),
         }
     };
-    let supporting = crate::panels::elide(
-        Family::Sans,
-        &format!("{app_name} · {}", crate::history::relative_time(now, h.at)),
-        inner.saturating_sub(120),
-        &app.fonts,
-        theme::TYPE_BODY_SMALL,
-    );
+    let tw = inner.saturating_sub(ROW_SIDE + TRAIL_W);
     let title = crate::panels::elide(
         Family::Sans,
         &summary,
-        inner.saturating_sub(120),
+        tw,
         &app.fonts,
         theme::TYPE_BODY_MEDIUM,
     );
-    let trail = clear_button(app, index, hovered);
-    components::list_item_sized(
-        inner,
-        NOTIF_ROW_H,
-        Some(leading),
-        &title,
-        &supporting,
-        Some(trail),
-        Target::DashHistoryRow(index),
-        hovered,
-    )
+    let mut text = Column::new().gap(1).child(
+        TextNode::new(title)
+            .size(theme::TYPE_BODY_MEDIUM)
+            .tracking(theme::TRACK_BODY)
+            .color(tk.on_surface),
+    );
+    let small = |t: String| {
+        TextNode::new(t)
+            .size(theme::TYPE_BODY_SMALL)
+            .tracking(theme::TRACK_BODY)
+            .color(tk.on_surface_variant)
+    };
+    let mut trail = clear_button(app, index, hovered);
+    let (align, height) = match body {
+        Some(body) => {
+            text = text.child(small(format!("{app_name} · {age}")));
+            if !body.is_empty() {
+                text = text.child(Pad::new(small(body.to_string())).insets(Insets {
+                    t: 4,
+                    ..Default::default()
+                }));
+            }
+            let (_, ls) = app.fonts.metrics(Family::Sans, theme::TYPE_BODY_SMALL);
+            let (_, lt) = app.fonts.metrics(Family::Sans, theme::TYPE_BODY_MEDIUM);
+            let n = body.lines().count().max(1) as u32;
+            (Align::Start, 8 + lt + 1 + ls + 4 + ls * n + 8)
+        }
+        None => {
+            let line = if first.is_empty() {
+                format!("{app_name} · {age}")
+            } else {
+                first
+            };
+            text = text.child(small(crate::panels::elide(
+                Family::Sans,
+                &line,
+                tw,
+                &app.fonts,
+                theme::TYPE_BODY_SMALL,
+            )));
+            if !hovered {
+                trail = Stack::new()
+                    .child(trail)
+                    .child(small(age).halign(scene::HAlign::Center))
+                    .into();
+            }
+            (Align::Center, NOTIF_ROW_H)
+        }
+    };
+    let mut row = Row::new().gap(12).align(align);
+    row = row.child(leading).child(text).spacer().child(trail);
+    let mut f = Frame::new(row)
+        .insets(Insets::xh(16, if body.is_some() { 8 } else { 0 }))
+        .size(inner, height.max(NOTIF_ROW_H))
+        .radius(theme::SHAPE_SM)
+        .tag(Target::DashHistoryRow(index));
+    if hovered || body.is_some() {
+        f = f.bg(theme::state(tk.on_surface, Layer::Hover, tk.surface));
+    }
+    f.into()
 }
 
 fn icon_chip(bg: config::Rgba, ink: config::Rgba) -> Node {

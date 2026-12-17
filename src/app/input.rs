@@ -346,7 +346,10 @@ impl AppState {
             let n = self.model.dashboard.history.len();
             if n > 0 {
                 let rows = self.model.dashboard.history_rows.get().max(1);
-                let max = n.saturating_sub(rows) as i32;
+                // An open row is taller, so fewer rows show: let the list
+                // reach the last entry then.
+                let page = if self.model.dashboard.history_open.is_some() { 1 } else { rows };
+                let max = n.saturating_sub(page) as i32;
                 let cur = self.model.dashboard.history_scroll as i32;
                 let step = if up { -1 } else { 1 };
                 self.model.dashboard.history_scroll = (cur + step).clamp(0, max) as usize;
@@ -743,7 +746,15 @@ impl AppState {
                 // it landed on, on release.
                 services::brightness_set(&self.services, self.model.brightness.percent, true);
             }
-            Target::DashHistory | Target::DashHistoryRow(_) => {}
+            Target::DashHistory => {}
+            Target::DashHistoryRow(i) => {
+                // One row open at a time; the same row again closes it.
+                let d = &mut self.model.dashboard;
+                if i < d.history.len() {
+                    d.history_open = if d.history_open == Some(i) { None } else { Some(i) };
+                    self.dirty_all();
+                }
+            }
             Target::DashSliderAction(i) => match i {
                 // Brightness: the Settings window on its Displays page.
                 0 => {
@@ -770,6 +781,7 @@ impl AppState {
                     self.close_history_toast(id);
                 }
                 crate::history::clear(&mut self.model.dashboard.history);
+                self.model.dashboard.history_open = None;
                 self.model.dashboard.history_scroll = 0;
                 crate::history::save(&self.model.dashboard.history);
                 self.dirty_all();
@@ -780,6 +792,7 @@ impl AppState {
                 if i < self.model.dashboard.history.len() {
                     let id = self.model.dashboard.history[i].id;
                     crate::history::remove_at(&mut self.model.dashboard.history, i);
+                    self.model.dashboard.history_open = None;
                     self.close_history_toast(id);
                     let rows = self.model.dashboard.history_rows.get().max(1);
                     let max = self.model.dashboard.history.len().saturating_sub(rows);
