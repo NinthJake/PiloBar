@@ -554,6 +554,21 @@ impl<'a> Buf<'a> {
         }
     }
 
+    /// Source-over of a premultiplied pixel (a colour glyph).
+    #[inline]
+    pub fn blend_premul(&mut self, x: u32, y: u32, src: Premul) {
+        let Some(i) = self.idx(x, y) else { return };
+        let sa = src >> 24;
+        if sa == 255 {
+            self.px[i] = src;
+            return;
+        }
+        let d = self.px[i];
+        let inv = 255 - sa;
+        let ch = |sh: u32| ((src >> sh & 0xFF) + (d >> sh & 0xFF) * inv / 255).min(255);
+        self.px[i] = ch(24) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0);
+    }
+
     /// Source-over with an extra coverage multiplier (anti-aliased glyph
     /// pixels). `src` is a premultiplied color at full alpha; `cov` scales it.
     #[inline]

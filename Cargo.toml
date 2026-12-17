@@ -10,6 +10,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
 ab_glyph = "0.2"
+ttf-parser = "0.25"
 ab_glyph_rasterizer = "0.1"
 memmap2 = "0.9"
 libc = "0.2"

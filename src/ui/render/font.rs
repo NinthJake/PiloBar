@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
@@ -29,6 +30,103 @@ struct Glyph {
     top: i32,  // bitmap top edge above the baseline (px, screen-down coords)
     adv: f32,
     cov: Arc<Vec<u8>>, // 1 byte coverage per pixel, row-major w*h
+    /// A colour glyph (emoji): premultiplied ARGB, w*h, drawn as is instead of
+    /// tinting `cov` with the text colour.
+    color: Option<Arc<Vec<u32>>>,
+}
+
+/// Colour emoji fallback: a CBDT/sbix bitmap font (Noto Color Emoji). Only
+/// characters the primary font lacks come here.
+pub struct Emoji {
+    face: ttf_parser::Face<'static>,
+    upem: f32,
+}
+
+/// Skin-tone modifiers, variation selectors and the joiner draw nothing and
+/// take no room: a sequence shows its base emoji.
+fn is_emoji_mark(ch: char) -> bool {
+    matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+impl Emoji {
+    pub fn new(path: &str) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("{path}: {e}"))?;
+        let bytes: &'static [u8] = &Box::leak(Box::new(map))[..];
+        let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| format!("emoji parse: {e}"))?;
+        let upem = face.units_per_em() as f32;
+        // A font without bitmap strikes is no emoji font.
+        let probe = face.glyph_index('\u{1F600}').ok_or("no emoji in font")?;
+        face.glyph_raster_image(probe, 128).ok_or("no bitmap strikes")?;
+        Ok(Self { face, upem })
+    }
+
+    fn has(&self, ch: char) -> bool {
+        is_emoji_mark(ch)
+            || self
+                .face
+                .glyph_index(ch)
+                .map_or(false, |g| self.face.glyph_raster_image(g, 128).is_some())
+    }
+
+    /// The emoji drawn `size` px em, box-filtered down from the strike.
+    fn render(&self, ch: char, size: f32) -> Option<Glyph> {
+        if is_emoji_mark(ch) {
+            return Some(Glyph { w: 0, h: 0, xmin: 0, top: 0, adv: 0.0, cov: Arc::new(Vec::new()), color: None });
+        }
+        let id = self.face.glyph_index(ch)?;
+        let img = self.face.glyph_raster_image(id, (size * 2.0).ceil() as u16)?;
+        if img.format != ttf_parser::RasterImageFormat::PNG {
+            return None;
+        }
+        let mut dec = png::Decoder::new(std::io::Cursor::new(img.data));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut rd = dec.read_info().ok()?;
+        let mut buf = vec![0u8; rd.output_buffer_size()];
+        let info = rd.next_frame(&mut buf).ok()?;
+        let (iw, ih) = (info.width as usize, info.height as usize);
+        let ch_n = match info.color_type {
+            png::ColorType::Rgba => 4,
+            png::ColorType::Rgb => 3,
+            _ => return None,
+        };
+        let k = size / img.pixels_per_em.max(1) as f32;
+        let w = ((iw as f32 * k).round() as usize).max(1);
+        let h = ((ih as f32 * k).round() as usize).max(1);
+        let mut out = vec![0u32; w * h];
+        for dy in 0..h {
+            let y0 = dy * ih / h;
+            let y1 = (((dy + 1) * ih).div_ceil(h)).clamp(y0 + 1, ih);
+            for dx in 0..w {
+                let x0 = dx * iw / w;
+                let x1 = (((dx + 1) * iw).div_ceil(w)).clamp(x0 + 1, iw);
+                let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let p = &buf[(sy * iw + sx) * ch_n..];
+                        let pa = if ch_n == 4 { p[3] as u32 } else { 255 };
+                        r += p[0] as u32 * pa;
+                        g += p[1] as u32 * pa;
+                        b += p[2] as u32 * pa;
+                        a += pa;
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                // Sums are premultiplied by 255; average and rescale.
+                out[dy * w + dx] = (a / n) << 24 | (r / n / 255) << 16 | (g / n / 255) << 8 | (b / n / 255);
+            }
+        }
+        let adv = self.face.glyph_hor_advance(id).map_or(w as f32, |a| a as f32 * size / self.upem);
+        Some(Glyph {
+            w: w as u32,
+            h: h as u32,
+            xmin: (img.x as f32 * k).round() as i32,
+            top: ((img.y as f32 + ih as f32) * k).round() as i32,
+            adv,
+            cov: Arc::new(Vec::new()),
+            color: Some(Arc::new(out)),
+        })
+    }
 }
 
 pub struct Painter {
@@ -38,6 +136,7 @@ pub struct Painter {
     /// Noto that made every size ~27% smaller than Quickshell's `pixelSize`.
     em_to_scale: f32,
     cache: RefCell<HashMap<(char, u16), Arc<Glyph>>>,
+    emoji: Option<Rc<Emoji>>,
 }
 
 impl Painter {
@@ -61,7 +160,14 @@ impl Painter {
             font,
             em_to_scale,
             cache: RefCell::new(HashMap::new()),
+            emoji: None,
         })
+    }
+
+    /// Draw characters this font lacks from `emoji`, in colour.
+    pub fn with_emoji(mut self, emoji: Option<Rc<Emoji>>) -> Self {
+        self.emoji = emoji;
+        self
     }
 
     fn glyph(&self, ch: char, size: f32) -> Arc<Glyph> {
@@ -72,15 +178,22 @@ impl Painter {
         let scale = self.scale(size);
         let id = self.font.glyph_id(ch);
         if id.0 == 0 && !ch.is_whitespace() {
-            // Not in the font: drawn as nothing (not the empty "tofu" box).
-            let g = Arc::new(Glyph {
-                w: 0,
-                h: 0,
-                xmin: 0,
-                top: 0,
-                adv: 0.0,
-                cov: Arc::new(Vec::new()),
-            });
+            // Not in the font: the emoji font's colour glyph if it has one,
+            // else nothing (not the empty "tofu" box).
+            let g = Arc::new(
+                self.emoji
+                    .as_ref()
+                    .and_then(|e| e.render(ch, size))
+                    .unwrap_or(Glyph {
+                        w: 0,
+                        h: 0,
+                        xmin: 0,
+                        top: 0,
+                        adv: 0.0,
+                        cov: Arc::new(Vec::new()),
+                        color: None,
+                    }),
+            );
             self.cache.borrow_mut().insert(key, g.clone());
             return g;
         }
@@ -112,6 +225,7 @@ impl Painter {
             top,
             adv,
             cov: Arc::new(cov),
+            color: None,
         });
         self.cache.borrow_mut().insert(key, g.clone());
         g
@@ -119,7 +233,9 @@ impl Painter {
 
     /// The font can draw `ch`.
     pub fn has(&self, ch: char) -> bool {
-        ch.is_whitespace() || self.font.glyph_id(ch).0 != 0
+        ch.is_whitespace()
+            || self.font.glyph_id(ch).0 != 0
+            || self.emoji.as_ref().map_or(false, |e| e.has(ch))
     }
 
     /// `size` is an em size in px (like Qt `font.pixelSize`).
@@ -173,6 +289,11 @@ impl Painter {
             let g = self.glyph(ch, size);
             let gx = pen.round() as i32 + g.xmin;
             let gy = baseline - g.top;
+            if let Some(col) = &g.color {
+                draw_color(b, gx, gy, &g, col, rgba[3], (cx0, cy0, cx1, cy1));
+                pen += g.adv + tracking;
+                continue;
+            }
             for j in 0..g.h {
                 let y = gy + j as i32;
                 if y >= b.h as i32 || y >= cy1 {
@@ -201,6 +322,41 @@ impl Painter {
                 }
             }
             pen += g.adv + tracking;
+        }
+    }
+}
+
+/// Composite a premultiplied colour glyph, `alpha` scaling its opacity.
+fn draw_color(b: &mut Buf, gx: i32, gy: i32, g: &Glyph, col: &[u32], alpha: u8, clip: (i32, i32, i32, i32)) {
+    let (cx0, cy0, cx1, cy1) = clip;
+    for j in 0..g.h as i32 {
+        let y = gy + j;
+        if y < 0 || y < cy0 {
+            continue;
+        }
+        if y >= b.h as i32 || y >= cy1 {
+            break;
+        }
+        for i in 0..g.w as i32 {
+            let x = gx + i;
+            if x < 0 || x < cx0 {
+                continue;
+            }
+            if x >= b.w as i32 || x >= cx1 {
+                break;
+            }
+            let mut s = col[(j as u32 * g.w + i as u32) as usize];
+            if s >> 24 == 0 {
+                continue;
+            }
+            if alpha != 255 {
+                let m = alpha as u32;
+                s = ((s >> 24) * m / 255) << 24
+                    | ((s >> 16 & 0xFF) * m / 255) << 16
+                    | ((s >> 8 & 0xFF) * m / 255) << 8
+                    | (s & 0xFF) * m / 255;
+            }
+            b.blend_premul(x as u32, y as u32, s);
         }
     }
 }
@@ -394,6 +550,30 @@ mod tests {
             }
         }
         assert!(fb.count_where(|px| px != 0) > 0, "ink above the clip line");
+    }
+
+    fn with_emoji() -> Option<Painter> {
+        let e = crate::config::EMOJI_FONTS.iter().find_map(|p| Emoji::new(p).ok())?;
+        Some(painter().with_emoji(Some(Rc::new(e))))
+    }
+
+    #[test]
+    fn emoji_draw_in_colour_with_an_advance() {
+        let Some(p) = with_emoji() else { return };
+        let plain = painter();
+        assert_eq!(plain.measure("\u{1F600}", 16.0, 0.0), 0);
+        let w = p.measure("a\u{1F600}", 16.0, 0.0);
+        assert!(w > p.measure("a", 16.0, 0.0) + 10, "{w}");
+        // a skin tone or variation selector adds no width
+        assert_eq!(p.measure("\u{1F44D}\u{1F3FD}\u{FE0F}", 16.0, 0.0), p.measure("\u{1F44D}", 16.0, 0.0));
+        let mut fb = Framebuf::new(60, 30);
+        p.text(&mut fb.view(), 2, 22, "\u{1F600}", [255, 255, 255, 255], 16.0, 0.0, None);
+        // colour: some inked pixel is not a grey of the white text colour
+        let tinted = fb.count_where(|px| {
+            let (r, g, b) = (px >> 16 & 0xFF, px >> 8 & 0xFF, px & 0xFF);
+            px >> 24 != 0 && (r != g || g != b)
+        }) > 20;
+        assert!(tinted);
     }
 
     #[test]

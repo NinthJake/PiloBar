@@ -78,9 +78,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         libc::signal(libc::SIGTERM, on_sig as *const () as usize);
     }
 
-    let mono = load_first(config::MONO_FONTS).ok_or("no usable mono font found")?;
+    let emoji = config::EMOJI_FONTS
+        .iter()
+        .find_map(|p| ui::render::font::Emoji::new(p).ok())
+        .map(std::rc::Rc::new);
+    let mono = load_first(config::MONO_FONTS)
+        .ok_or("no usable mono font found")?
+        .with_emoji(emoji.clone());
     let sans = load_first(config::SANS_FONTS)
-        .unwrap_or_else(|| load_first(config::MONO_FONTS).expect("mono font vanished"));
+        .unwrap_or_else(|| load_first(config::MONO_FONTS).expect("mono font vanished"))
+        .with_emoji(emoji);
     let fonts = FontSet::new(mono, sans);
 
     settings::init();

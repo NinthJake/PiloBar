@@ -510,6 +510,14 @@ pub const PICKER_WORKSPACE: &str = "pilo-picker";
 /// brightest thing on screen, and no desktop detail is legible.
 pub const PICKER_SCRIM: f32 = 0.55;
 
+/// Colour emoji fallback (CBDT/sbix bitmaps); absent means emoji draw as
+/// nothing, as before.
+pub const EMOJI_FONTS: &[&str] = &[
+    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf",
+    "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
+];
+
 pub const MONO_FONTS: &[&str] = &[
     "/home/pilo/.local/share/fonts/FiraCodeNerdFont-Regular.ttf",
     "/usr/share/fonts/truetype/firacode/FiraCodeNerdFont-Regular.ttf",
