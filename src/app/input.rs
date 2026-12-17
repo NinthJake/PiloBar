@@ -303,7 +303,7 @@ impl AppState {
             self.input.dragging_volume = false;
             self.input.dragging_mic = false;
             self.input.dragging_brightness = false;
-                if self.input.dragging_set.take().is_some() {
+            if self.input.dragging_set.take().is_some() {
                 crate::settings::save_now();
             }
         }
@@ -906,7 +906,11 @@ impl AppState {
                 // One row open at a time; the same row again closes it.
                 let d = &mut self.model.dashboard;
                 if i < d.history.len() {
-                    d.history_open = if d.history_open == Some(i) { None } else { Some(i) };
+                    d.history_open = if d.history_open == Some(i) {
+                        None
+                    } else {
+                        Some(i)
+                    };
                     self.dirty_all();
                 }
             }

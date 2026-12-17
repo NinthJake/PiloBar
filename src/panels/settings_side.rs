@@ -13,16 +13,15 @@
 //! Left/Right change a slider or step a choice row, Enter/Space presses,
 //! typing starts the search, Escape leaves search, then focus, then closes.
 
-
 use crate::app::input::Key;
 use crate::app::AppState;
 use crate::config::{self, glyph, Edge};
 use crate::model::{ChipGroup, Ctl, DashMode, Panel, Target};
-use crate::settings_groups::{Group, Page};
 use crate::panels::dashboard::{
     group, hits_for, DashScroll, DashboardScene, BODY_PAD, GAP, GROUP_HEAD_H, PAD,
 };
 use crate::settings;
+use crate::settings_groups::{Group, Page};
 use crate::settings_window::{SliderKey, ToggleKey, CATEGORIES};
 use crate::ui::components::{self, Button};
 use crate::ui::render::fb::Rect;
@@ -177,17 +176,16 @@ fn rows_for(sec: usize, app: &AppState) -> Vec<Row> {
             }
             v
         }
-        Group::System => vec![Row::Choice(
-            "Power profile",
-            ChipGroup::Power,
-            vec![],
-            None,
-        )],
+        Group::System => vec![Row::Choice("Power profile", ChipGroup::Power, vec![], None)],
         Group::Pilo => vec![
             Row::Note(format!("Pilo {}", env!("CARGO_PKG_VERSION"))),
             Row::Chips(vec![
                 ("Settings file… ↗".into(), Ctl::OpenPage(Page::Files), false),
-                ("Backup & restore… ↗".into(), Ctl::OpenPage(Page::Files), false),
+                (
+                    "Backup & restore… ↗".into(),
+                    Ctl::OpenPage(Page::Files),
+                    false,
+                ),
                 ("Reset… ↗".into(), Ctl::OpenReset, false),
             ]),
         ],
@@ -224,7 +222,13 @@ fn lines(app: &AppState) -> Vec<Line> {
         for sec in 0..CATEGORIES.len() {
             // A section's name finds all of its rows.
             let whole = CATEGORIES[sec].0.to_lowercase().contains(&q);
-            for r in rows_for(sec, app) {
+            let rows = rows_for(sec, app);
+            let inline: Vec<String> = rows
+                .iter()
+                .flat_map(|r| row_terms(r, app))
+                .map(|t| t.to_lowercase())
+                .collect();
+            for r in rows {
                 if whole
                     || row_terms(&r, app)
                         .iter()
@@ -232,6 +236,26 @@ fn lines(app: &AppState) -> Vec<Line> {
                 {
                     out.push(Line::Row(r));
                 }
+            }
+            // Controls only the window has: a button into its page.
+            let mut seen: Vec<&str> = Vec::new();
+            for c in crate::settings_groups::search(&q) {
+                let l = c.label.to_lowercase();
+                let (g, _) = c.page.locate();
+                if g.index() != sec
+                    || seen.contains(&c.label)
+                    || inline
+                        .iter()
+                        .any(|t| t.contains(&l) || l.contains(t.as_str()))
+                {
+                    continue;
+                }
+                seen.push(c.label);
+                out.push(Line::Row(Row::Button(
+                    format!("{} ↗", c.label),
+                    format!("In {}", g.title()),
+                    Ctl::OpenPage(c.page),
+                )));
             }
         }
     }
@@ -280,10 +304,7 @@ fn line_slots(l: &Line, app: &AppState) -> Vec<Slot> {
 }
 
 pub fn slots(app: &AppState) -> Vec<Slot> {
-    lines(app)
-        .iter()
-        .flat_map(|l| line_slots(l, app))
-        .collect()
+    lines(app).iter().flat_map(|l| line_slots(l, app)).collect()
 }
 
 // ----------------------------------------------------------------- nodes --
@@ -354,9 +375,12 @@ fn wrap_chips(app: &AppState, width: u32, chips: Vec<(u32, Node)>) -> Node {
 }
 
 fn chip_width(app: &AppState, label: &str) -> u32 {
-    app.fonts
-        .measure(Family::Sans, label, theme::TYPE_BODY_MEDIUM, theme::TRACK_LABEL)
-        + theme::SPACE_MD * 2
+    app.fonts.measure(
+        Family::Sans,
+        label,
+        theme::TYPE_BODY_MEDIUM,
+        theme::TRACK_LABEL,
+    ) + theme::SPACE_MD * 2
         + 4
 }
 
@@ -430,7 +454,12 @@ fn row_node(app: &AppState, r: &Row, bw: u32, focus: &mut dyn FnMut(usize) -> Ve
                     let ctl = Ctl::Chip(*g, i);
                     (
                         chip_width(app, o),
-                        components::chip_feedback(o, cur == Some(i), Target::Set(ctl), fb(app, ctl)),
+                        components::chip_feedback(
+                            o,
+                            cur == Some(i),
+                            Target::Set(ctl),
+                            fb(app, ctl),
+                        ),
                     )
                 })
                 .collect();
@@ -533,7 +562,11 @@ fn summary(sec: usize, app: &AppState) -> String {
     match Group::from_index(sec) {
         Group::Appearance => config::scheme_for(&settings::theme()).name.to_string(),
         Group::Bar => settings::with(|s| {
-            format!("{}{}", cap(&s.edge), if s.auto_hide { " · auto-hide" } else { "" })
+            format!(
+                "{}{}",
+                cap(&s.edge),
+                if s.auto_hide { " · auto-hide" } else { "" }
+            )
         }),
         Group::Clock => settings::with(|s| if s.clock_24h { "24 h" } else { "12 h" }.to_string()),
         Group::Launcher => settings::with(|s| cap(&s.launcher_sort)),
@@ -701,7 +734,12 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     let viewport_top = PAD + head_h + GAP + SEARCH_H + GAP;
     let foot_h = 40;
     let foot_top = h.saturating_sub(PAD + foot_h);
-    let viewport = Rect::new(0, viewport_top, w, foot_top.saturating_sub(GAP + viewport_top));
+    let viewport = Rect::new(
+        0,
+        viewport_top,
+        w,
+        foot_top.saturating_sub(GAP + viewport_top),
+    );
     let foot: Node = SRow::new()
         .gap(theme::SPACE_SM)
         .child(components::button(
@@ -1192,5 +1230,30 @@ impl AppState {
     pub fn set_slider_at(&mut self, key: SliderKey, rect: Rect, x: f32) {
         let t = (x - rect.x as f32) / rect.w.max(1) as f32;
         self.set_slider(key, t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::settings_groups::CONTROLS;
+
+    /// Every labelled inline row of the sidebar is a control of the shared
+    /// table, so the window's search finds what the sidebar shows.
+    #[test]
+    fn sidebar_labels_are_in_the_shared_controls() {
+        let src = include_str!("settings_side.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap()];
+        let mut n = 0;
+        for kind in ["Row::Switch(\"", "Row::Slider(\"", "Row::Choice(\""] {
+            for part in body.split(kind).skip(1) {
+                let label = part.split('"').next().unwrap();
+                n += 1;
+                assert!(
+                    CONTROLS.iter().any(|c| c.label == label),
+                    "sidebar label {label:?} is missing from CONTROLS"
+                );
+            }
+        }
+        assert!(n >= 20);
     }
 }

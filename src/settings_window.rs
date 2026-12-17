@@ -13,9 +13,9 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
 use crate::app::surface::Surf;
-use crate::arrange::*;
 use crate::app::AppState;
 use crate::app::Change;
+use crate::arrange::*;
 use crate::config::{self, glyph, Widget};
 use crate::model::Target;
 use crate::services::compositor::Monitor;
@@ -139,6 +139,8 @@ pub enum Action {
     AddWidget(Section, Widget),
     RemoveWidget(Section, Widget),
     MoveWidget(Section, Widget, i32),
+    /// Move a widget to the next section (Left → Center → Right → Left).
+    MoveWidgetAcross(Section, Widget),
     /// The body of a Layout row: press and drag it to reorder.
     DragWidget(Section, Widget),
     PowerProfile(usize),
@@ -373,7 +375,9 @@ impl SettingsWindow {
 
     /// Another sub-page of the current group (a heading tab).
     fn go_to_sub(&mut self, sub: usize) {
-        let n = crate::settings_groups::Group::from_index(self.category).subs().len();
+        let n = crate::settings_groups::Group::from_index(self.category)
+            .subs()
+            .len();
         let next = sub.min(n.saturating_sub(1));
         if next != self.sub {
             start_page_entrance(&mut self.page_t, config::motion_scale());
@@ -681,11 +685,7 @@ impl SettingsWindow {
     }
 
     fn drag_display_motion(&mut self, app: &AppState, x: f32, y: f32) {
-        if self
-            .display_drag
-            .as_ref()
-            .is_some_and(|d| d.gone(app))
-        {
+        if self.display_drag.as_ref().is_some_and(|d| d.gone(app)) {
             // The monitor unplugged mid-drag: the index may now be another.
             self.display_drag = None;
             self.surf.change = Change::Full;
@@ -790,6 +790,11 @@ impl SettingsWindow {
             Action::AddWidget(section, w) => settings::add_widget(section, w),
             Action::RemoveWidget(section, w) => settings::remove_widget(section, w),
             Action::MoveWidget(section, w, delta) => settings::move_widget(section, w, delta),
+            Action::MoveWidgetAcross(section, w) => {
+                let i = Section::ALL.iter().position(|k| *k == section).unwrap_or(0);
+                let to = Section::ALL[(i + 1) % Section::ALL.len()];
+                settings::move_widget_across(section, to, w);
+            }
             Action::DragWidget(_, _) => return,
             Action::LauncherSort(i) => {
                 let keys = ["name", "recent", "frequent"];
@@ -1090,8 +1095,12 @@ impl SettingsWindow {
         let mut widths = Vec::new();
         for p in subs {
             widths.push(
-                fonts.measure(Family::Sans, p.tab(), theme::TYPE_BODY_MEDIUM, theme::TRACK_LABEL)
-                    + theme::SPACE_MD * 2
+                fonts.measure(
+                    Family::Sans,
+                    p.tab(),
+                    theme::TYPE_BODY_MEDIUM,
+                    theme::TRACK_LABEL,
+                ) + theme::SPACE_MD * 2
                     + 4,
             );
         }
@@ -2356,7 +2365,7 @@ impl SettingsWindow {
                     items,
                     fonts,
                     w.label(),
-                    Rect::new(area.x + 20, area.y, area.w.saturating_sub(80), area.h),
+                    Rect::new(area.x + 20, area.y, area.w.saturating_sub(98), area.h),
                     theme::TYPE_BODY_SMALL,
                     theme::TRACK_BODY,
                     if held {
@@ -2370,10 +2379,12 @@ impl SettingsWindow {
                 // The row body starts the drag; the arrows and × are pushed
                 // after it so they still win the reverse hit search.
                 hits.push((area, action));
+                let to = Rect::new(area.right().saturating_sub(72), area.y + 4, 16, 16);
                 let up = Rect::new(area.right().saturating_sub(54), area.y + 4, 16, 16);
                 let down = Rect::new(area.right().saturating_sub(36), area.y + 4, 16, 16);
                 let del = Rect::new(area.right().saturating_sub(18), area.y + 4, 16, 16);
                 for (r, g, a, dim) in [
+                    (to, "→", Action::MoveWidgetAcross(*section, *w), false),
                     (
                         up,
                         glyph::CHEVRON_UP,
@@ -3051,8 +3062,6 @@ fn layout_target_at(y: f32, first: u32, len: usize) -> usize {
     let idx = ((y - centre) / WIDGET_ROW_STRIDE as f32).round();
     idx.clamp(0.0, (len - 1) as f32) as usize
 }
-
-
 
 fn search_results(query: &str) -> Vec<(&'static str, usize, usize)> {
     let mut out: Vec<(&'static str, usize, usize)> = crate::settings_groups::search(query)

@@ -119,50 +119,202 @@ pub struct Control {
 }
 
 pub const CONTROLS: &[Control] = &[
-    Control { label: "Palette", page: Page::Palette },
-    Control { label: "Theme", page: Page::Palette },
-    Control { label: "Chrome", page: Page::BarStyle },
-    Control { label: "Shape", page: Page::BarStyle },
-    Control { label: "Opacity", page: Page::BarStyle },
-    Control { label: "Rounding", page: Page::BarStyle },
-    Control { label: "Motion", page: Page::Motion },
-    Control { label: "Animations", page: Page::Motion },
-    Control { label: "Edge", page: Page::BarBehaviour },
-    Control { label: "Attach to screen edges", page: Page::BarBehaviour },
-    Control { label: "Auto-hide", page: Page::BarBehaviour },
-    Control { label: "Auto-hide delay", page: Page::BarBehaviour },
-    Control { label: "Float over windows", page: Page::BarBehaviour },
-    Control { label: "Widget layout", page: Page::Layout },
-    Control { label: "Widgets", page: Page::Layout },
-    Control { label: "Layout", page: Page::Layout },
-    Control { label: "Clock", page: Page::Clock },
-    Control { label: "24-hour clock", page: Page::Clock },
-    Control { label: "Bar shows", page: Page::Clock },
-    Control { label: "Short weekday", page: Page::Clock },
-    Control { label: "Week starts", page: Page::Clock },
-    Control { label: "Week numbers", page: Page::Clock },
-    Control { label: "Swedish holidays", page: Page::Clock },
-    Control { label: "Holiday name in footer", page: Page::Clock },
-    Control { label: "Launcher", page: Page::Launcher },
-    Control { label: "Result order", page: Page::Launcher },
-    Control { label: "Sort results", page: Page::Launcher },
-    Control { label: "File search", page: Page::Launcher },
-    Control { label: "Displays", page: Page::Displays },
-    Control { label: "Monitors", page: Page::Displays },
-    Control { label: "Arrange", page: Page::Displays },
-    Control { label: "Resolution", page: Page::Displays },
-    Control { label: "Scale", page: Page::Displays },
-    Control { label: "Refresh rate", page: Page::Displays },
-    Control { label: "Identify", page: Page::Displays },
-    Control { label: "System", page: Page::System },
-    Control { label: "Power profile", page: Page::System },
-    Control { label: "Battery", page: Page::System },
-    Control { label: "Settings file", page: Page::Files },
-    Control { label: "Backup", page: Page::Files },
-    Control { label: "Restore", page: Page::Files },
-    Control { label: "Reset", page: Page::Files },
-    Control { label: "Version", page: Page::About },
-    Control { label: "About", page: Page::About },
+    Control {
+        label: "Palette",
+        page: Page::Palette,
+    },
+    Control {
+        label: "Theme",
+        page: Page::Palette,
+    },
+    Control {
+        label: "Chrome",
+        page: Page::BarStyle,
+    },
+    Control {
+        label: "Shape",
+        page: Page::BarStyle,
+    },
+    Control {
+        label: "Opacity",
+        page: Page::BarStyle,
+    },
+    Control {
+        label: "Rounding",
+        page: Page::BarStyle,
+    },
+    Control {
+        label: "Motion",
+        page: Page::Motion,
+    },
+    Control {
+        label: "Animations",
+        page: Page::Motion,
+    },
+    Control {
+        label: "Edge",
+        page: Page::BarBehaviour,
+    },
+    Control {
+        label: "Attach to screen edges",
+        page: Page::BarBehaviour,
+    },
+    Control {
+        label: "Auto-hide",
+        page: Page::BarBehaviour,
+    },
+    Control {
+        label: "Auto-hide delay",
+        page: Page::BarBehaviour,
+    },
+    Control {
+        label: "Float over windows",
+        page: Page::BarBehaviour,
+    },
+    Control {
+        label: "Widget layout",
+        page: Page::Layout,
+    },
+    Control {
+        label: "Widgets",
+        page: Page::Layout,
+    },
+    Control {
+        label: "Layout",
+        page: Page::Layout,
+    },
+    Control {
+        label: "Clock",
+        page: Page::Clock,
+    },
+    Control {
+        label: "24-hour clock",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Bar shows",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Short weekday",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Week starts",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Monday",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Sunday",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Week numbers",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Swedish holidays",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Holiday name in footer",
+        page: Page::Clock,
+    },
+    Control {
+        label: "Launcher",
+        page: Page::Launcher,
+    },
+    Control {
+        label: "Result order",
+        page: Page::Launcher,
+    },
+    Control {
+        label: "Sort results",
+        page: Page::Launcher,
+    },
+    Control {
+        label: "File search",
+        page: Page::Launcher,
+    },
+    Control {
+        label: "Displays",
+        page: Page::Displays,
+    },
+    Control {
+        label: "Monitors",
+        page: Page::Displays,
+    },
+    Control {
+        label: "Arrange",
+        page: Page::Displays,
+    },
+    Control {
+        label: "Resolution",
+        page: Page::Displays,
+    },
+    Control {
+        label: "Scale",
+        page: Page::Displays,
+    },
+    Control {
+        label: "Refresh rate",
+        page: Page::Displays,
+    },
+    Control {
+        label: "Identify",
+        page: Page::Displays,
+    },
+    Control {
+        label: "System",
+        page: Page::System,
+    },
+    Control {
+        label: "Power profile",
+        page: Page::System,
+    },
+    Control {
+        label: "Battery",
+        page: Page::System,
+    },
+    Control {
+        label: "Power saver",
+        page: Page::System,
+    },
+    Control {
+        label: "Balanced",
+        page: Page::System,
+    },
+    Control {
+        label: "Performance",
+        page: Page::System,
+    },
+    Control {
+        label: "Settings file",
+        page: Page::Files,
+    },
+    Control {
+        label: "Backup",
+        page: Page::Files,
+    },
+    Control {
+        label: "Restore",
+        page: Page::Files,
+    },
+    Control {
+        label: "Reset",
+        page: Page::Files,
+    },
+    Control {
+        label: "Version",
+        page: Page::About,
+    },
+    Control {
+        label: "About",
+        page: Page::About,
+    },
 ];
 
 /// Controls whose label contains `query` (case-insensitive), best first.
