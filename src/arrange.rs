@@ -600,6 +600,37 @@ mod snap_tests {
     }
 
     #[test]
+    pub fn a_stranded_monitor_slides_back_against_the_drop() {
+        let sizes = [
+            (0, (1000.0, 1000.0)),
+            (1, (1000.0, 1000.0)),
+            (2, (1000.0, 1000.0)),
+        ];
+        // 0 and 1 side by side; 2 was dropped well clear of them.
+        let layout = [(0, (0, 0)), (1, (1000, 0)), (2, (2600, 0))];
+        assert_eq!(pieces(&sizes, &layout).len(), 2);
+        let out = close_gaps(&sizes, &layout, 1);
+        assert_eq!(pieces(&sizes, &out).len(), 1);
+        assert_eq!(out.iter().find(|(i, _)| *i == 2).unwrap().1, (2000, 0));
+        assert_eq!(out.iter().find(|(i, _)| *i == 1).unwrap().1, (1000, 0));
+    }
+
+    #[test]
+    pub fn a_diagonal_stray_shares_a_border_not_a_corner() {
+        let sizes = [(0, (1000.0, 1000.0)), (1, (1000.0, 1000.0))];
+        let layout = [(0, (0, 0)), (1, (1500, 1500))];
+        let out = close_gaps(&sizes, &layout, 0);
+        assert_eq!(pieces(&sizes, &out).len(), 1);
+    }
+
+    #[test]
+    pub fn a_connected_layout_is_left_alone() {
+        let sizes = [(0, (1000.0, 1000.0)), (1, (1000.0, 1000.0))];
+        let layout = [(0, (0, 0)), (1, (1000, 400))];
+        assert_eq!(close_gaps(&sizes, &layout, 0), layout.to_vec());
+    }
+
+    #[test]
     pub fn moves_into_free_space_take_one_step() {
         let sizes = [(0, (1000.0, 1000.0)), (1, (1000.0, 1000.0))];
         let cur = [(0, (0, 0)), (1, (2000, 0))];
@@ -738,10 +769,10 @@ impl DisplayDrag {
         moving
     }
 
-    /// Drop: resolve overlaps, apply the moves in an order that never
-    /// overlaps, and schedule the monitors.lua rewrite. Returns the notice
-    /// to show, or `None` when nothing moved.
-    pub fn finish(self, app: &AppState) -> Option<String> {
+    /// Drop: resolve overlaps, close any gap the drop opened, apply the moves
+    /// in an order that never overlaps, and schedule the monitors.lua rewrite.
+    /// Returns what happened, or `None` when nothing moved.
+    pub fn finish(self, app: &AppState) -> Option<Dropped> {
         let d = self;
         if d.gone(app) {
             return None;
@@ -767,15 +798,19 @@ impl DisplayDrag {
         // A cramped layout can defeat the make-room pass; never commit an
         // arrangement with overlapping monitors — fall back to moving only
         // the dropped one clear.
-        let mut proposed = enabled_positions(app);
-        for (i, p) in &pushed {
-            if let Some(e) = proposed.iter_mut().find(|(ci, _)| ci == i) {
-                e.1 = *p;
+        let layout = |pos: (i32, i32), pushed: &[(usize, (i32, i32))]| {
+            let mut proposed = enabled_positions(app);
+            for (i, p) in pushed {
+                if let Some(e) = proposed.iter_mut().find(|(ci, _)| ci == i) {
+                    e.1 = *p;
+                }
             }
-        }
-        if let Some(e) = proposed.iter_mut().find(|(ci, _)| *ci == d.idx) {
-            e.1 = pos;
-        }
+            if let Some(e) = proposed.iter_mut().find(|(ci, _)| *ci == d.idx) {
+                e.1 = pos;
+            }
+            proposed
+        };
+        let mut proposed = layout(pos, &pushed);
         let overlaps = proposed.iter().enumerate().any(|(a, (i, p))| {
             proposed[a + 1..].iter().any(|(j, q)| {
                 rects_overlap(monitor_rect_at(app, *i, *p), monitor_rect_at(app, *j, *q))
@@ -784,16 +819,40 @@ impl DisplayDrag {
         if overlaps {
             pos = resolve_overlap(app, d.idx, d.pos.0, d.pos.1, w, h);
             pushed.clear();
+            proposed = layout(pos, &pushed);
         }
 
         if pos == d.start_pos && pushed.is_empty() {
             return None;
         }
 
-        let mut moved = pushed.clone();
-        if pos != d.start_pos {
-            moved.push((d.idx, pos));
+        // A drop must not strand a monitor: if the layout was one connected
+        // piece before and is not now, slide the stranded pieces back against
+        // the dropped monitor's piece (no stray gaps for the pointer to fall
+        // into).
+        let sizes: Vec<(usize, (f32, f32))> = app
+            .model
+            .comp
+            .monitors
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.disabled)
+            .map(|(i, m)| (i, logical_size(m)))
+            .collect();
+        if pieces(&sizes, &d.base).len() == 1 && pieces(&sizes, &proposed).len() > 1 {
+            proposed = close_gaps(&sizes, &proposed, d.idx);
         }
+
+        let current = enabled_positions(app);
+        let moved: Vec<(usize, (i32, i32))> = proposed
+            .iter()
+            .filter(|(i, p)| current.iter().any(|(ci, cp)| ci == i && cp != p))
+            .copied()
+            .collect();
+        let final_pos = proposed
+            .iter()
+            .find(|(i, _)| *i == d.idx)
+            .map_or(pos, |(_, p)| *p);
         // Apply the moves in an order where every destination is already
         // free. Swapping displays briefly overlap, which makes Hyprland warn
         // that the layout is broken long after it is valid, so a cycle parks
@@ -804,17 +863,173 @@ impl DisplayDrag {
             }
         }
         persist_displays();
-        Some(if pushed.is_empty() {
-            format!("{} moved to {}x{}.", m.name, pos.0, pos.1)
-        } else {
-            format!(
-                "{} moved to {}x{}; {} display{} made room.",
-                m.name,
-                pos.0,
-                pos.1,
-                pushed.len(),
-                if pushed.len() == 1 { "" } else { "s" }
-            )
+        let others = moved.iter().filter(|(i, _)| *i != d.idx).count();
+        Some(Dropped {
+            notice: if others == 0 {
+                format!("{} moved to {}x{}.", m.name, final_pos.0, final_pos.1)
+            } else {
+                format!(
+                    "{} moved to {}x{}; {} display{} made room.",
+                    m.name,
+                    final_pos.0,
+                    final_pos.1,
+                    others,
+                    if others == 1 { "" } else { "s" }
+                )
+            },
+            moved,
         })
     }
+}
+
+/// What a drop did: the line to show and every monitor's committed position.
+pub struct Dropped {
+    pub notice: String,
+    pub moved: Vec<(usize, (i32, i32))>,
+}
+
+fn touching(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    let x_over = a.0 < b.0 + b.2 - 0.5 && b.0 < a.0 + a.2 - 0.5;
+    let y_over = a.1 < b.1 + b.3 - 0.5 && b.1 < a.1 + a.3 - 0.5;
+    let x_edge = (a.0 + a.2 - b.0).abs() <= 0.5 || (b.0 + b.2 - a.0).abs() <= 0.5;
+    let y_edge = (a.1 + a.3 - b.1).abs() <= 0.5 || (b.1 + b.3 - a.1).abs() <= 0.5;
+    (x_edge && y_over) || (y_edge && x_over)
+}
+
+/// The layout's connected pieces: monitors whose edges share a stretch of
+/// border are one piece. Each piece lists indices into `pos`.
+pub fn pieces(sizes: &[(usize, (f32, f32))], pos: &[(usize, (i32, i32))]) -> Vec<Vec<usize>> {
+    let size = |i: usize| {
+        sizes
+            .iter()
+            .find(|(si, _)| *si == i)
+            .map(|(_, s)| *s)
+            .unwrap_or((1.0, 1.0))
+    };
+    let rect = |k: usize| {
+        let (i, p) = pos[k];
+        let (w, h) = size(i);
+        (p.0 as f32, p.1 as f32, w, h)
+    };
+    let mut seen = vec![false; pos.len()];
+    let mut out = Vec::new();
+    for start in 0..pos.len() {
+        if seen[start] {
+            continue;
+        }
+        let mut piece = vec![start];
+        seen[start] = true;
+        let mut at = 0;
+        while at < piece.len() {
+            let a = piece[at];
+            at += 1;
+            for b in 0..pos.len() {
+                if !seen[b] && touching(rect(a), rect(b)) {
+                    seen[b] = true;
+                    piece.push(b);
+                }
+            }
+        }
+        out.push(piece);
+    }
+    out
+}
+
+/// Slide every piece that is not the `anchor`'s against it, along the axis
+/// that closes the gap, so the layout is one piece again. A piece that cannot
+/// move without overlapping something stays where it is.
+pub fn close_gaps(
+    sizes: &[(usize, (f32, f32))],
+    pos: &[(usize, (i32, i32))],
+    anchor: usize,
+) -> Vec<(usize, (i32, i32))> {
+    let size = |i: usize| {
+        sizes
+            .iter()
+            .find(|(si, _)| *si == i)
+            .map(|(_, s)| *s)
+            .unwrap_or((1.0, 1.0))
+    };
+    let rect = |i: usize, p: (i32, i32)| {
+        let (w, h) = size(i);
+        (p.0 as f32, p.1 as f32, w, h)
+    };
+    let mut cur = pos.to_vec();
+    for _ in 0..8 {
+        let ps = pieces(sizes, &cur);
+        if ps.len() < 2 {
+            break;
+        }
+        let Some(main) = ps.iter().position(|p| p.iter().any(|&k| cur[k].0 == anchor)) else {
+            break;
+        };
+        let mut progressed = false;
+        for (pi, piece) in ps.iter().enumerate() {
+            if pi == main {
+                continue;
+            }
+            // The closest pair across the two pieces.
+            let mut best: Option<(f32, usize, usize)> = None;
+            for &a in piece {
+                for &b in &ps[main] {
+                    let (ra, rb) = (rect(cur[a].0, cur[a].1), rect(cur[b].0, cur[b].1));
+                    let gx = (ra.0 - (rb.0 + rb.2)).max(rb.0 - (ra.0 + ra.2)).max(0.0);
+                    let gy = (ra.1 - (rb.1 + rb.3)).max(rb.1 - (ra.1 + ra.3)).max(0.0);
+                    let d = gx + gy;
+                    if best.is_none_or(|(bd, _, _)| d < bd) {
+                        best = Some((d, a, b));
+                    }
+                }
+            }
+            let Some((_, a, b)) = best else { continue };
+            let (ra, rb) = (rect(cur[a].0, cur[a].1), rect(cur[b].0, cur[b].1));
+            let dx = if ra.0 >= rb.0 + rb.2 {
+                -(ra.0 - (rb.0 + rb.2))
+            } else if rb.0 >= ra.0 + ra.2 {
+                rb.0 - (ra.0 + ra.2)
+            } else {
+                0.0
+            }
+            .round() as i32;
+            let dy = if ra.1 >= rb.1 + rb.3 {
+                -(ra.1 - (rb.1 + rb.3))
+            } else if rb.1 >= ra.1 + ra.3 {
+                rb.1 - (ra.1 + ra.3)
+            } else {
+                0.0
+            }
+            .round() as i32;
+            // Close the horizontal gap first; a diagonal also lines the
+            // tops up so the two share a border, not just a corner.
+            let align = (rb.1 - ra.1).round() as i32;
+            let candidates: Vec<(i32, i32)> = if dx != 0 && dy != 0 {
+                vec![(dx, align), (dx, dy), (0, dy)]
+            } else {
+                vec![(dx, dy)]
+            };
+            for (tx, ty) in candidates {
+                let mut next = cur.clone();
+                for &k in piece {
+                    next[k].1 = (next[k].1 .0 + tx, next[k].1 .1 + ty);
+                }
+                let clash = next.iter().enumerate().any(|(i, (si, sp))| {
+                    next[i + 1..].iter().any(|(sj, sq)| {
+                        rects_overlap(rect(*si, *sp), rect(*sj, *sq))
+                    })
+                });
+                if !clash {
+                    cur = next;
+                    progressed = true;
+                    break;
+                }
+            }
+            if progressed {
+                break; // re-evaluate the pieces from the new layout
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    cur
 }
