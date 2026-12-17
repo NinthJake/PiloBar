@@ -673,6 +673,16 @@ impl SettingsWindow {
     }
 
     fn drag_display_motion(&mut self, app: &AppState, x: f32, y: f32) {
+        if self
+            .display_drag
+            .as_ref()
+            .is_some_and(|d| d.idx >= app.model.comp.monitors.len())
+        {
+            // The monitor unplugged mid-drag: the index may now be another.
+            self.display_drag = None;
+            self.surf.change = Change::Full;
+            return;
+        }
         if let Some(d) = self.display_drag.as_mut() {
             d.motion(app, x, y);
             self.surf.change = Change::Full;
