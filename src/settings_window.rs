@@ -3,7 +3,6 @@
 //! store; every change is applied to the bar/panels immediately.
 
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_shm::WlShm;
@@ -16,6 +15,7 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use crate::app::surface::Surf;
 use crate::app::AppState;
 use crate::app::Change;
+use crate::arrange::*;
 use crate::config::{self, glyph, Widget};
 use crate::model::Target;
 use crate::services::compositor::Monitor;
@@ -140,6 +140,8 @@ pub enum Action {
     AddWidget(Section, Widget),
     RemoveWidget(Section, Widget),
     MoveWidget(Section, Widget, i32),
+    /// Move a widget to the next section (Left → Center → Right → Left).
+    MoveWidgetAcross(Section, Widget),
     /// The body of a Layout row: press and drag it to reorder.
     DragWidget(Section, Widget),
     PowerProfile(usize),
@@ -157,7 +159,10 @@ pub enum Action {
     ResetConfirm,
     ResetCancel,
     SearchFocus,
-    GoTo(usize),
+    /// Go to a group's sub-page (from search).
+    GoTo(usize, usize),
+    /// Another sub-page of the current group (a heading tab).
+    SubPage(usize),
     /// A dialog surface: swallows the click so it does not reach the scrim.
     None,
     /// A click on a dialog's scrim: dismisses it.
@@ -165,18 +170,7 @@ pub enum Action {
     Close,
 }
 
-const CATEGORIES: [(&str, &str); 10] = [
-    ("Bar", glyph::LAYOUT),
-    ("Theming", glyph::THEME),
-    ("Clock / Calendar", glyph::CALENDAR),
-    ("Motion", glyph::BOLT),
-    ("Layout", glyph::APPS),
-    ("Launcher", glyph::SEARCH),
-    ("System", glyph::BOLT),
-    ("Displays", glyph::MONITOR),
-    ("Advanced", glyph::SETTINGS),
-    ("About", glyph::SETTINGS),
-];
+pub const CATEGORIES: [(&str, &str); 7] = crate::settings_groups::GROUPS;
 
 pub struct SettingsWindow {
     pub surf: Surf,
@@ -186,6 +180,8 @@ pub struct SettingsWindow {
     pub pending: Option<(u32, u32)>,
     pub size: (u32, u32),
     pub category: usize,
+    /// The sub-page of the group (`Group::subs()` index).
+    pub sub: usize,
     pub power_profile: String,
     pub power_performance: bool,
     pub confirm_reset: bool,
@@ -208,75 +204,6 @@ pub struct SettingsWindow {
     states: StateLayers<Action>,
     /// Navigation entrance for the selected page (retargeted on changes).
     page_t: Tween,
-}
-
-#[derive(Clone, Copy)]
-struct CanvasMap {
-    area: Rect,
-    ox: f32,
-    oy: f32,
-    scale: f32,
-}
-
-impl CanvasMap {
-    fn rect(self, x: f32, y: f32, w: f32, h: f32) -> Rect {
-        let x0 = self.ox + x * self.scale;
-        let y0 = self.oy + y * self.scale;
-        let x1 = self.ox + (x + w) * self.scale;
-        let y1 = self.oy + (y + h) * self.scale;
-        Rect::new(
-            x0.round() as u32,
-            y0.round() as u32,
-            (x1 - x0).round().max(1.0) as u32,
-            (y1 - y0).round().max(1.0) as u32,
-        )
-    }
-}
-
-struct DisplayDrag {
-    idx: usize,
-    start_pointer: (f32, f32),
-    start_pos: (i32, i32),
-    pos: (i32, i32),
-    /// The canvas transform when the drag began; the pointer keeps mapping
-    /// through this even if the view zooms out to show monitors making room.
-    map: CanvasMap,
-    /// Every enabled monitor's position at the start, used to restore them
-    /// after a held monitor moves away.
-    base: Vec<(usize, (i32, i32))>,
-    /// The positions actually drawn, eased toward the current targets.
-    shown: Vec<(usize, (f32, f32))>,
-    /// When and where the pointer started resting on another display.
-    held: Option<(Instant, (i32, i32))>,
-    /// Positions that make room for this monitor; empty when nothing is held.
-    push: Vec<(usize, (i32, i32))>,
-    anim_at: Instant,
-}
-
-impl DisplayDrag {
-    fn target(&self, i: usize) -> (i32, i32) {
-        if i == self.idx {
-            return self.pos;
-        }
-        if let Some((_, p)) = self.push.iter().find(|(oi, _)| *oi == i) {
-            return *p;
-        }
-        if let Some((_, p)) = self.base.iter().find(|(oi, _)| *oi == i) {
-            return *p;
-        }
-        (0, 0)
-    }
-
-    fn shown_position(&self, i: usize) -> (f32, f32) {
-        if i == self.idx {
-            return (self.pos.0 as f32, self.pos.1 as f32);
-        }
-        self.shown
-            .iter()
-            .find(|(si, _)| *si == i)
-            .map(|(_, p)| *p)
-            .unwrap_or((0.0, 0.0))
-    }
 }
 
 /// A widget row held by the pointer on the Layout page. The drag only starts
@@ -315,6 +242,7 @@ impl SettingsWindow {
             pending: None,
             size: (960, 660),
             category: 0,
+            sub: 0,
             power_profile: String::new(),
             power_performance: false,
             confirm_reset: false,
@@ -373,8 +301,10 @@ impl SettingsWindow {
 
     /// Show the window on a page, selected before the first layout so the
     /// drawer is already aligned to it (the dashboard's brightness action).
-    pub fn show_page(&mut self, page: usize) {
-        self.category = page.min(CATEGORIES.len() - 1);
+    pub fn show_page(&mut self, page: crate::settings_groups::Page) {
+        let (g, i) = page.locate();
+        self.category = g.index();
+        self.sub = i;
         self.show();
     }
 
@@ -440,7 +370,20 @@ impl SettingsWindow {
             start_page_entrance(&mut self.page_t, config::motion_scale());
         }
         self.category = next;
+        self.sub = 0;
         self.ensure_nav_visible(next);
+    }
+
+    /// Another sub-page of the current group (a heading tab).
+    fn go_to_sub(&mut self, sub: usize) {
+        let n = crate::settings_groups::Group::from_index(self.category)
+            .subs()
+            .len();
+        let next = sub.min(n.saturating_sub(1));
+        if next != self.sub {
+            start_page_entrance(&mut self.page_t, config::motion_scale());
+        }
+        self.sub = next;
     }
 
     /// Rows of the page drawer that fit at the current height.
@@ -715,8 +658,8 @@ impl SettingsWindow {
                     self.search_focus = false;
                 }
                 Key::Enter => {
-                    if let Some((_, cat)) = search_results(&self.search).first().copied() {
-                        self.activate(app, Action::GoTo(cat));
+                    if let Some((_, cat, sub)) = search_results(&self.search).first().copied() {
+                        self.activate(app, Action::GoTo(cat, sub));
                         return;
                     }
                 }
@@ -734,215 +677,45 @@ impl SettingsWindow {
     }
 
     fn start_display_drag(&mut self, app: &AppState, i: usize, x: f32, y: f32) {
-        let Some(m) = app.model.comp.monitors.get(i) else {
-            return;
-        };
-        if m.disabled {
-            return;
-        }
         let right = self.size.0.saturating_sub(24);
         let Some(map) = canvas_map(app, SIDEBAR + 24, right) else {
             return;
         };
-        let base = enabled_positions(app);
-        let shown = base
-            .iter()
-            .map(|(i, (x, y))| (*i, (*x as f32, *y as f32)))
-            .collect();
-        self.display_drag = Some(DisplayDrag {
-            idx: i,
-            start_pointer: (x, y),
-            start_pos: (m.x, m.y),
-            pos: (m.x, m.y),
-            map,
-            base,
-            shown,
-            held: None,
-            push: Vec::new(),
-            anim_at: Instant::now(),
-        });
+        self.display_drag = DisplayDrag::start(app, i, x, y, map);
         self.surf.change = Change::Full;
     }
 
     fn drag_display_motion(&mut self, app: &AppState, x: f32, y: f32) {
-        let Some(mut d) = self.display_drag.take() else {
+        if self.display_drag.as_ref().is_some_and(|d| d.gone(app)) {
+            // The monitor unplugged mid-drag: the index may now be another.
+            self.display_drag = None;
+            self.surf.change = Change::Full;
             return;
-        };
-        let Some(m) = app.model.comp.monitors.get(d.idx) else {
-            return;
-        };
-        let w = (m.w as f32 / m.scale.max(0.1)).max(1.0);
-        let h = (m.h as f32 / m.scale.max(0.1)).max(1.0);
-        let raw_x = d.start_pos.0 as f32 + (x - d.start_pointer.0) / d.map.scale;
-        let raw_y = d.start_pos.1 as f32 + (y - d.start_pointer.1) / d.map.scale;
-        let threshold = 11.0 / d.map.scale;
-        // Snap to edges and centres, but never push away mid-drag: the held
-        // monitor is allowed to pass over the others.
-        let (sx, sy) = magnetic(app, d.idx, raw_x, raw_y, w, h, threshold);
-        d.pos = (sx, sy);
-
-        let held_rect = monitor_rect_at(app, d.idx, d.pos);
-        let overlaps_base = d
-            .base
-            .iter()
-            .any(|(i, p)| *i != d.idx && rects_overlap(monitor_rect_at(app, *i, *p), held_rect));
-
-        if !d.push.is_empty() {
-            if overlaps_base {
-                // The gap follows the monitor while it is being held there.
-                d.push = make_room(app, d.idx, d.pos, &d.base);
-            } else {
-                // Dragged back out: let the others return to where they were.
-                d.push.clear();
-                d.held = None;
-            }
-        } else if overlaps_base {
-            let resting = d
-                .held
-                .is_some_and(|(_, at)| (at.0 - d.pos.0).abs().max((at.1 - d.pos.1).abs()) <= 8);
-            if !resting {
-                d.held = Some((Instant::now(), d.pos));
-            }
-        } else {
-            d.held = None;
         }
-
-        self.display_drag = Some(d);
-        self.surf.change = Change::Full;
+        if let Some(d) = self.display_drag.as_mut() {
+            d.motion(app, x, y);
+            self.surf.change = Change::Full;
+        }
     }
 
     /// Ease displayed positions toward their targets and start making room
     /// once the held monitor has been resting over the layout for a second.
     fn animate_canvas(&mut self, app: &AppState) {
-        let Some(mut d) = self.display_drag.take() else {
-            return;
-        };
-        let now = Instant::now();
-        if d.push.is_empty() {
-            if let Some((since, at)) = d.held {
-                if at == d.pos && now.saturating_duration_since(since) >= Duration::from_secs(1) {
-                    d.push = make_room(app, d.idx, d.pos, &d.base);
-                    d.anim_at = now;
-                }
+        if let Some(d) = self.display_drag.as_mut() {
+            if d.animate(app) {
+                self.surf.change = Change::Full;
             }
         }
-        let dt = now
-            .saturating_duration_since(d.anim_at)
-            .as_secs_f32()
-            .clamp(0.0, 0.05);
-        d.anim_at = now;
-        let k = 1.0 - (-dt * 22.0).exp();
-        let targets: Vec<(f32, f32)> = d
-            .shown
-            .iter()
-            .map(|(i, _)| {
-                let t = d.target(*i);
-                (t.0 as f32, t.1 as f32)
-            })
-            .collect();
-        let mut moving = false;
-        for ((_, p), t) in d.shown.iter_mut().zip(targets) {
-            let dx = t.0 - p.0;
-            let dy = t.1 - p.1;
-            if dx.abs() > 0.35 || dy.abs() > 0.35 {
-                p.0 += dx * k;
-                p.1 += dy * k;
-                if (t.0 - p.0).abs() <= 0.35 {
-                    p.0 = t.0;
-                }
-                if (t.1 - p.1).abs() <= 0.35 {
-                    p.1 = t.1;
-                }
-                moving = true;
-            } else {
-                p.0 = t.0;
-                p.1 = t.1;
-            }
-        }
-        if moving {
-            self.surf.change = Change::Full;
-        }
-        self.display_drag = Some(d);
     }
 
     fn finish_display_drag(&mut self, app: &mut AppState) {
         let Some(d) = self.display_drag.take() else {
             return;
         };
-        let Some(m) = app.model.comp.monitors.get(d.idx).cloned() else {
-            return;
-        };
-        let (w, h) = logical_size(&m);
-
-        // Mid-drag there is no push; snapping the dropped monitor clear is
-        // what guarantees the layout cannot keep an overlap.
-        let mut pos = if d.push.is_empty() {
-            resolve_overlap(app, d.idx, d.pos.0, d.pos.1, w, h)
-        } else {
-            d.pos
-        };
-
-        let mut pushed: Vec<(usize, (i32, i32))> = d
-            .push
-            .iter()
-            .filter(|(i, p)| *i != d.idx && d.base.iter().any(|(bi, bp)| bi == i && bp != p))
-            .map(|(i, p)| (*i, *p))
-            .collect();
-
-        // A cramped layout can defeat the make-room pass; never commit an
-        // arrangement with overlapping monitors — fall back to moving only
-        // the dropped one clear.
-        let mut proposed = enabled_positions(app);
-        for (i, p) in &pushed {
-            if let Some(e) = proposed.iter_mut().find(|(ci, _)| ci == i) {
-                e.1 = *p;
-            }
+        if let Some(done) = d.finish(app) {
+            self.notice = done.notice.clone();
+            app.commit_dropped(&done);
         }
-        if let Some(e) = proposed.iter_mut().find(|(ci, _)| *ci == d.idx) {
-            e.1 = pos;
-        }
-        let overlaps = proposed.iter().enumerate().any(|(a, (i, p))| {
-            proposed[a + 1..].iter().any(|(j, q)| {
-                rects_overlap(monitor_rect_at(app, *i, *p), monitor_rect_at(app, *j, *q))
-            })
-        });
-        if overlaps {
-            pos = resolve_overlap(app, d.idx, d.pos.0, d.pos.1, w, h);
-            pushed.clear();
-        }
-
-        if pos == d.start_pos && pushed.is_empty() {
-            self.surf.change = Change::Full;
-            return;
-        }
-
-        let mut moved = pushed.clone();
-        if pos != d.start_pos {
-            moved.push((d.idx, pos));
-        }
-        // Apply the moves in an order where every destination is already
-        // free. Swapping displays briefly overlap, which makes Hyprland warn
-        // that the layout is broken long after it is valid, so a cycle parks
-        // one display off to the side for the two calls it takes.
-        for (i, p) in move_sequence(app, &moved) {
-            if let Some(om) = app.model.comp.monitors.get(i) {
-                run_monitor(om, &mode_of(om), p, om.scale);
-            }
-        }
-        self.notice = if pushed.is_empty() {
-            format!("{} moved to {}x{}.", m.name, pos.0, pos.1)
-        } else {
-            format!(
-                "{} moved to {}x{}; {} display{} made room.",
-                m.name,
-                pos.0,
-                pos.1,
-                pushed.len(),
-                if pushed.len() == 1 { "" } else { "s" }
-            )
-        };
-        persist_displays();
-        app.dirty_all();
         self.surf.change = Change::Full;
     }
 
@@ -958,7 +731,7 @@ impl SettingsWindow {
     }
 
     fn activate(&mut self, app: &mut AppState, action: Action) {
-        if !matches!(action, Action::SearchFocus | Action::GoTo(_)) {
+        if !matches!(action, Action::SearchFocus | Action::GoTo(..)) {
             self.search_focus = false;
         }
         let old_edge = settings::edge();
@@ -1018,6 +791,11 @@ impl SettingsWindow {
             Action::AddWidget(section, w) => settings::add_widget(section, w),
             Action::RemoveWidget(section, w) => settings::remove_widget(section, w),
             Action::MoveWidget(section, w, delta) => settings::move_widget(section, w, delta),
+            Action::MoveWidgetAcross(section, w) => {
+                let i = Section::ALL.iter().position(|k| *k == section).unwrap_or(0);
+                let to = Section::ALL[(i + 1) % Section::ALL.len()];
+                settings::move_widget_across(section, to, w);
+            }
             Action::DragWidget(_, _) => return,
             Action::LauncherSort(i) => {
                 let keys = ["name", "recent", "frequent"];
@@ -1095,7 +873,9 @@ impl SettingsWindow {
                 return;
             }
             Action::ResetPrompt => {
-                self.go_to_page(8);
+                let (g, i) = crate::settings_groups::Page::Files.locate();
+                self.go_to_page(g.index());
+                self.go_to_sub(i);
                 self.confirm_reset = true;
                 self.surf.change = Change::Full;
                 return;
@@ -1121,8 +901,14 @@ impl SettingsWindow {
                 self.surf.change = Change::Full;
                 return;
             }
-            Action::GoTo(i) => {
+            Action::SubPage(i) => {
+                self.go_to_sub(i);
+                self.surf.change = Change::Full;
+                return;
+            }
+            Action::GoTo(i, sub) => {
                 self.go_to_page(i);
+                self.go_to_sub(sub);
                 self.search.clear();
                 self.search_focus = false;
                 self.surf.change = Change::Full;
@@ -1260,17 +1046,21 @@ impl SettingsWindow {
             HAlign::Left,
         );
 
-        match self.category {
-            0 => self.page_bar(app, &mut items, &mut hits, x, right),
-            1 => self.page_theming(app, &mut items, &mut hits, x, right),
-            2 => self.page_clock(app, &mut items, &mut hits, x, right),
-            3 => self.page_motion(app, &mut items, &mut hits, x, right),
-            4 => self.page_layout(app, &mut items, &mut hits, x, right),
-            5 => self.page_launcher(app, &mut items, &mut hits, x, right),
-            6 => self.page_system(app, &mut items, &mut hits, x, right),
-            7 => self.page_displays(app, &mut items, &mut hits, x, right),
-            8 => self.page_advanced(app, &mut items, &mut hits, x, right),
-            _ => self.page_about(app, &mut items, &mut hits, x, right),
+        self.sub_tabs(app, &mut items, &mut hits, right);
+        use crate::settings_groups::{Group, Page};
+        let subs = Group::from_index(self.category).subs();
+        match subs[self.sub.min(subs.len() - 1)] {
+            Page::BarStyle => self.page_bar_style(app, &mut items, &mut hits, x, right),
+            Page::BarBehaviour => self.page_bar_behaviour(app, &mut items, &mut hits, x, right),
+            Page::Palette => self.page_theming(app, &mut items, &mut hits, x, right),
+            Page::Clock => self.page_clock(app, &mut items, &mut hits, x, right),
+            Page::Motion => self.page_motion(app, &mut items, &mut hits, x, right),
+            Page::Layout => self.page_layout(app, &mut items, &mut hits, x, right),
+            Page::Launcher => self.page_launcher(app, &mut items, &mut hits, x, right),
+            Page::System => self.page_system(app, &mut items, &mut hits, x, right),
+            Page::Displays => self.page_displays(app, &mut items, &mut hits, x, right),
+            Page::Files => self.page_advanced(app, &mut items, &mut hits, x, right),
+            Page::About => self.page_about(app, &mut items, &mut hits, x, right),
         }
         let pt = self.page_t.value().clamp(0.0, 1.0);
         if pt < 1.0 {
@@ -1289,6 +1079,48 @@ impl SettingsWindow {
             self.reset_dialog(app, &mut items, &mut hits);
         }
         (items, hits)
+    }
+
+    /// The group's sub-page tabs, right-aligned on the heading row.
+    fn sub_tabs(
+        &self,
+        app: &AppState,
+        items: &mut Vec<scene::Item>,
+        hits: &mut Vec<(Rect, Action)>,
+        right: u32,
+    ) {
+        let subs = crate::settings_groups::Group::from_index(self.category).subs();
+        if subs.len() < 2 {
+            return;
+        }
+        let fonts = &app.fonts;
+        let mut widths = Vec::new();
+        for p in subs {
+            widths.push(
+                fonts.measure(
+                    Family::Sans,
+                    p.tab(),
+                    theme::TYPE_BODY_MEDIUM,
+                    theme::TRACK_LABEL,
+                ) + theme::SPACE_MD * 2
+                    + 4,
+            );
+        }
+        let total: u32 = widths.iter().sum::<u32>() + theme::SPACE_SM * (subs.len() as u32 - 1);
+        let mut cx = right.saturating_sub(total);
+        for (i, p) in subs.iter().enumerate() {
+            let action = Action::SubPage(i);
+            let node = components::chip_feedback(
+                p.tab(),
+                self.sub == i,
+                Target::Settings,
+                self.feedback(&action),
+            );
+            let area = Rect::new(cx, 12, widths[i], 32);
+            items.extend(scene::layout(&node, area, fonts));
+            hits.push((area, action));
+            cx += widths[i] + theme::SPACE_SM;
+        }
     }
 
     /// The page list: 56 px M3 drawer items with a full-shape secondary
@@ -1387,9 +1219,9 @@ impl SettingsWindow {
                 HAlign::Left,
             );
         }
-        for (slot, (label, cat)) in results.iter().take(fits).enumerate() {
+        for (slot, (label, cat, sub)) in results.iter().take(fits).enumerate() {
             let area = Rect::new(8, NAV_TOP + slot as u32 * 52, SIDEBAR - 16, 52);
-            let action = Action::GoTo(*cat);
+            let action = Action::GoTo(*cat, *sub);
             let f = self.feedback(&action);
             let lead: Node = TextNode::new(CATEGORIES[*cat].1)
                 .size(config::FONT_SIZE)
@@ -1851,35 +1683,8 @@ impl SettingsWindow {
     ) {
         let fonts = &app.fonts;
         let tk = theme::t();
-        let st = settings::with(|s| s.clone());
+        let _st = settings::with(|s| s.clone());
         let mut y = PAGE_TOP;
-        let g = self.group(
-            items,
-            fonts,
-            x,
-            right,
-            y,
-            "Motion",
-            "The same choice as the Motion page.",
-            1,
-            0,
-        );
-        self.row_label(items, fonts, &g, 0, "Animations");
-        self.chips(
-            items,
-            hits,
-            fonts,
-            &g,
-            0,
-            &[
-                ("Lively", st.motion == "lively"),
-                ("Subtle", st.motion == "subtle"),
-                ("Off", st.motion == "off"),
-            ],
-            Action::Motion,
-        );
-
-        y = g.next();
         let g = self.group(
             items,
             fonts,
@@ -2008,111 +1813,27 @@ impl SettingsWindow {
     }
 
     fn display_toggle(&mut self, app: &mut AppState, i: usize) {
-        let Some(m) = app.model.comp.monitors.get(i).cloned() else {
-            return;
-        };
-        if !m.disabled {
-            let active = app
-                .model
-                .comp
-                .monitors
-                .iter()
-                .filter(|m| !m.disabled)
-                .count();
-            if active <= 1 {
-                self.notice = "At least one display must stay enabled.".into();
-                self.surf.change = Change::Full;
-                return;
-            }
-        }
-        let lua = if m.disabled {
-            format!(
-                "hl.monitor({{ output = \"{}\", mode = \"{}\", position = \"{}x{}\", scale = \"{}\", disabled = false }})",
-                m.name,
-                mode_of(&m),
-                m.x,
-                m.y,
-                fmt_scale(m.scale)
-            )
-        } else {
-            format!("hl.monitor({{ output = \"{}\", disabled = true }})", m.name)
-        };
-        run_hypr_eval(&lua);
-        self.notice = format!(
-            "{} {}.",
-            m.name,
-            if m.disabled { "enabled" } else { "disabled" }
-        );
+        self.notice = display_toggle_op(app, i);
         self.surf.change = Change::Full;
-        app.dirty_all();
-        persist_displays();
     }
 
     fn display_resolution(&mut self, app: &mut AppState, i: usize) {
-        let Some(m) = app.model.comp.monitors.get(i).cloned() else {
-            return;
-        };
-        if m.disabled {
-            self.notice = "Enable the display before changing its resolution.".into();
-            self.surf.change = Change::Full;
-            return;
-        }
-        let mut res = unique_resolutions(&m.modes);
-        if res.is_empty() {
-            res.push((m.w.max(1) as u32, m.h.max(1) as u32));
-        }
-        let cur = res
-            .iter()
-            .position(|(w, h)| *w == m.w as u32 && *h == m.h as u32)
-            .unwrap_or(0);
-        let next = res[(cur + 1) % res.len()];
-        let mode = mode_for_resolution(&m.modes, next.0, next.1, m.refresh)
-            .unwrap_or_else(|| format!("{}x{}@{}", next.0, next.1, fmt_hz(m.refresh)));
-        run_monitor(&m, &mode, (m.x, m.y), m.scale);
-        self.notice = format!("{} set to {}×{}.", m.name, next.0, next.1);
+        self.notice = display_resolution_op(app, i);
         self.surf.change = Change::Full;
-        app.dirty_all();
-        persist_displays();
     }
 
     fn display_scale(&mut self, app: &mut AppState, i: usize) {
-        let Some(m) = app.model.comp.monitors.get(i).cloned() else {
-            return;
-        };
-        if m.disabled {
-            self.notice = "Enable the display before changing its scale.".into();
-            self.surf.change = Change::Full;
-            return;
-        }
-        let scales = [1.0f32, 1.25, 1.5, 2.0];
-        let cur = scales
-            .iter()
-            .position(|s| (s - m.scale).abs() < 0.01)
-            .unwrap_or(0);
-        let next = scales[(cur + 1) % scales.len()];
-        run_monitor(&m, &mode_of(&m), (m.x, m.y), next);
-        self.notice = format!("{} scale set to {}×.", m.name, fmt_scale(next));
+        self.notice = display_scale_op(app, i);
         self.surf.change = Change::Full;
-        app.dirty_all();
-        persist_displays();
     }
 
     fn display_reset(&mut self, app: &mut AppState, i: usize) {
-        let Some(m) = app.model.comp.monitors.get(i).cloned() else {
-            return;
-        };
-        let lua = format!(
-            "hl.monitor({{ output = \"{}\", mode = \"preferred\", position = \"auto\", scale = \"auto\" }})",
-            m.name
-        );
-        run_hypr_eval(&lua);
-        self.notice = format!("{} reset to its preferred mode.", m.name);
+        self.notice = display_reset_op(app, i);
         self.surf.change = Change::Full;
-        app.dirty_all();
-        persist_displays();
     }
 
-    fn page_bar(
+    /// How the bar looks: its silhouette, opacity and rounding.
+    fn page_bar_style(
         &self,
         app: &AppState,
         items: &mut Vec<scene::Item>,
@@ -2122,16 +1843,15 @@ impl SettingsWindow {
     ) {
         let fonts = &app.fonts;
         let s = settings::with(|s| s.clone());
-        let mut y = PAGE_TOP;
         let g = self.group(
             items,
             fonts,
             x,
             right,
-            y,
+            PAGE_TOP,
             "Chrome",
             "The bar's silhouette along the screen edge.",
-            3,
+            2,
             0,
         );
         self.row_label(items, fonts, &g, 0, "Chrome");
@@ -2162,18 +1882,8 @@ impl SettingsWindow {
             ],
             Action::Shape,
         );
-        self.row_label(items, fonts, &g, 2, "Edge");
-        self.chips(
-            items,
-            hits,
-            fonts,
-            &g,
-            2,
-            &[("Top", s.edge == "top"), ("Bottom", s.edge == "bottom")],
-            Action::Edge,
-        );
 
-        y = g.next();
+        let y = g.next();
         let g = self.group(
             items,
             fonts,
@@ -2181,8 +1891,8 @@ impl SettingsWindow {
             right,
             y,
             "Bar surface",
-            "Opacity, rounding, edge attachment and auto-hide.",
-            6,
+            "How opaque and how round the bar is.",
+            2,
             0,
         );
         self.row_label(items, fonts, &g, 0, "Opacity");
@@ -2205,45 +1915,92 @@ impl SettingsWindow {
             SliderKey::Rounding,
             &format!("{:.0} px", s.rounding),
         );
-        self.row_label(items, fonts, &g, 2, "Attach to screen edges");
+    }
+
+    /// How the bar behaves: its edge, attachment and auto-hide.
+    fn page_bar_behaviour(
+        &self,
+        app: &AppState,
+        items: &mut Vec<scene::Item>,
+        hits: &mut Vec<(Rect, Action)>,
+        x: u32,
+        right: u32,
+    ) {
+        let fonts = &app.fonts;
+        let s = settings::with(|s| s.clone());
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            PAGE_TOP,
+            "Edge",
+            "Which screen edge the bar sits on.",
+            1,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Edge");
+        self.chips(
+            items,
+            hits,
+            fonts,
+            &g,
+            0,
+            &[("Top", s.edge == "top"), ("Bottom", s.edge == "bottom")],
+            Action::Edge,
+        );
+
+        let y = g.next();
+        let g = self.group(
+            items,
+            fonts,
+            x,
+            right,
+            y,
+            "Behaviour",
+            "Edge attachment, auto-hide and floating over windows.",
+            4,
+            0,
+        );
+        self.row_label(items, fonts, &g, 0, "Attach to screen edges");
         self.switch_row(
             items,
             hits,
             fonts,
             &g,
-            2,
+            0,
             ToggleKey::AttachEdges,
             s.attach_edges,
             Action::Toggle(ToggleKey::AttachEdges),
         );
-        self.row_label(items, fonts, &g, 3, "Auto-hide");
+        self.row_label(items, fonts, &g, 1, "Auto-hide");
+        self.switch_row(
+            items,
+            hits,
+            fonts,
+            &g,
+            1,
+            ToggleKey::AutoHide,
+            s.auto_hide,
+            Action::Toggle(ToggleKey::AutoHide),
+        );
+        self.row_label(items, fonts, &g, 2, "Auto-hide delay");
+        self.slider_row(
+            items,
+            hits,
+            fonts,
+            &g,
+            2,
+            SliderKey::AutoHideDelay,
+            &format!("{} ms", s.auto_hide_delay_ms),
+        );
+        self.row_label(items, fonts, &g, 3, "Float over windows");
         self.switch_row(
             items,
             hits,
             fonts,
             &g,
             3,
-            ToggleKey::AutoHide,
-            s.auto_hide,
-            Action::Toggle(ToggleKey::AutoHide),
-        );
-        self.row_label(items, fonts, &g, 4, "Auto-hide delay");
-        self.slider_row(
-            items,
-            hits,
-            fonts,
-            &g,
-            4,
-            SliderKey::AutoHideDelay,
-            &format!("{} ms", s.auto_hide_delay_ms),
-        );
-        self.row_label(items, fonts, &g, 5, "Float over windows");
-        self.switch_row(
-            items,
-            hits,
-            fonts,
-            &g,
-            5,
             ToggleKey::OverWindows,
             s.over_windows,
             Action::Toggle(ToggleKey::OverWindows),
@@ -2606,7 +2363,7 @@ impl SettingsWindow {
                     items,
                     fonts,
                     w.label(),
-                    Rect::new(area.x + 20, area.y, area.w.saturating_sub(80), area.h),
+                    Rect::new(area.x + 20, area.y, area.w.saturating_sub(98), area.h),
                     theme::TYPE_BODY_SMALL,
                     theme::TRACK_BODY,
                     if held {
@@ -2620,10 +2377,12 @@ impl SettingsWindow {
                 // The row body starts the drag; the arrows and × are pushed
                 // after it so they still win the reverse hit search.
                 hits.push((area, action));
+                let to = Rect::new(area.right().saturating_sub(72), area.y + 4, 16, 16);
                 let up = Rect::new(area.right().saturating_sub(54), area.y + 4, 16, 16);
                 let down = Rect::new(area.right().saturating_sub(36), area.y + 4, 16, 16);
                 let del = Rect::new(area.right().saturating_sub(18), area.y + 4, 16, 16);
                 for (r, g, a, dim) in [
+                    (to, "→", Action::MoveWidgetAcross(*section, *w), false),
                     (
                         up,
                         glyph::CHEVRON_UP,
@@ -3302,207 +3061,13 @@ fn layout_target_at(y: f32, first: u32, len: usize) -> usize {
     idx.clamp(0.0, (len - 1) as f32) as usize
 }
 
-fn fmt_hz(h: f32) -> String {
-    let s = format!("{h:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
-fn fmt_scale(s: f32) -> String {
-    let v = format!("{s:.3}");
-    v.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
-fn mode_of(m: &Monitor) -> String {
-    if m.w > 0 && m.h > 0 {
-        format!("{}x{}@{}", m.w, m.h, fmt_hz(m.refresh))
-    } else {
-        "preferred".into()
-    }
-}
-
-fn unique_resolutions(modes: &[String]) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for mode in modes {
-        let Some((wh, _)) = mode.split_once('@') else {
-            continue;
-        };
-        let Some((w, h)) = wh.split_once('x') else {
-            continue;
-        };
-        let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) else {
-            continue;
-        };
-        if !out.contains(&(w, h)) {
-            out.push((w, h));
-        }
-    }
-    out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    out
-}
-
-fn mode_for_resolution(modes: &[String], w: u32, h: u32, near: f32) -> Option<String> {
-    let mut best: Option<(f32, String)> = None;
-    for mode in modes {
-        let Some((wh, rest)) = mode.split_once('@') else {
-            continue;
-        };
-        let Some((mw, mh)) = wh.split_once('x') else {
-            continue;
-        };
-        let (Ok(mw), Ok(mh)) = (mw.parse::<u32>(), mh.parse::<u32>()) else {
-            continue;
-        };
-        if mw != w || mh != h {
-            continue;
-        }
-        let hz: f32 = rest.trim_end_matches("Hz").parse().unwrap_or(0.0);
-        let dist = (hz - near).abs();
-        if best.as_ref().is_none_or(|(d, _)| dist < *d) {
-            best = Some((dist, format!("{w}x{h}@{}", rest.trim_end_matches("Hz"))));
-        }
-    }
-    best.map(|(_, m)| m)
-}
-
-fn run_hypr_eval(expr: &str) {
-    let _ = Command::new("hyprctl")
-        .args(["eval", expr])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-fn run_monitor(m: &Monitor, mode: &str, pos: (i32, i32), scale: f32) {
-    let lua = format!(
-        "hl.monitor({{ output = \"{}\", mode = \"{}\", position = \"{}x{}\", scale = \"{}\" }})",
-        m.name,
-        mode,
-        pos.0,
-        pos.1,
-        fmt_scale(scale)
-    );
-    run_hypr_eval(&lua);
-}
-
-fn persist_displays() {
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(500));
-        write_monitor_config();
-    });
-}
-
-/// Regenerate ~/.config/hypr/monitors.lua from the compositor's live state —
-/// the same generated file the QML Displays page wrote.
-fn write_monitor_config() {
-    let Ok(out) = Command::new("hyprctl")
-        .args(["-j", "monitors", "all"])
-        .output()
-    else {
-        return;
-    };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return;
-    };
-    let Some(arr) = v.as_array() else { return };
-    let mut text = String::from(
-        "-- Monitor configuration.\n\
-         --\n\
-         -- Managed by the pilo settings app (Displays). It can be edited by hand;\n\
-         -- it is rewritten when monitors are arranged, or their resolution, scale\n\
-         -- or refresh rate is changed. hyprland.lua loads it with require().\n\
-         --\n\
-         -- Fields match hl.monitor(): output, mode (\"WxH@Hz\"), position (\"XxY\"\n\
-         -- logical layout coords), scale (\"auto\" or a number), and\n\
-         -- disabled = true for outputs switched off in the Displays page.\n\
-         return {\n",
-    );
-    for m in arr {
-        let name = m["name"].as_str().unwrap_or("");
-        if name.is_empty() {
-            continue;
-        }
-        let disabled = m["disabled"].as_bool().unwrap_or(false);
-        let w = m["width"].as_u64().unwrap_or(0);
-        let h = m["height"].as_u64().unwrap_or(0);
-        let hz = m["refreshRate"].as_f64().unwrap_or(0.0) as f32;
-        let x = m["x"].as_i64().unwrap_or(0);
-        let y = m["y"].as_i64().unwrap_or(0);
-        let scale = m["scale"].as_f64().unwrap_or(1.0) as f32;
-        if disabled {
-            text.push_str(&format!(
-                "    {{ output = \"{name}\", mode = \"preferred\", position = \"0x0\", scale = \"auto\", disabled = true }},\n"
-            ));
-        } else {
-            text.push_str(&format!(
-                "    {{ output = \"{name}\", mode = \"{w}x{h}@{}\", position = \"{x}x{y}\", scale = \"{}\" }},\n",
-                fmt_hz(hz),
-                fmt_scale(scale)
-            ));
-        }
-    }
-    text.push_str("}\n");
-    if let Some(home) = std::env::var_os("HOME") {
-        let path = std::path::PathBuf::from(home).join(".config/hypr/monitors.lua");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, text);
-    }
-}
-
-const SEARCH_INDEX: &[(&str, usize)] = &[
-    ("Chrome", 0),
-    ("Shape", 0),
-    ("Edge", 0),
-    ("Opacity", 0),
-    ("Rounding", 0),
-    ("Attach to screen edges", 0),
-    ("Auto-hide", 0),
-    ("Auto-hide delay", 0),
-    ("Float over windows", 0),
-    ("Theme", 1),
-    ("Palette", 1),
-    ("24-hour clock", 2),
-    ("Bar shows", 2),
-    ("Short weekday", 2),
-    ("Week starts Monday", 2),
-    ("Week numbers", 2),
-    ("Swedish holidays", 2),
-    ("Holiday name in footer", 2),
-    ("Motion", 3),
-    ("Animations", 3),
-    ("Layout", 4),
-    ("Widgets", 4),
-    ("Launcher", 5),
-    ("Sort results", 5),
-    ("File search", 5),
-    ("System", 6),
-    ("Power profile", 6),
-    ("Battery", 6),
-    ("Balanced", 6),
-    ("Performance", 6),
-    ("Displays", 7),
-    ("Monitors", 7),
-    ("Resolution", 7),
-    ("Scale", 7),
-    ("Refresh rate", 7),
-    ("Settings file", 8),
-    ("Backup", 8),
-    ("Restore", 8),
-    ("Reset", 8),
-    ("About", 9),
-    ("Version", 9),
-];
-
-fn search_results(query: &str) -> Vec<(&'static str, usize)> {
-    let q = query.to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<(&'static str, usize)> = SEARCH_INDEX
-        .iter()
-        .filter(|(label, _)| label.to_lowercase().contains(&q))
-        .copied()
+fn search_results(query: &str) -> Vec<(&'static str, usize, usize)> {
+    let mut out: Vec<(&'static str, usize, usize)> = crate::settings_groups::search(query)
+        .into_iter()
+        .map(|c| {
+            let (g, sub) = c.page.locate();
+            (c.label, g.index(), sub)
+        })
         .collect();
     out.truncate(10);
     out
@@ -3581,8 +3146,8 @@ mod tests {
 
     #[test]
     fn settings_search_finds_pages() {
-        assert!(search_results("disp").iter().any(|(_, c)| *c == 7));
-        assert!(search_results("power").iter().any(|(_, c)| *c == 6));
+        assert!(search_results("disp").iter().any(|(_, c, _)| *c == 4));
+        assert!(search_results("power").iter().any(|(_, c, _)| *c == 5));
         assert!(search_results("").is_empty());
     }
 
@@ -3600,428 +3165,9 @@ mod tests {
     }
 }
 
-fn logical_size(m: &Monitor) -> (f32, f32) {
-    (
-        (m.w as f32 / m.scale.max(0.1)).max(1.0),
-        (m.h as f32 / m.scale.max(0.1)).max(1.0),
-    )
-}
-
-fn fit_map(app: &AppState, area: Rect, pos: impl Fn(usize) -> (f32, f32)) -> Option<CanvasMap> {
-    let mut min_x = f32::MAX;
-    let mut min_y = f32::MAX;
-    let mut max_x = f32::MIN;
-    let mut max_y = f32::MIN;
-    for (i, m) in app.model.comp.monitors.iter().enumerate() {
-        if m.disabled {
-            continue;
-        }
-        let (x, y) = pos(i);
-        let (w, h) = logical_size(m);
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x + w);
-        max_y = max_y.max(y + h);
-    }
-    if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
-        return None;
-    }
-    let bw = max_x - min_x;
-    let bh = max_y - min_y;
-    let scale = ((area.w as f32 - 16.0) / bw)
-        .min((area.h as f32 - 16.0) / bh)
-        .max(0.0001);
-    let ox = area.x as f32 + (area.w as f32 - bw * scale) / 2.0 - min_x * scale;
-    let oy = area.y as f32 + (area.h as f32 - bh * scale) / 2.0 - min_y * scale;
-    Some(CanvasMap {
-        area,
-        ox,
-        oy,
-        scale,
-    })
-}
-
-/// Fit the drawn layout into the canvas while keeping the held monitor's
-/// centre at the screen point the drag started from.
-fn drag_view_map(app: &AppState, d: &DisplayDrag, area: Rect) -> CanvasMap {
-    let Some(fit) = fit_map(app, area, |i| d.shown_position(i)) else {
-        return d.map;
-    };
-    let Some(m) = app.model.comp.monitors.get(d.idx) else {
-        return fit;
-    };
-    let (w, h) = logical_size(m);
-    let ax = d.pos.0 as f32 + w / 2.0;
-    let ay = d.pos.1 as f32 + h / 2.0;
-    let anchor_x = d.map.ox + ax * d.map.scale;
-    let anchor_y = d.map.oy + ay * d.map.scale;
-    CanvasMap {
-        area,
-        ox: anchor_x - ax * fit.scale,
-        oy: anchor_y - ay * fit.scale,
-        scale: fit.scale,
-    }
-}
-
 fn canvas_map(app: &AppState, x: u32, right: u32) -> Option<CanvasMap> {
     fit_map(app, Rect::new(x, 60, right.saturating_sub(x), 180), |i| {
         let m = &app.model.comp.monitors[i];
         (m.x as f32, m.y as f32)
     })
-}
-
-fn enabled_positions(app: &AppState) -> Vec<(usize, (i32, i32))> {
-    app.model
-        .comp
-        .monitors
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| !m.disabled)
-        .map(|(i, m)| (i, (m.x, m.y)))
-        .collect()
-}
-
-fn monitor_rect_at(app: &AppState, i: usize, pos: (i32, i32)) -> (f32, f32, f32, f32) {
-    let Some(m) = app.model.comp.monitors.get(i) else {
-        return (0.0, 0.0, 0.0, 0.0);
-    };
-    let (w, h) = logical_size(m);
-    (pos.0 as f32, pos.1 as f32, w, h)
-}
-
-fn rects_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
-    a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
-}
-
-/// The smallest move that takes `a` off `b`, along the side `a` is nearest
-/// to. A left neighbour goes left, a right neighbour right, and so on.
-fn escape(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (i32, i32) {
-    let dx = (b.0 + b.2 / 2.0) - (a.0 + a.2 / 2.0);
-    let dy = (b.1 + b.3 / 2.0) - (a.1 + a.3 / 2.0);
-    if dx.abs() >= dy.abs() {
-        if dx >= 0.0 {
-            (-((a.0 + a.2 - b.0).ceil() as i32), 0)
-        } else {
-            ((b.0 + b.2 - a.0).ceil() as i32, 0)
-        }
-    } else if dy >= 0.0 {
-        (0, -((a.1 + a.3 - b.1).ceil() as i32))
-    } else {
-        (0, (b.1 + b.3 - a.1).ceil() as i32)
-    }
-}
-
-fn room_layout(
-    sizes: &[(usize, (f32, f32))],
-    idx: usize,
-    pos: (i32, i32),
-    base: &[(usize, (i32, i32))],
-) -> Vec<(usize, (i32, i32))> {
-    let size = |i: usize| {
-        sizes
-            .iter()
-            .find(|(si, _)| *si == i)
-            .map(|(_, s)| *s)
-            .unwrap_or((1.0, 1.0))
-    };
-    let rect = |i: usize, p: (i32, i32)| {
-        let (w, h) = size(i);
-        (p.0 as f32, p.1 as f32, w, h)
-    };
-    let mut out = base.to_vec();
-    let held = rect(idx, pos);
-    for _ in 0..8 {
-        let mut moved = false;
-        for k in 0..out.len() {
-            let (i, p) = out[k];
-            if i == idx {
-                continue;
-            }
-            let r = rect(i, p);
-            if rects_overlap(r, held) {
-                let (dx, dy) = escape(r, held);
-                out[k].1 = (p.0 + dx, p.1 + dy);
-                moved = true;
-            }
-        }
-        for a in 0..out.len() {
-            if out[a].0 == idx {
-                continue;
-            }
-            for b in 0..out.len() {
-                if a == b || out[b].0 == idx {
-                    continue;
-                }
-                let ra = rect(out[a].0, out[a].1);
-                let rb = rect(out[b].0, out[b].1);
-                if rects_overlap(ra, rb) {
-                    let (dx, dy) = escape(rb, ra);
-                    if dx != 0 || dy != 0 {
-                        out[b].1 = (out[b].1 .0 + dx, out[b].1 .1 + dy);
-                        moved = true;
-                    }
-                }
-            }
-        }
-        if !moved {
-            break;
-        }
-    }
-    out
-}
-
-fn move_sequence(app: &AppState, moved: &[(usize, (i32, i32))]) -> Vec<(usize, (i32, i32))> {
-    let sizes: Vec<(usize, (f32, f32))> = app
-        .model
-        .comp
-        .monitors
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| !m.disabled)
-        .map(|(i, m)| (i, logical_size(m)))
-        .collect();
-    layout_steps(&sizes, &enabled_positions(app), moved)
-}
-
-fn layout_steps(
-    sizes: &[(usize, (f32, f32))],
-    cur: &[(usize, (i32, i32))],
-    moved: &[(usize, (i32, i32))],
-) -> Vec<(usize, (i32, i32))> {
-    let size = |i: usize| {
-        sizes
-            .iter()
-            .find(|(si, _)| *si == i)
-            .map(|(_, s)| *s)
-            .unwrap_or((1.0, 1.0))
-    };
-    let rect = |i: usize, p: (i32, i32)| {
-        let (w, h) = size(i);
-        (p.0 as f32, p.1 as f32, w, h)
-    };
-    let clashes = |k: usize, t: (i32, i32), cur: &[(usize, (i32, i32))]| {
-        let tr = rect(k, t);
-        cur.iter()
-            .any(|(j, p)| *j != k && rects_overlap(rect(*j, *p), tr))
-    };
-
-    let mut cur = cur.to_vec();
-    let mut remaining = moved.to_vec();
-    let mut staged: Vec<usize> = Vec::new();
-    let mut out = Vec::new();
-    while !remaining.is_empty() {
-        let mut progress = false;
-        let mut idx = 0;
-        while idx < remaining.len() {
-            let (k, t) = remaining[idx];
-            if !clashes(k, t, &cur) {
-                out.push((k, t));
-                if let Some(e) = cur.iter_mut().find(|(ci, _)| *ci == k) {
-                    e.1 = t;
-                }
-                remaining.remove(idx);
-                progress = true;
-            } else {
-                idx += 1;
-            }
-        }
-        if progress {
-            continue;
-        }
-        // Every remaining destination is occupied by a display that has not
-        // moved yet: park the first one beyond the whole layout, then retry.
-        let Some(pos) = remaining.iter().position(|(k, _)| !staged.contains(k)) else {
-            break;
-        };
-        let k = remaining[pos].0;
-        let mut right = f32::MIN;
-        let mut top = f32::MAX;
-        for (j, p) in &cur {
-            let (w, _h) = size(*j);
-            right = right.max(p.0 as f32 + w);
-            top = top.min(p.1 as f32);
-        }
-        for (j, t) in &remaining {
-            let (w, _) = size(*j);
-            right = right.max(t.0 as f32 + w);
-        }
-        let stage = (right.ceil() as i32 + 64, top as i32);
-        out.push((k, stage));
-        if let Some(e) = cur.iter_mut().find(|(ci, _)| *ci == k) {
-            e.1 = stage;
-        }
-        staged.push(k);
-    }
-    out
-}
-
-fn make_room(
-    app: &AppState,
-    idx: usize,
-    pos: (i32, i32),
-    base: &[(usize, (i32, i32))],
-) -> Vec<(usize, (i32, i32))> {
-    let sizes: Vec<(usize, (f32, f32))> = app
-        .model
-        .comp
-        .monitors
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| !m.disabled)
-        .map(|(i, m)| (i, logical_size(m)))
-        .collect();
-    room_layout(&sizes, idx, pos, base)
-}
-
-fn snap(value: f32, candidates: &[f32], threshold: f32) -> f32 {
-    let mut best = value;
-    let mut dist = threshold;
-    for c in candidates {
-        let d = (*c - value).abs();
-        if d < dist {
-            dist = d;
-            best = *c;
-        }
-    }
-    best
-}
-
-fn magnetic(
-    app: &AppState,
-    idx: usize,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    threshold: f32,
-) -> (i32, i32) {
-    let mut xs = vec![0.0];
-    let mut ys = vec![0.0];
-    for (i, o) in app.model.comp.monitors.iter().enumerate() {
-        if i == idx || o.disabled {
-            continue;
-        }
-        let (ow, oh) = logical_size(o);
-        let ox = o.x as f32;
-        let oy = o.y as f32;
-        xs.extend([ox, ox + ow, ox - w, ox + ow - w, ox + ow / 2.0 - w / 2.0]);
-        ys.extend([oy, oy + oh, oy - h, oy + oh - h, oy + oh / 2.0 - h / 2.0]);
-    }
-    (
-        snap(x, &xs, threshold).round() as i32,
-        snap(y, &ys, threshold).round() as i32,
-    )
-}
-
-fn resolve_overlap(
-    app: &AppState,
-    idx: usize,
-    mut x: i32,
-    mut y: i32,
-    w: f32,
-    h: f32,
-) -> (i32, i32) {
-    for _ in 0..6 {
-        let mut moved = false;
-        for (i, o) in app.model.comp.monitors.iter().enumerate() {
-            if i == idx || o.disabled {
-                continue;
-            }
-            let (ow, oh) = logical_size(o);
-            let (ox, oy) = (o.x, o.y);
-            if (x as f32) < ox as f32 + ow
-                && (x as f32 + w) > ox as f32
-                && (y as f32) < oy as f32 + oh
-                && (y as f32 + h) > oy as f32
-            {
-                let right = (ox as f32 + ow - x as f32).round() as i32;
-                let left = (x as f32 + w - ox as f32).round() as i32;
-                let down = (oy as f32 + oh - y as f32).round() as i32;
-                let up = (y as f32 + h - oy as f32).round() as i32;
-                let choice = [(right, 1, 0), (left, -1, 0), (down, 0, 1), (up, 0, -1)]
-                    .into_iter()
-                    .filter(|(d, _, _)| *d > 0)
-                    .min_by_key(|(d, _, _)| *d);
-                if let Some((d, dx, dy)) = choice {
-                    x += dx * d;
-                    y += dy * d;
-                    moved = true;
-                }
-            }
-        }
-        if !moved {
-            break;
-        }
-    }
-    (x, y)
-}
-
-#[cfg(test)]
-mod snap_tests {
-    use super::*;
-
-    #[test]
-    fn snaps_only_within_the_threshold() {
-        assert_eq!(snap(647.0, &[600.0, 640.0, 0.0], 10.0), 640.0);
-        assert_eq!(snap(647.0, &[600.0, 640.0, 0.0], 3.0), 647.0);
-        assert_eq!(snap(5.0, &[0.0], 10.0), 0.0);
-    }
-
-    #[test]
-    fn held_monitor_opens_a_gap_between_neighbours() {
-        let sizes = [
-            (0, (1000.0, 1000.0)),
-            (1, (1000.0, 1000.0)),
-            (2, (1000.0, 1000.0)),
-        ];
-        let base = [(0, (0, 0)), (1, (1000, 0))];
-        let out = room_layout(&sizes, 2, (500, 0), &base);
-        let pos = |i: usize| out.iter().find(|(oi, _)| *oi == i).unwrap().1;
-        assert_eq!(pos(0), (-500, 0));
-        assert_eq!(pos(1), (1500, 0));
-    }
-
-    #[test]
-    fn escape_picks_the_near_side() {
-        let held = (2000.0, 0.0, 2560.0, 1440.0);
-        let left = (0.0, 0.0, 2560.0, 1440.0);
-        let right = (4000.0, 0.0, 2560.0, 1440.0);
-        assert_eq!(escape(left, held), (-560, 0));
-        assert_eq!(escape(right, held), (560, 0));
-    }
-
-    #[test]
-    fn move_steps_never_overlap() {
-        let sizes = [(0, (1000.0, 1000.0)), (1, (1000.0, 1000.0))];
-        let cur = [(0, (0, 0)), (1, (1000, 0))];
-        let moved = [(0, (1000, 0)), (1, (0, 0))];
-        let steps = layout_steps(&sizes, &cur, &moved);
-        let rect = |p: (i32, i32)| (p.0 as f32, p.1 as f32, 1000.0, 1000.0);
-        let mut state = cur.to_vec();
-        for (i, p) in &steps {
-            for (j, q) in &state {
-                if j != i {
-                    assert!(
-                        !rects_overlap(rect(*p), rect(*q)),
-                        "moving {i} to {p:?} would overlap {j} at {q:?}"
-                    );
-                }
-            }
-            if let Some(e) = state.iter_mut().find(|(si, _)| si == i) {
-                e.1 = *p;
-            }
-        }
-        for (i, p) in &moved {
-            assert_eq!(state.iter().find(|(si, _)| si == i).unwrap().1, *p);
-        }
-        assert!(steps.len() > moved.len(), "a swap needs a staging move");
-    }
-
-    #[test]
-    fn moves_into_free_space_take_one_step() {
-        let sizes = [(0, (1000.0, 1000.0)), (1, (1000.0, 1000.0))];
-        let cur = [(0, (0, 0)), (1, (2000, 0))];
-        let moved = [(0, (1000, 0))];
-        assert_eq!(layout_steps(&sizes, &cur, &moved), moved.to_vec());
-    }
 }

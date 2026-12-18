@@ -39,11 +39,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   radio, the chevron opens the row's page) for Wi-Fi, Bluetooth, VPN (a greyed
   placeholder that answers nothing) and Energy, three full-width slider pills
   (`components::slider_pill`: fill clipped to the pill, handle tick, quarter
-  ticks, percentage, and a trailing `>`), the notification history
-  (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100) and a footer with
-  today's date and a greyed `Tasks: 0`. Between the split rows and the slider
-  pills is a centred row of six 48 px quick tiles (airplane, do not disturb,
-  dark theme, keep awake, night light, screenshot; 6 px gaps,
+  ticks, percentage, and a trailing `>` (brightness opens the Settings window
+  on Displays; volume and microphone push the Sound page), the notification
+  history (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100) and a footer
+  with today's date and a greyed `Tasks: 0`. Between the split rows and the
+  slider pills is a centred row of six 48 px quick tiles (airplane, do not
+  disturb, dark theme, keep awake, night light, screenshot; 6 px gaps,
   `panels::dashboard::tile_cells`) reading `quick::snapshot()` every frame: On
   is the primary circle with `on_primary` ink, Off the tonal secondary
   container, Unavailable greyed and ignoring presses. Each tile eases between
@@ -56,10 +57,9 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   centred in the circle.
   - The pencil turns the name into a field; Enter or the pencil again saves it
     in `settings.json` as `dash_name` (empty means the account's name again),
-    Escape discards it. The gear closes the sidebar and opens Settings, as the
-    bar's gear does. The power button opens the power confirm the launcher
-    footer uses (shut down, reboot, suspend; Yes runs `systemctl`, anything
-    else cancels).
+    Escape discards it. The gear closes the sidebar and opens the Settings
+    window. The power button opens the power confirm the launcher footer uses
+    (shut down, reboot, suspend; Yes runs `systemctl`, anything else cancels).
   - **Locking uses `loginctl lock-session`** (`compositor::lock_session`):
     this Hyprland 0.57.2 has no lock dispatcher (`hl.dsp` lists neither
     `hyprlock` nor `lock`), so logind's Lock signal is the supported way, and
@@ -88,15 +88,49 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     startup only, so opening the sidebar queues `quick::refresh()`.
   - The sidebar is joined to the bar: it starts at the bar's edge and uses the
     bar's own fill and opacity with no top border, rounded only on the corners
-    away from the bar. It has its own `Kind::Dashboard` layer surface
-    (namespace `pilo-popup`), always `config::DASH_W` wide; its content slides
-    in and its exclusive zone steps with the tween so Hyprland pushes tiled
-    windows as it opens. Only one dashboard exists at a time (`model.panel` +
-    `panel_out`), like other panels. The layer takes on-demand keyboard while
-    open: Tab/Shift-Tab move focus through the quick tiles and the available
-    slider pills, Space toggles a focused tile, arrows/PageUp/PageDown/Home/End
+    away from the bar. With a centred or islands bar it is a floating card
+    (`app::sidebar_floating()`) that keeps the bar's gap and fades in as it
+    slides. It has its own `Kind::Dashboard` layer surface (namespace
+    `pilo-popup`), as wide as the face being shown (`sidebar_w`: `DASH_W`
+    for Control, `SETTINGS_W` for Settings, capped to the narrowest screen
+    minus `2 * SIDEBAR_GAP`); its content slides in and its exclusive zone
+    steps with the tween so Hyprland pushes tiled windows as it opens. Only
+    one dashboard exists at a time (`model.panel` + `panel_out`),
+    like other panels. The layer takes on-demand keyboard while open:
+    Tab/Shift-Tab move focus through the quick tiles and the available slider
+    pills, Space toggles a focused tile, arrows/PageUp/PageDown/Home/End
     change the focused slider value, Escape releases the focus first and
     closes on a second press. The network/sound panels stay reachable over IPC.
+- The arrange overlay (`Panel::Arrange`, `src/panels/arrange.rs`,
+  `pilo toggle arrange`) is a full-screen scrim and a large canvas of every
+  enabled monitor on the focused output's overlay. The drag logic is shared
+  with the settings window's Displays page in `src/arrange.rs`
+  (`DisplayDrag::{start,motion,animate,finish}`: magnetic snapping, hold a
+  second to make room, never-overlapping commit, ordered `hyprctl eval`
+  moves with parking for swaps, `monitors.lua` rewrite); the window and the
+  overlay only draw it and feed it the pointer (`app/arrange_panel.rs`). Esc
+  cancels a drag first and closes second; a click outside the card closes.
+- The settings sidebar is the dashboard surface in another face
+  (`model.dashboard.mode == DashMode::Settings`, `src/panels/settings_side.rs`):
+  the gear and `pilo toggle settings` open it (the bar's network/sound icons
+  or `toggle dashboard` switch it back to Control), `pilo toggle
+  settings-window` and the footer's "All settings…" open the window. The
+  structure is `src/settings_groups.rs`, shared with the window: seven
+  `Group`s (Appearance, Bar, Clock & calendar, Launcher, Displays, System,
+  Pilo), each with sub-`Page`s (the window's heading tabs), and one
+  `CONTROLS` table (label → page) that both searches read. The sidebar always
+  opens with every group collapsed (one open at a time), has a search pill
+  over every control (labels not inline become a "Label ↗" button into the
+  window's page), and controls are `Target::Set(Ctl)`. Deep editors are
+  buttons that open the window on a sub-page (`Ctl::OpenPage`): Bar's "Widget
+  layout… ↗" (Layout), Displays' "Configure… ↗", Pilo's file/backup/reset
+  (`Ctl::OpenReset` opens the reset prompt). Displays' "Arrange…" runs
+  `toggle arrange`; its monitor chips toggle a monitor. Keyboard: Tab/Up/Down
+  move a focus ring over `slots()`, Left/Right step a choice or nudge a
+  slider, Enter/Space press, typing searches, Escape leaves search, then
+  focus, then closes. The window's Layout editor has drag, up/down, a "→"
+  move-to-next-section button and ×. Adding an inline sidebar row needs its
+  label in `CONTROLS` (a test checks it).
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared
@@ -226,11 +260,13 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
 - Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.
-- The settings window is an xdg-shell toplevel (`app_id=pilo-settings`); the
-  bar's gear and `pilo toggle settings` open it. It has Bar, Theming,
-  Clock/Calendar, Motion, Layout, System, Displays, Advanced and About pages,
-  plus search and arrow-based layout ordering. It is excluded from the
-  taskbar. Hyprland tiles it unless a float rule matches the class.
+- The settings window is an xdg-shell toplevel (`app_id=pilo-settings`);
+  `pilo toggle settings-window` and the sidebar's "All settings…" open it
+  (the bar's gear and `pilo toggle settings` open the settings sidebar
+  instead). Its pages are the seven shared `settings_groups::Group`s and
+  their sub-`Page`s (as in the settings-sidebar note), plus search and
+  arrow-based layout ordering. It is excluded from the taskbar. Hyprland
+  tiles it unless a float rule matches the class.
 - Displays actions go through `hyprctl eval` with `hl.monitor({...})` — on
   this Hyprland `hyprctl keyword monitor` answers "unknown request". The page
   has a visual canvas: monitors can be dragged over each other, edges and
@@ -295,10 +331,15 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   an unrelated pointer event arrives.
 - **The dashboard is seated by the bar's exclusive zone, not by its margin.**
   A top/bottom-anchored layer is already placed below/above the bar's zone, so
-  `dashboard_margins(zone)` is `BAR_H - max(0, zone)`: 0 while the bar
-  reserves `BAR_H`, `BAR_H` when it reserves nothing (`over_windows`,
-  auto-hidden). Adding `BAR_H` unconditionally doubled the gap (y=64 on a
-  32 px bar). Margins are surface-local/logical; buffers are logical x scale.
+  `dashboard_margins(zone)` adds `BAR_H - max(0, zone)` on the bar side: 0
+  while the bar reserves `BAR_H`, `BAR_H` when it reserves nothing
+  (`over_windows`, auto-hidden). With a floating bar (`sidebar_floating()`,
+  any non-flush chrome) the anchored edge, right and other side also get
+  `SIDEBAR_GAP`, so the card keeps its gap from the screen edge and the bar.
+  Adding `BAR_H` unconditionally doubled the gap (y=64 on a 32 px bar).
+  Margins are surface-local/logical; buffers are logical x scale. The
+  exclusive zone is the sidebar width alone, not margin plus width: the
+  compositor adds the anchored edge's margin itself.
 - **The scene has no clip, so the slider pill's fill is born clipped.** The
   fill is a `w*frac` rect whose left corners follow the pill and whose right
   edge stays square; a plain rect would show a square corner at 0-100 %. The

@@ -350,6 +350,20 @@ fn reorder_widget(list: &mut Vec<String>, key: &str, index: usize) {
     list.insert(target, item);
 }
 
+/// Move a widget from one section to another (appended), in one saved edit.
+pub fn move_widget_across(from: Section, to: Section, w: Widget) {
+    if from == to {
+        return;
+    }
+    update(|s| {
+        s.layout.get_mut(from).retain(|k| k != w.key());
+        let list = s.layout.get_mut(to);
+        if !list.iter().any(|k| k == w.key()) {
+            list.push(w.key().to_string());
+        }
+    });
+}
+
 pub fn toggle_widget(section: Section, w: Widget) {
     update(|s| {
         let list = s.layout.get_mut(section);
