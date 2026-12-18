@@ -855,7 +855,7 @@ impl AppState {
         if on_bar
             && self.model.panel == Some(Panel::Dashboard)
             && !self.panel_closing
-            && !matches!(target, Target::Network | Target::Sound | Target::Settings)
+            && !matches!(target, Target::Network | Target::Sound)
         {
             self.close_panel();
         }
@@ -950,7 +950,9 @@ impl AppState {
                     self.toggle_panel(Panel::Dashboard, idx, None);
                 }
             }
-            Target::Settings => self.toggle_settings_side(idx),
+            // Settings window controls carry this tag; that window handles
+            // their clicks itself, never the bar.
+            Target::Settings => {}
             Target::Set(ctl) => self.set_click(ctl),
             Target::ClosePanel => self.close_panel(),
             Target::PanelBody => {}
@@ -1063,7 +1065,7 @@ impl AppState {
                 }
             }
             Target::DashNameField => {}
-            // The header's gear is the bar's: the sidebar makes way for Settings.
+            // The header's gear opens the Settings window.
             Target::DashSettings => {
                 self.close_panel();
                 self.open_settings();

@@ -478,7 +478,6 @@ pub enum Widget {
     Clock,
     Network,
     Sound,
-    Settings,
     Spacer,
 }
 
@@ -490,7 +489,6 @@ impl Widget {
         Widget::Clock,
         Widget::Network,
         Widget::Sound,
-        Widget::Settings,
         Widget::Spacer,
     ];
     pub fn key(self) -> &'static str {
@@ -501,7 +499,6 @@ impl Widget {
             Widget::Clock => "clock",
             Widget::Network => "network",
             Widget::Sound => "sound",
-            Widget::Settings => "settings",
             Widget::Spacer => "spacer",
         }
     }
@@ -513,7 +510,6 @@ impl Widget {
             "clock" => Widget::Clock,
             "network" => Widget::Network,
             "sound" => Widget::Sound,
-            "settings" => Widget::Settings,
             "spacer" => Widget::Spacer,
             _ => return None,
         })
@@ -526,7 +522,6 @@ impl Widget {
             Widget::Clock => "Clock",
             Widget::Network => "Network & Bluetooth",
             Widget::Sound => "Sound",
-            Widget::Settings => "Settings",
             Widget::Spacer => "Spacer",
         }
     }
@@ -534,12 +529,7 @@ impl Widget {
 
 pub const LAYOUT_LEFT: &[Widget] = &[Widget::Launcher, Widget::Taskbar];
 pub const LAYOUT_CENTER: &[Widget] = &[Widget::Workspaces];
-pub const LAYOUT_RIGHT: &[Widget] = &[
-    Widget::Clock,
-    Widget::Network,
-    Widget::Sound,
-    Widget::Settings,
-];
+pub const LAYOUT_RIGHT: &[Widget] = &[Widget::Clock, Widget::Network, Widget::Sound];
 
 // ---------------------------------------------------------------- fonts --
 

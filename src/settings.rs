@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -178,7 +179,7 @@ impl Settings {
         }
         for s in Section::ALL {
             let list = self.layout.get_mut(s);
-            list.retain(|k| Widget::from_key(k).is_some());
+            list.retain(|k| keep_widget_key(k));
             let mut seen = Vec::new();
             list.retain(|k| {
                 if seen.contains(k) {
@@ -220,6 +221,20 @@ impl Settings {
             _ => LaunchSort::Frequent,
         }
     }
+}
+
+/// The settings gear was removed from the bar; an old layout key is dropped
+/// and the removal logged once per process.
+static LEGACY_SETTINGS_WIDGET_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn keep_widget_key(k: &str) -> bool {
+    if k == "settings" {
+        if !LEGACY_SETTINGS_WIDGET_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("pilo: dropping the removed \"settings\" bar widget from the layout");
+        }
+        return false;
+    }
+    Widget::from_key(k).is_some()
 }
 
 static STORE: OnceLock<RwLock<Settings>> = OnceLock::new();
@@ -631,7 +646,7 @@ fn from_qml(v: serde_json::Value) -> Settings {
             l.get(k)?.as_array().map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str())
-                    .filter(|x| Widget::from_key(x).is_some())
+                    .filter(|x| keep_widget_key(x))
                     .map(str::to_string)
                     .collect()
             })
@@ -651,7 +666,8 @@ fn from_qml(v: serde_json::Value) -> Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::reorder_widget;
+    use super::{from_qml, reorder_widget, Section, Settings};
+    use crate::config::Widget;
 
     fn keys(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -670,5 +686,42 @@ mod tests {
         assert_eq!(list, keys(&["b", "a", "d", "c"]));
         reorder_widget(&mut list, "missing", 1);
         assert_eq!(list, keys(&["b", "a", "d", "c"]));
+    }
+
+    #[test]
+    fn an_old_layout_names_the_removed_settings_gear_cleanly_drops_it() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"layout":{"left":["launcher","settings"],"center":["workspaces"],"right":["clock","settings","network","sound"]}}"#,
+        )
+        .unwrap();
+        s.validate();
+        assert_eq!(s.layout.left, keys(&["launcher"]));
+        assert_eq!(s.layout.center, keys(&["workspaces"]));
+        assert_eq!(s.layout.right, keys(&["clock", "network", "sound"]));
+        assert_eq!(
+            s.layout(Section::Right),
+            vec![Widget::Clock, Widget::Network, Widget::Sound]
+        );
+        assert!(Widget::from_key("settings").is_none());
+    }
+
+    #[test]
+    fn the_default_layout_and_widget_list_have_no_settings_gear() {
+        let s = Settings::default();
+        assert_eq!(
+            s.layout(Section::Right),
+            vec![Widget::Clock, Widget::Network, Widget::Sound]
+        );
+        assert!(!Widget::ALL.iter().any(|w| w.key() == "settings"));
+        assert!(!Widget::ALL.iter().any(|w| w.label() == "Settings"));
+    }
+
+    #[test]
+    fn qml_import_drops_the_removed_settings_gear() {
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"layout":{"right":["clock","settings","network"]}}"#)
+                .unwrap();
+        let s = from_qml(v);
+        assert_eq!(s.layout.right, keys(&["clock", "network"]));
     }
 }

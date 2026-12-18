@@ -927,8 +927,8 @@ impl AppState {
             && self.model.dashboard.mode == DashMode::Settings
     }
 
-    /// The gear / `pilo toggle settings`: open the settings sidebar, switch
-    /// the dashboard to it, or close it when it already shows.
+    /// `pilo toggle settings`: open the settings sidebar, switch the
+    /// dashboard to it, or close it when it already shows.
     pub fn toggle_settings_side(&mut self, out_idx: usize) {
         let open = self.model.panel == Some(Panel::Dashboard) && !self.panel_closing;
         if open && self.model.dashboard.mode == DashMode::Settings {

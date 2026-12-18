@@ -112,9 +112,9 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   cancels a drag first and closes second; a click outside the card closes.
 - The settings sidebar is the dashboard surface in another face
   (`model.dashboard.mode == DashMode::Settings`, `src/panels/settings_side.rs`):
-  the gear and `pilo toggle settings` open it (the bar's network/sound icons
-  or `toggle dashboard` switch it back to Control), `pilo toggle
-  settings-window` and the footer's "All settings…" open the window. The
+  `pilo toggle settings` opens it (the bar's network/sound icons or `toggle
+  dashboard` switch it back to Control), `pilo toggle settings-window`, the
+  dashboard header's gear and the footer's "All settings…" open the window. The
   structure is `src/settings_groups.rs`, shared with the window: seven
   `Group`s (Appearance, Bar, Clock & calendar, Launcher, Displays, System,
   Pilo), each with sub-`Page`s (the window's heading tabs), and one
@@ -261,12 +261,14 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.
 - The settings window is an xdg-shell toplevel (`app_id=pilo-settings`);
-  `pilo toggle settings-window` and the sidebar's "All settings…" open it
-  (the bar's gear and `pilo toggle settings` open the settings sidebar
-  instead). Its pages are the seven shared `settings_groups::Group`s and
-  their sub-`Page`s (as in the settings-sidebar note), plus search and
-  arrow-based layout ordering. It is excluded from the taskbar. Hyprland
-  tiles it unless a float rule matches the class.
+  `pilo toggle settings-window`, the dashboard header's gear and the
+  sidebar's "All settings…" open it; `pilo toggle settings` opens the
+  settings sidebar instead. The bar has no settings gear widget (an old
+  `settings` layout key in `settings.json` is dropped on load). Its pages
+  are the seven shared `settings_groups::Group`s and their sub-`Page`s (as
+  in the settings-sidebar note), plus search and arrow-based layout ordering.
+  It is excluded from the taskbar. Hyprland tiles it unless a float rule
+  matches the class.
 - Displays actions go through `hyprctl eval` with `hl.monitor({...})` — on
   this Hyprland `hyprctl keyword monitor` answers "unknown request". The page
   has a visual canvas: monitors can be dragged over each other, edges and

@@ -61,6 +61,7 @@ pub enum Target {
     Clock,
     Network,
     Sound,
+    /// A control inside the settings window (its own input routes the click).
     Settings,
 
     ClosePanel,
@@ -406,8 +407,8 @@ pub struct DashboardState {
     /// The header's name field is being edited; this is the typed text.
     pub name_edit: Option<String>,
     pub mode: DashMode,
-    /// The next open of the sidebar is the settings one (set by the gear,
-    /// consumed by `toggle_panel`).
+    /// The next open of the sidebar is the settings one (set by
+    /// `pilo toggle settings`, consumed by `toggle_panel`).
     pub want_settings: bool,
     /// The one settings section expanded.
     pub set_open: Option<usize>,
