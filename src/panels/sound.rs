@@ -10,7 +10,26 @@ use crate::ui::render::font::Family;
 use crate::ui::scene::{Align, Column, Node, Row, TextNode};
 use crate::ui::theme;
 
+/// The legacy popup: a title over the body.
 pub fn build(app: &AppState, inner: u32) -> Node {
+    Column::new()
+        .gap(theme::SPACE_MD)
+        .align(Align::Stretch)
+        .child(header("Sound"))
+        .child(body(app, inner))
+        .child(
+            TextNode::new("Scroll the bar icon to adjust · drag the slider")
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
+                .family(Family::Sans)
+                .color(theme::t().on_surface_variant),
+        )
+        .into()
+}
+
+/// The body alone (volume, mute, outputs): the popup's, and the control
+/// center's Sound page.
+pub fn body(app: &AppState, inner: u32) -> Node {
     let tk = theme::t();
     let a = &app.model.audio;
     let pct = (a.volume * 100.0).round().clamp(0.0, 100.0) as u32;
@@ -37,11 +56,8 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 }),
         );
 
-    let mut col = Column::new()
-        .gap(theme::SPACE_MD)
-        .align(Align::Stretch)
-        .child(header("Sound"))
-        .child(volume_row);
+    let mut col = Column::new().gap(theme::SPACE_MD).align(Align::Stretch);
+    col = col.child(volume_row);
 
     // Outputs.
     col = col.child(
@@ -100,11 +116,5 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         }
     }
 
-    let hint = TextNode::new("Scroll the bar icon to adjust · drag the slider")
-        .size(theme::TYPE_BODY_SMALL)
-        .tracking(theme::TRACK_BODY)
-        .family(Family::Sans)
-        .color(tk.on_surface_variant);
-    col = col.child(hint);
     col.into()
 }

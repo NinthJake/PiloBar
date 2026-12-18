@@ -43,6 +43,9 @@ pub enum Item {
         halign: HAlign,
         valign: VAlign,
         clip: bool,
+        /// A signed shift of the glyph origins, for a rect clipped to the
+        /// surface's left edge by a page sliding out (its x cannot be < 0).
+        dx: i32,
         tag: Option<Target>,
     },
     Icon {
@@ -203,6 +206,7 @@ impl Node {
                 halign: t.halign,
                 valign: t.valign,
                 clip: t.clip,
+                dx: 0,
                 tag: t.tag.clone(),
             }),
             Node::Icon(i) => {

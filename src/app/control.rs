@@ -291,8 +291,14 @@ fn status(app: &AppState) -> String {
             "hint": app.model.brightness.hint,
         },
         "dashboard": {
-            "wifi_open": app.model.dashboard.wifi_open,
-            "bt_open": app.model.dashboard.bt_open,
+            "page": app
+                .model
+                .dashboard
+                .pages
+                .page
+                .map(|p| p.title()),
+            "page_t": app.model.dashboard.page_t.value(),
+            "power_menu": app.model.dashboard.power_menu,
             "history": app.model.dashboard.history.len(),
             "scroll": app.model.dashboard.history_scroll,
         },

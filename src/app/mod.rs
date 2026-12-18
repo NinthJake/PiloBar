@@ -101,8 +101,6 @@ pub struct AppState {
     /// `pilo bar close` met an open dashboard: the bar follows once the
     /// sidebar has closed, so the join is never left without its bar.
     pub hide_after_panel: bool,
-    /// The dashboard's split-button chevrons (0 closed, 1 open).
-    pub dash_open: [Anim; 2],
     /// The sidebar sliders' displayed fill (0..1), eased to the model.
     pub dash_slider: [Anim; 3],
 
@@ -185,7 +183,6 @@ impl AppState {
             panel_t: Tween::out_cubic(1.0, config::DUR_MED),
             panel_closing: false,
             hide_after_panel: false,
-            dash_open: [theme::spring(Motion::Standard); 2],
             dash_slider: [theme::spring(Motion::Fast); 3],
             toast_out: 0,
             identify_until: None,
@@ -873,7 +870,7 @@ impl AppState {
             || self.wall_scroll.is_active()
             || self.outs.iter().any(|o| o.picker_away.is_active())
             || (self.model.panel == Some(Panel::Wallpaper) && self.wall_cards.is_active())
-            || self.dash_open.iter().any(|a| a.is_active())
+            || self.model.dashboard.page_t.is_active()
             || self.dash_slider.iter().any(|a| a.is_active())
             || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
     }
@@ -955,24 +952,9 @@ impl AppState {
         if let Some(w) = self.settings_win.as_mut() {
             w.step(dt);
         }
-        // The dashboard's split-button chevrons ease on the same frame clock;
-        // the sidebar has to be marked dirty while they move.
-        let mut dash_moved = false;
-        let open = [
-            if self.model.dashboard.wifi_open {
-                1.0
-            } else {
-                0.0
-            },
-            if self.model.dashboard.bt_open {
-                1.0
-            } else {
-                0.0
-            },
-        ];
-        for (anim, target) in self.dash_open.iter_mut().zip(open) {
-            dash_moved |= anim.follow(target, dt, scale);
-        }
+        // The control center's page slide runs on the same frame clock; the
+        // sidebar has to be marked dirty while it moves.
+        let mut dash_moved = self.dash_step(dt);
         // The sliders' fills ease to the model with a fast spring; with
         // motion off they jump.
         let fracs = [
@@ -1443,30 +1425,20 @@ impl AppState {
             self.model.dashboard.wifi_edit = None;
             self.model.dashboard.wifi_pass.clear();
             self.model.dashboard.wifi_since = None;
-            // Opening should not animate the split-button chevrons.
-            self.dash_open[0].set(if self.model.dashboard.wifi_open {
-                1.0
-            } else {
-                0.0
-            });
-            self.dash_open[1].set(if self.model.dashboard.bt_open {
-                1.0
-            } else {
-                0.0
-            });
+            // It opens on its root page, with nothing left open from before.
+            self.dash_reset();
+            // The quick controls' snapshot is read at startup only: read it
+            // again now that the sidebar is open.
+            services::quick::refresh();
             self.dash_slider[0].set((self.model.brightness.percent as f32 / 100.0).clamp(0.0, 1.0));
             self.dash_slider[1].set(self.model.audio.volume.clamp(0.0, 1.0));
             self.dash_slider[2].set(self.model.audio.mic_volume.clamp(0.0, 1.0));
-            self.model.dashboard.slider_focus = None;
             let connector = self
                 .outs
                 .get(out_idx)
                 .map(|o| o.name.clone())
                 .unwrap_or_default();
             services::brightness_refresh(&self.services, &connector);
-            if self.model.dashboard.bt_open {
-                services::bt_scan_start(&self.services);
-            }
         }
         self.apply_dashboard_zone();
         self.dirty_all();
@@ -1497,6 +1469,8 @@ impl AppState {
             self.model.dashboard.wifi_edit = None;
             self.model.dashboard.wifi_pass.clear();
             self.model.dashboard.wifi_since = None;
+            self.model.dashboard.power_menu = false;
+            self.model.dashboard.name_edit = None;
         }
         // The picker keeps its thumbnails through the close fade: the cards
         // fade and scale out with the chrome (and a toggle mid-fade reopens

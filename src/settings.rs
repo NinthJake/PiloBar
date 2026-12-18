@@ -109,6 +109,8 @@ pub struct Settings {
     pub clock_24h: bool,
     pub clock_show: String,
     pub clock_short_day: bool,
+    /// The control center header's name; empty means the account's own.
+    pub dash_name: String,
     pub week_starts_monday: bool,
     pub week_numbers: bool,
     pub calendar_holidays: bool,
@@ -140,6 +142,7 @@ impl Default for Settings {
             clock_24h: CONFIG.clock_24h,
             clock_show: CONFIG.clock_show.key().to_string(),
             clock_short_day: CONFIG.clock_short_day,
+            dash_name: String::new(),
             week_starts_monday: CONFIG.week_starts_monday,
             week_numbers: CONFIG.week_numbers,
             calendar_holidays: CONFIG.calendar_holidays,
@@ -420,6 +423,13 @@ pub fn clock_show() -> ClockShow {
 }
 pub fn clock_short_day() -> bool {
     with(|s| s.clock_short_day)
+}
+/// The control center header's name; empty means the account's own.
+pub fn dash_name() -> String {
+    with(|s| s.dash_name.trim().to_string())
+}
+pub fn set_dash_name(name: &str) {
+    update(|s| s.dash_name = name.trim().to_string());
 }
 pub fn week_starts_monday() -> bool {
     with(|s| s.week_starts_monday)

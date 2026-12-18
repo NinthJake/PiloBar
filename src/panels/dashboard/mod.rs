@@ -1,18 +1,23 @@
-//! The control dashboard: a right-edge sidebar with Wi-Fi/Bluetooth split
-//! buttons, brightness/volume/microphone sliders and the notification history.
+//! The control center: a right-edge sidebar laid out like a phone's quick
+//! settings. The root has a header (avatar, name, host, four buttons), four
+//! split rows in two columns (Wi-Fi, Bluetooth, VPN, Energy), three slider
+//! pills (brightness, volume, microphone), the notification history and a
+//! date footer. Each row's chevron pushes a second page (Wi-Fi, Bluetooth,
+//! Sound, Energy, VPN) that slides in from the right; its back arrow pops it.
 //!
 //! It is built on its own layer surface (`Kind::Dashboard`), not the shared
 //! panel overlay: the sidebar is the same width every frame, its content
 //! slides in from the right, and its exclusive zone steps with the slide so
 //! Hyprland pushes tiled windows instead of them snapping at the end.
 //!
-//! Material 3: the two radios are split buttons on one line (leading toggles
-//! the radio, trailing expands), the sliders keep their icon inside the track
-//! and every section on a `SHAPE_LG` surface. The surface is joined to the
-//! bar: it starts exactly at the bar's edge and uses the bar's own fill at the
-//! bar's opacity. The "Control" header and the split buttons stay pinned; the
-//! column below them scrolls (offscreen + blit, the scene has no clip) when it
-//! cannot fit above the pinned history.
+//! The surface is joined to the bar: it starts exactly at the bar's edge and
+//! uses the bar's own fill at the bar's opacity. Only the sidebar's width is
+//! ever on the surface, and the scene has no clip, so a page leaving to the
+//! left is shifted with [`shift_x`], which clips every mark at x = 0 and gives
+//! text its true origin back through `Item::Text::dx`. The header, the
+//! history and the footer stay pinned; the column between them (the root's
+//! rows and pills, or a page's body) scrolls (offscreen + blit, from an
+//! offscreen buffer) when it cannot fit.
 
 pub mod bt;
 pub mod wifi;
@@ -20,8 +25,9 @@ pub mod wifi;
 use crate::app::surface::Hit;
 use crate::app::AppState;
 use crate::config::{self, glyph, Edge};
-use crate::model::{NotifHistory, Target};
-use crate::ui::components::{self, Button};
+use crate::model::{DashPage, NotifHistory, PowerAction, Target};
+use crate::services::quick::{self, PowerProfile, PowerState};
+use crate::ui::components::{self, Button, SplitRow};
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::Family;
 use crate::ui::scene::node::Pad;
@@ -31,10 +37,10 @@ use crate::ui::scene::{
 };
 use crate::ui::theme::{self, Feedback};
 
-const PAD: u32 = 16;
-const GAP: u32 = 8;
-/// The split-button row.
-const SPLIT_H: u32 = 40;
+const PAD: u32 = 12;
+const GAP: u32 = 12;
+/// A split row, the header and the footer.
+const ROW_H: u32 = 48;
 /// A group header and every dashboard list row: M3's minimum touch target.
 const GROUP_HEAD_H: u32 = 48;
 /// The expanded body's horizontal inset.
@@ -43,21 +49,35 @@ const BODY_PAD: u32 = 12;
 const NOTIF_ROW_H: u32 = 48;
 const NOTIF_GAP: u32 = 4;
 pub const MAX_NOTIF_ROWS: usize = 9;
+/// A page's top row (the back arrow and its title).
+const PAGE_HEAD_H: u32 = 40;
+/// The footer's height.
+const FOOTER_H: u32 = 48;
+/// The header's avatar and its four buttons.
+const AVATAR: u32 = 44;
+const HEAD_BTN: u32 = 32;
+/// Room beside the name in the header: the avatar, the three gaps around
+/// the name, and the four buttons with three small gaps between them.
+const HEAD_SIDE: u32 = AVATAR + 3 * theme::SPACE_MD + 4 * HEAD_BTN + 3 * theme::SPACE_XS;
+/// The power button's menu.
+const POWER_W: u32 = 200;
 
 fn history_height(rows: usize) -> u32 {
     rows as u32 * NOTIF_ROW_H + NOTIF_GAP * rows.saturating_sub(1) as u32
 }
 
-/// How the dashboard's section column is presented when it does not fit.
+/// How the sidebar's scrolling column is presented when it does not fit.
 #[derive(Clone, Copy, Debug)]
 pub struct DashScroll {
-    /// `items[1..fixed_end]` is the section column, in content coordinates.
+    /// `items[1..fixed_end]` is the column, in content coordinates.
     pub fixed_end: usize,
     /// Height of that column.
     pub content_h: u32,
     /// Current scroll in pixels.
     pub scroll: u32,
-    /// Where the column is shown (the history keeps everything below).
+    /// Where the column is shown; `x` is where content x = 0 lands (a page
+    /// sliding out from the root has a negative one).
+    pub x: i32,
     pub viewport: Rect,
 }
 
@@ -66,6 +86,184 @@ pub struct DashboardScene {
     pub hits: Vec<Hit>,
     pub input: Vec<[i32; 4]>,
     pub scroll: Option<DashScroll>,
+}
+
+/// The four split rows' cells, two columns wide, from the grid's own origin.
+pub fn split_cells(inner: u32) -> [Rect; 4] {
+    let rw = inner.saturating_sub(GAP) / 2;
+    let mut cells = Vec::with_capacity(4);
+    for row in 0..2 {
+        for col in 0..2 {
+            cells.push(Rect::new(
+                col * (rw + GAP),
+                row * (ROW_H + GAP),
+                rw,
+                ROW_H,
+            ));
+        }
+    }
+    [cells[0], cells[1], cells[2], cells[3]]
+}
+
+/// What the Wi-Fi and Bluetooth rows say under their title.
+pub fn wifi_summary(n: &crate::model::NetState) -> String {
+    if !n.powered {
+        "Off".into()
+    } else if n.connected && !n.wired && !n.ssid.is_empty() {
+        n.ssid.clone()
+    } else if n.connected && n.wired {
+        "Wired".into()
+    } else if n.iface.is_empty() && n.networks.is_empty() && n.backend == crate::model::NetBackend::Unknown {
+        "Unavailable".into()
+    } else {
+        "Not connected".into()
+    }
+}
+
+pub fn bt_summary(bt: &crate::model::BtState) -> String {
+    if !bt.available {
+        return "Unavailable".into();
+    }
+    if !bt.powered {
+        return "Off".into();
+    }
+    bt.devices
+        .iter()
+        .find(|d| d.connected)
+        .map(|d| {
+            if d.name.is_empty() {
+                d.address.clone()
+            } else {
+                d.name.clone()
+            }
+        })
+        .unwrap_or_else(|| "On".into())
+}
+
+/// The Energy row's subtitle: the profile with a capital first letter, or
+/// "Unavailable".
+pub fn energy_summary(power: &PowerState) -> String {
+    power
+        .current
+        .map_or_else(|| "Unavailable".into(), |p| p.title().to_string())
+}
+
+/// Today's date in long form, "Friday 27 November".
+pub fn long_date(y: i32, m: u32, d: u32) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let wd = crate::model::weekday(y, m + 1, d) as usize;
+    format!("{} {} {}", DAYS[wd], d, MONTHS[m.min(11) as usize])
+}
+
+/// Move a display list `dx` px sideways, which may be negative: a page
+/// leaving to the left. The surface only holds `0..w`, and rects cannot carry
+/// a negative x, so an item wholly left of 0 is dropped and one straddling
+/// the edge is clipped to what stays. Text keeps its true left edge in
+/// `Item::Text::dx`, so glyphs slide out instead of sticking to the edge.
+pub fn shift_x(items: &mut Vec<Item>, dx: i32) {
+    if dx == 0 {
+        return;
+    }
+    let mut keep = Vec::with_capacity(items.len());
+    for mut it in items.drain(..) {
+        let (x, w) = match &it {
+            Item::Rect { rect, .. } | Item::Text { rect, .. } | Item::Icon { rect, .. } => {
+                (rect.x as i32 + dx, rect.w as i32)
+            }
+            Item::Image { rect, .. } => (rect.x as i32 + dx, rect.w as i32),
+            Item::Shape { .. } | Item::Line { .. } => (i32::MAX, 0),
+        };
+        if x != i32::MAX {
+            let right = x + w;
+            if right <= 0 {
+                continue;
+            }
+            if x < 0 {
+                let visible = right.max(0) as u32;
+                match &mut it {
+                    Item::Text { rect, dx: off, halign, .. } => {
+                        let (new_w, new_off) = match halign {
+                            // The glyph origin is the box's left edge.
+                            crate::ui::scene::HAlign::Left => (visible, x),
+                            // The box's right edge is the glyph's right edge.
+                            crate::ui::scene::HAlign::Right => (visible, 0),
+                            // Only the centre matters: carry it in `dx`.
+                            crate::ui::scene::HAlign::Center => (0, x + w / 2),
+                        };
+                        rect.x = 0;
+                        rect.w = new_w;
+                        if new_off != 0 {
+                            *off = new_off;
+                        }
+                    }
+                    Item::Rect { rect, .. } | Item::Icon { rect, .. } => {
+                        rect.x = 0;
+                        rect.w = visible;
+                    }
+                    Item::Image { rect, clip, .. } => {
+                        rect.x = 0;
+                        rect.w = visible;
+                        if let Some(c) = clip {
+                            c.x = c.x.saturating_sub(visible.saturating_sub(rect.w));
+                        }
+                    }
+                    Item::Shape { .. } | Item::Line { .. } => {}
+                }
+                keep.push(it);
+                continue;
+            }
+            match &mut it {
+                Item::Rect { rect, .. } | Item::Text { rect, .. } | Item::Icon { rect, .. } => {
+                    rect.x = x as u32;
+                }
+                Item::Image { rect, .. } => rect.x = x as u32,
+                Item::Shape { .. } | Item::Line { .. } => {}
+            }
+            keep.push(it);
+            continue;
+        }
+        let f = dx as f32;
+        match &mut it {
+            Item::Shape { points, .. } => {
+                *points = std::sync::Arc::new(points.iter().map(|(px, py)| (*px + f, *py)).collect());
+            }
+            Item::Line { x0, x1, .. } => {
+                *x0 += f;
+                *x1 += f;
+            }
+            _ => {}
+        }
+        keep.push(it);
+    }
+    *items = keep;
+}
+
+/// Where a level of the page stack sits, in px from the surface's left: the
+/// root is level 0, the page above it level 1.
+pub fn level_x(level: u32, slide: i32, w: u32) -> i32 {
+    (level * w) as i32 - slide
 }
 
 pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
@@ -78,27 +276,500 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     let tk = theme::t();
     let ctx = scene::Ctx { fonts: &app.fonts };
     let edge = crate::settings::edge();
+    let d = &app.model.dashboard;
+    // The slide in px: the root is this far left, the page above it the rest
+    // of the width to the right, so the two always meet at one seam.
+    let slide = (d.page_t.value().clamp(0.0, 1.0) * w as f32).round() as i32;
+    let at_root = d.pages.page.is_none();
 
-    // The "Control" row and the split buttons stay pinned; the column below
-    // them scrolls if needed.
-    let head = head_row(app, inner);
-    let head_h = head.measure(&ctx).h;
-    let split = split_row(app, inner);
-    let viewport_top = PAD + head_h + GAP + SPLIT_H + GAP;
+    // Joined to the bar: only the corners away from the bar are rounded, and
+    // the fill is the bar's own so the join has no seam.
+    let (tl, bl) = match edge {
+        Edge::Top => (0.0, theme::SHAPE_LG),
+        Edge::Bottom => (theme::SHAPE_LG, 0.0),
+    };
+    let card: Node = Frame::new(Node::Spacer)
+        .size(w, h)
+        .corners(Corners {
+            tl,
+            bl,
+            tr: 0.0,
+            br: 0.0,
+        })
+        .bg(config::alpha(
+            tk.surface_container_base(),
+            crate::settings::opacity().clamp(0.0, 1.0),
+        ))
+        .tag(Target::PanelBody)
+        .into();
 
+    // The scrolling column lives in content coordinates; everything else is
+    // placed on the surface here.
+    let mut column: Option<(Node, u32, Rect, i32)> = None;
+    let mut pinned: Vec<Item> = Vec::new();
+    let place = |items: &mut Vec<Item>, node: &Node, rect: Rect, dx: i32| {
+        let mut part = scene::layout(node, rect, &app.fonts);
+        shift_x(&mut part, dx);
+        items.append(&mut part);
+    };
+
+    // ------------------------------------------------------------ the root --
+    let root_x = level_x(0, slide, w);
+    if root_x + w as i32 > 0 {
+        place(
+            &mut pinned,
+            &header_row(app, inner),
+            Rect::new(PAD, PAD, inner, ROW_H),
+            root_x,
+        );
+        let sections = root_sections(app, inner);
+        let sections_h = sections.measure(&ctx).h;
+        // The history group: one row minimum, the rest of the space when the
+        // section column fits. Header + the group body's inset (4 + 10).
+        let notif_chrome = GROUP_HEAD_H + 14;
+        let viewport_top = PAD + ROW_H + GAP;
+        let natural_top = viewport_top + sections_h + GAP;
+        // The footer is pinned; the history ends a gap above it.
+        let floor = h.saturating_sub(PAD + FOOTER_H + GAP);
+        let natural_avail = floor.saturating_sub(natural_top + notif_chrome);
+        let (rows, top) = if natural_avail >= NOTIF_ROW_H {
+            let rows = (((natural_avail + NOTIF_GAP) / (NOTIF_ROW_H + NOTIF_GAP)) as usize)
+                .clamp(1, MAX_NOTIF_ROWS);
+            (rows, natural_top)
+        } else {
+            // Pin one history row above the footer and scroll the column.
+            let notif_h = notif_chrome + NOTIF_ROW_H;
+            (1, floor.saturating_sub(notif_h))
+        };
+        let list_h = history_height(rows);
+        d.history_rows.set(rows);
+
+        let viewport = Rect::new(
+            0,
+            viewport_top,
+            w,
+            top.saturating_sub(GAP + viewport_top),
+        );
+        let scroll_max = sections_h.saturating_sub(viewport.h);
+        if at_root && scroll_max > 0 {
+            column = Some((sections, sections_h, viewport, root_x));
+        } else {
+            place(
+                &mut pinned,
+                &sections,
+                Rect::new(PAD, viewport_top, inner, sections_h),
+                root_x,
+            );
+        }
+
+        // The notification history is its own pinned group. The wheel
+        // viewport goes in before the rows: hits resolve last-match-first,
+        // so the rows and their × come after it (T20's rule).
+        let notif = notifications_group(app, inner, rows);
+        let notif_h = notif.measure(&ctx).h;
+        let list_w = inner.saturating_sub(BODY_PAD * 2);
+        place(
+            &mut pinned,
+            &crate::ui::scene::RectNode::new()
+                .size(list_w, list_h)
+                .tag(Target::DashHistory)
+                .into(),
+            Rect::new(PAD + BODY_PAD, top + GROUP_HEAD_H, list_w, list_h),
+            root_x,
+        );
+        place(
+            &mut pinned,
+            &notif,
+            Rect::new(PAD, top, inner, notif_h),
+            root_x,
+        );
+        place(
+            &mut pinned,
+            &footer_row(app, inner),
+            Rect::new(PAD, h.saturating_sub(PAD + FOOTER_H), inner, FOOTER_H),
+            root_x,
+        );
+    }
+
+    // -------------------------------------------------- the page above it --
+    if let Some(page) = d.pages.upper() {
+        let page_x = level_x(1, slide, w);
+        place(
+            &mut pinned,
+            &page_head(app, page),
+            Rect::new(PAD, PAD, inner, PAGE_HEAD_H),
+            page_x,
+        );
+        let body = page_body(app, page, inner);
+        let content_h = body.measure(&ctx).h;
+        let viewport_top = PAD + PAGE_HEAD_H + GAP;
+        let viewport = Rect::new(0, viewport_top, w, h.saturating_sub(PAD + viewport_top));
+        let scroll_max = content_h.saturating_sub(viewport.h);
+        if !at_root && scroll_max > 0 {
+            column = Some((body, content_h, viewport, page_x));
+        } else {
+            place(
+                &mut pinned,
+                &body,
+                Rect::new(PAD, viewport_top, inner, content_h),
+                page_x,
+            );
+        }
+    }
+
+    // The display list: the card, then the scrolling column in content
+    // coordinates, then everything pinned.
+    let mut items = scene::layout(&card, Rect::new(0, 0, w, h), &app.fonts);
+    let mut scroll = None;
+    if let Some((node, content_h, viewport, x)) = column {
+        // Content coordinates: the renderer lifts the band into the viewport
+        // and puts it at `x`, so the column's own page slide never touches it.
+        let mut part = scene::layout(&node, Rect::new(PAD, 0, inner, content_h), &app.fonts);
+        items.append(&mut part);
+        let _ = x;
+        let scroll_max = content_h.saturating_sub(viewport.h);
+        let cur = d.fixed_scroll.get().min(scroll_max);
+        d.fixed_scroll.set(cur);
+        d.fixed_scroll_max.set(scroll_max);
+        scroll = Some(DashScroll {
+            fixed_end: items.len(),
+            content_h,
+            scroll: cur,
+            x,
+            viewport,
+        });
+    } else {
+        d.fixed_scroll.set(0);
+        d.fixed_scroll_max.set(0);
+    }
+    items.append(&mut pinned);
+
+    // BlueZ's pairing prompt is a dialog on the dashboard's own surface. The
+    // scrim blocks the page below but answers nothing: only the two buttons
+    // reply to bluetoothctl, as before.
+    if let Some(dialog) = pairing_dialog(app, w) {
+        items.extend(scene::layout(
+            &components::scrim(Target::PanelBody),
+            Rect::new(0, 0, w, h),
+            &app.fonts,
+        ));
+        let m = dialog.measure(&ctx);
+        let dx = w.saturating_sub(m.w) / 2;
+        let dy = h.saturating_sub(m.h) / 2;
+        items.extend(scene::layout(
+            &dialog,
+            Rect::new(dx, dy, m.w, m.h),
+            &app.fonts,
+        ));
+    } else if let Some((scrim, menu)) = power_menu(app, w) {
+        // The power button's choices, or its confirm row, over a scrim that
+        // answers "cancel": anything else tapped puts the menu away.
+        items.extend(scene::layout(
+            &scrim,
+            Rect::new(0, 0, w, h),
+            &app.fonts,
+        ));
+        let m = menu.measure(&ctx);
+        let x = w.saturating_sub(PAD + m.w);
+        let y = (PAD + ROW_H + theme::SPACE_XS)
+            .min(h.saturating_sub(PAD + m.h));
+        items.extend(scene::layout(
+            &menu,
+            Rect::new(x, y, m.w, m.h),
+            &app.fonts,
+        ));
+    }
+
+    // Slide: content enters from the right edge while the surface keeps its
+    // width (so no buffer reallocation and no Configure per frame).
+    let t = app.panel_t.value().clamp(0.0, 1.0);
+    let x_off = ((1.0 - t) * w as f32).round() as u32;
+    if x_off > 0 {
+        scene::translate_items(&mut items, x_off, 0);
+    }
+
+    let mut hits = Vec::new();
+    for (idx, it) in items.iter().enumerate() {
+        let Some((rect, target)) = hit_of(it) else {
+            continue;
+        };
+        if let Some(sc) = scroll.filter(|sc| idx >= 1 && idx < sc.fixed_end) {
+            // Content coordinates -> the viewport, clipped to it and to the
+            // surface's left edge (the column's page may be sliding out).
+            let left = (rect.x as i32 + sc.x).max(0);
+            let right = (rect.right() as i32 + sc.x).min(w as i32);
+            let top_src = rect.y.max(sc.scroll);
+            let bottom_src = rect.bottom().min(sc.scroll + sc.viewport.h);
+            if right <= left || bottom_src <= top_src {
+                continue;
+            }
+            let r = Rect::intersect(
+                Rect::new(
+                    left as u32,
+                    sc.viewport.y + (top_src - sc.scroll),
+                    (right - left) as u32,
+                    bottom_src - top_src,
+                ),
+                sc.viewport,
+            );
+            if r.w == 0 || r.h == 0 {
+                continue;
+            }
+            hits.push(Hit {
+                rect: r,
+                target: target.clone(),
+            });
+        } else {
+            hits.push(Hit {
+                rect,
+                target: target.clone(),
+            });
+        }
+    }
+    let visible_w = w.saturating_sub(x_off);
+    let input = if visible_w == 0 {
+        Vec::new()
+    } else {
+        vec![[x_off as i32, 0, visible_w as i32, h as i32]]
+    };
+    Some(DashboardScene {
+        items,
+        hits,
+        input,
+        scroll,
+    })
+}
+
+/// The header: avatar, the name over the computer's short hostname, and
+/// four round buttons (rename, Settings, lock, power). While the name is
+/// being edited the name line is a text field.
+fn header_row(app: &AppState, inner: u32) -> Node {
+    let d = &app.model.dashboard;
+    let saved = crate::settings::dash_name();
+    let name = if saved.is_empty() {
+        d.default_name.clone()
+    } else {
+        saved
+    };
+    let host = d.hostname.clone();
+    header_row_parts(
+        &app.fonts,
+        inner,
+        &name,
+        &host,
+        d.name_edit.as_deref(),
+        avatar(app).map(|px| ImageNode::new(px).size(AVATAR).radius(theme::SHAPE_FULL)),
+        &|t| app.panel_feedback(t),
+    )
+}
+
+fn header_row_parts(
+    fonts: &crate::ui::render::font::FontSet,
+    inner: u32,
+    name: &str,
+    host: &str,
+    editing: Option<&str>,
+    avatar: Option<ImageNode>,
+    feedback: &dyn Fn(&Target) -> Feedback,
+) -> Node {
+    let tk = theme::t();
+    let text_w = inner.saturating_sub(HEAD_SIDE);
+    let mut row = Row::new().gap(theme::SPACE_MD);
+    let avatar: Node = match avatar {
+        Some(img) => img.into(),
+        None => Frame::new(
+            TextNode::new(glyph::USER)
+                .size(config::FONT_SIZE)
+                .family(Family::Mono)
+                .color(tk.on_surface_variant),
+        )
+        .size(AVATAR, AVATAR)
+        .radius(theme::SHAPE_FULL)
+        .bg(tk.surface_container_highest)
+        .into(),
+    };
+    row = row.child(avatar);
+    let name_line: Node = match editing {
+        Some(typed) => {
+            let empty = typed.is_empty();
+            Frame::new(
+                TextNode::new(if empty { "Name".to_string() } else { typed.to_string() })
+                    .size(theme::TYPE_BODY_MEDIUM)
+                    .tracking(theme::TRACK_BODY)
+                    .family(Family::Sans)
+                    .color(if empty {
+                        tk.on_surface_variant
+                    } else {
+                        tk.on_surface
+                    }),
+            )
+            .insets(Insets::xh(theme::SPACE_MD, 0))
+            .size(text_w, 28)
+            .radius(theme::SHAPE_SM)
+            .bg(tk.surface_container_highest)
+            .border(2.0, tk.primary)
+            .tag(Target::DashNameField)
+            .into()
+        }
+        None => TextNode::new(crate::panels::elide(
+            Family::Sans,
+            name,
+            text_w,
+            fonts,
+            theme::TYPE_TITLE_MEDIUM,
+        ))
+        .size(theme::TYPE_TITLE_MEDIUM)
+        .tracking(theme::TRACK_TITLE)
+        .family(Family::Sans)
+        .color(tk.on_surface)
+        .into(),
+    };
+    let text = Column::new().gap(1).child(name_line).child(
+        TextNode::new(crate::panels::elide(
+            Family::Sans,
+            host,
+            text_w,
+            fonts,
+            theme::TYPE_BODY_SMALL,
+        ))
+        .size(theme::TYPE_BODY_SMALL)
+        .tracking(theme::TRACK_BODY)
+        .family(Family::Sans)
+        .color(tk.on_surface_variant),
+    );
+    row = row.child(text).spacer();
+    let mut buttons = Row::new().gap(theme::SPACE_XS);
+    for (g, target) in [
+        (glyph::PENCIL, Target::DashName),
+        (glyph::SETTINGS, Target::DashSettings),
+        (glyph::LOCK, Target::DashLock),
+        (glyph::SHUTDOWN, Target::DashPower),
+    ] {
+        let selected = matches!(target, Target::DashName) && editing.is_some();
+        buttons = buttons.child(components::icon_button_colored(
+            feedback(&target),
+            g,
+            target,
+            selected,
+            tk.on_surface_variant,
+            HEAD_BTN,
+        ));
+    }
+    row.child(buttons).into()
+}
+
+/// The user's avatar image when one of the usual files exists; read through
+/// the icon store, which decodes and caches it.
+fn avatar(app: &AppState) -> Option<crate::model::IconPx> {
+    let home = std::env::var_os("HOME")?;
+    let home = std::path::PathBuf::from(home);
+    let mut names: Vec<String> = Vec::new();
+    let face = home.join(".face");
+    if face.is_file() {
+        names.push(face.to_string_lossy().into_owned());
+    }
+    let face_icon = home.join(".face.icon");
+    if let Ok(text) = std::fs::read_to_string(&face_icon) {
+        if let Some(icon) = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("Icon="))
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            names.push(icon.to_string());
+        }
+    }
+    let by_id = home
+        .join(".local/share/avatars")
+        .join(unsafe { libc::getuid() }.to_string());
+    if by_id.is_file() {
+        names.push(by_id.to_string_lossy().into_owned());
+    }
+    names
+        .into_iter()
+        .find_map(|n| app.icons.get(&n, AVATAR * 2))
+}
+
+/// The four split rows, two columns of two.
+fn split_grid(app: &AppState, inner: u32) -> Node {
+    let n = &app.model.net;
+    let bt = &app.model.bt;
+    let [c0, c1, c2, c3] = split_cells(inner);
+    let row = |cell: Rect, r: SplitRow| components::split_row(&app.fonts, SplitRow { width: cell.w, ..r });
+    let lead = |t: &Target| app.panel_feedback(t);
+    let trail = |t: &Target| app.panel_feedback(t);
+    let wifi = row(c0, SplitRow {
+        width: 0,
+        height: ROW_H,
+        glyph: glyph::WIFI,
+        title: "Wi-Fi",
+        supporting: &wifi_summary(n),
+        on: n.powered,
+        enabled: true,
+        leading: Some(Target::DashWifiRadio),
+        trailing: Some(Target::DashWifi),
+        lead_feedback: lead(&Target::DashWifiRadio),
+        trail_feedback: trail(&Target::DashWifi),
+    });
+    let bluetooth = row(c1, SplitRow {
+        width: 0,
+        height: ROW_H,
+        glyph: glyph::BLUETOOTH,
+        title: "Bluetooth",
+        supporting: &bt_summary(bt),
+        on: bt.available && bt.powered,
+        enabled: true,
+        leading: Some(Target::DashBtRadio),
+        trailing: Some(Target::DashBt),
+        lead_feedback: lead(&Target::DashBtRadio),
+        trail_feedback: trail(&Target::DashBt),
+    });
+    // A placeholder the user asked for: there is no VPN control yet.
+    let vpn = row(c2, SplitRow {
+        width: 0,
+        height: ROW_H,
+        glyph: glyph::KEY,
+        title: "VPN",
+        supporting: "Not connected",
+        on: false,
+        enabled: false,
+        leading: None,
+        trailing: None,
+        lead_feedback: Feedback::default(),
+        trail_feedback: Feedback::default(),
+    });
+    let energy = row(c3, SplitRow {
+        width: 0,
+        height: ROW_H,
+        glyph: glyph::BOLT,
+        title: "Energy",
+        supporting: &energy_summary(&quick::power_state()),
+        on: quick::power_state().available(),
+        enabled: true,
+        leading: None,
+        trailing: Some(Target::DashEnergy),
+        lead_feedback: Feedback::default(),
+        trail_feedback: trail(&Target::DashEnergy),
+    });
+    let left = Column::new().gap(GAP).align(Align::Stretch).child(wifi).child(vpn);
+    let right = Column::new()
+        .gap(GAP)
+        .align(Align::Stretch)
+        .child(bluetooth)
+        .child(energy);
+    Row::new()
+        .gap(GAP)
+        .align(Align::Start)
+        .child(left)
+        .child(right)
+        .into()
+}
+
+/// The root's scrolling column: the rows and the three slider pills.
+fn root_sections(app: &AppState, inner: u32) -> Node {
     let mut sections = Column::new().gap(GAP).align(Align::Stretch);
-    if app.model.dashboard.wifi_open {
-        sections = sections.child(body_group(
-            inner,
-            wifi::build(app, inner.saturating_sub(BODY_PAD * 2)),
-        ));
-    }
-    if app.model.dashboard.bt_open {
-        sections = sections.child(body_group(
-            inner,
-            bt::build(app, inner.saturating_sub(BODY_PAD * 2)),
-        ));
-    }
+    sections = sections.child(split_grid(app, inner));
     if app.model.brightness.available {
         sections = sections.child(slider_pill_row(app, inner, 0));
     } else {
@@ -130,256 +801,228 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
             "No microphone (PipeWire/pactl)",
         ));
     }
-    let sections: Node = sections.into();
-    let sections_h = sections.measure(&ctx).h;
-
-    // The history group: one row minimum, the rest of the space when the
-    // section column fits.
-    // Header + the group body's top/bottom inset (4 + 10).
-    let notif_chrome = GROUP_HEAD_H + 14;
-    let natural_top = viewport_top + sections_h + GAP;
-    let natural_avail = h.saturating_sub(natural_top + PAD + notif_chrome);
-    let (rows, top) = if natural_avail >= NOTIF_ROW_H {
-        let rows = (((natural_avail + NOTIF_GAP) / (NOTIF_ROW_H + NOTIF_GAP)) as usize)
-            .clamp(1, MAX_NOTIF_ROWS);
-        (rows, natural_top)
-    } else {
-        // Pin one history row at the bottom and scroll the section column.
-        let notif_h = notif_chrome + NOTIF_ROW_H;
-        (1, h.saturating_sub(PAD + notif_h))
-    };
-    let list_h = history_height(rows);
-    app.model.dashboard.history_rows.set(rows);
-
-    let viewport = Rect::new(0, viewport_top, w, top.saturating_sub(GAP + viewport_top));
-    let scroll_max = sections_h.saturating_sub(viewport.h);
-    let scroll = app.model.dashboard.fixed_scroll.get().min(scroll_max);
-    app.model.dashboard.fixed_scroll.set(scroll);
-    app.model.dashboard.fixed_scroll_max.set(scroll_max);
-    let scrolled = scroll_max > 0;
-
-    // Joined to the bar: only the corners away from the bar are rounded, and
-    // the fill is the bar's own so the join has no seam.
-    let (tl, bl) = match edge {
-        Edge::Top => (0.0, theme::SHAPE_LG),
-        Edge::Bottom => (theme::SHAPE_LG, 0.0),
-    };
-    let card: Node = Frame::new(Node::Spacer)
-        .size(w, h)
-        .corners(Corners {
-            tl,
-            bl,
-            tr: 0.0,
-            br: 0.0,
-        })
-        .bg(config::alpha(
-            tk.surface_container_base(),
-            crate::settings::opacity().clamp(0.0, 1.0),
-        ))
-        .tag(Target::PanelBody)
-        .into();
-    let mut items = scene::layout(&card, Rect::new(0, 0, w, h), &app.fonts);
-
-    // The section column lives in content coordinates when it scrolls; the
-    // renderer lifts it into the viewport from an offscreen buffer.
-    let sections_y = if scrolled { 0 } else { viewport_top };
-    let mut section_items = scene::layout(
-        &sections,
-        Rect::new(PAD, sections_y, inner, sections_h),
-        &app.fonts,
-    );
-    items.append(&mut section_items);
-    let fixed_end = items.len();
-
-    let mut head_items = scene::layout(&head, Rect::new(PAD, PAD, inner, head_h), &app.fonts);
-    items.append(&mut head_items);
-    let mut split_items = scene::layout(
-        &split,
-        Rect::new(PAD, PAD + head_h + GAP, inner, SPLIT_H),
-        &app.fonts,
-    );
-    items.append(&mut split_items);
-
-    // The notification history is its own pinned group. The wheel viewport
-    // goes in before the rows: hits resolve last-match-first, so the rows and
-    // their × come after it (T20's rule).
-    let notif = notifications_group(app, inner, rows);
-    let notif_h = notif.measure(&ctx).h;
-    items.push(Item::Rect {
-        rect: Rect::new(
-            PAD + BODY_PAD,
-            top + GROUP_HEAD_H,
-            inner.saturating_sub(BODY_PAD * 2),
-            list_h,
-        ),
-        style: Default::default(),
-        tag: Some(Target::DashHistory),
-    });
-    let mut notif_items = scene::layout(&notif, Rect::new(PAD, top, inner, notif_h), &app.fonts);
-    items.append(&mut notif_items);
-
-    // BlueZ's pairing prompt is a dialog on the dashboard's own surface. The
-    // scrim blocks the page below but answers nothing: only the two buttons
-    // reply to bluetoothctl, as before.
-    if let Some(dialog) = pairing_dialog(app, w) {
-        items.extend(scene::layout(
-            &components::scrim(Target::PanelBody),
-            Rect::new(0, 0, w, h),
-            &app.fonts,
-        ));
-        let m = dialog.measure(&ctx);
-        let dx = w.saturating_sub(m.w) / 2;
-        let dy = h.saturating_sub(m.h) / 2;
-        items.extend(scene::layout(
-            &dialog,
-            Rect::new(dx, dy, m.w, m.h),
-            &app.fonts,
-        ));
-    }
-
-    // Slide: content enters from the right edge while the surface keeps its
-    // width (so no buffer reallocation and no Configure per frame).
-    let t = app.panel_t.value().clamp(0.0, 1.0);
-    let x_off = ((1.0 - t) * w as f32).round() as u32;
-    if x_off > 0 {
-        scene::translate_items(&mut items, x_off, 0);
-    }
-
-    let mut hits = Vec::new();
-    for (idx, it) in items.iter().enumerate() {
-        let Some((rect, target)) = hit_of(it) else {
-            continue;
-        };
-        if scrolled && idx >= 1 && idx < fixed_end {
-            // Content coordinates -> the viewport, clipped to it.
-            let top_src = rect.y.max(scroll);
-            let bottom_src = rect.bottom().min(scroll + viewport.h);
-            if bottom_src <= top_src {
-                continue;
-            }
-            let r = Rect::intersect(
-                Rect::new(
-                    rect.x,
-                    viewport.y + (top_src - scroll),
-                    rect.w,
-                    bottom_src - top_src,
-                ),
-                viewport,
-            );
-            if r.w == 0 || r.h == 0 {
-                continue;
-            }
-            hits.push(Hit {
-                rect: r,
-                target: target.clone(),
-            });
-        } else {
-            hits.push(Hit {
-                rect,
-                target: target.clone(),
-            });
-        }
-    }
-    let visible_w = w.saturating_sub(x_off);
-    let input = if visible_w == 0 {
-        Vec::new()
-    } else {
-        vec![[x_off as i32, 0, visible_w as i32, h as i32]]
-    };
-    let scroll = scrolled.then_some(DashScroll {
-        fixed_end,
-        content_h: sections_h,
-        scroll,
-        viewport,
-    });
-    Some(DashboardScene {
-        items,
-        hits,
-        input,
-        scroll,
-    })
+    sections.into()
 }
 
-fn header(text: &str) -> Node {
-    crate::panels::header(text)
-}
-
-fn head_row(app: &AppState, _inner: u32) -> Node {
-    let tk = theme::t();
-    let mut row = Row::new().gap(theme::SPACE_SM).child(header("Control"));
-    let n = app.model.dashboard.history.len();
-    if n > 0 {
-        row = row.child(
-            TextNode::new(format!("{n} notification{}", if n == 1 { "" } else { "s" }))
-                .size(theme::TYPE_LABEL_SMALL)
-                .family(Family::Sans)
-                .tracking(theme::TRACK_LABEL)
-                .color(tk.on_surface_variant),
-        );
-    }
-    row = row.spacer().child(crate::panels::icon_button(
-        glyph::CLOSE,
-        Target::ClosePanel,
-        false,
-        app,
-    ));
-    row.into()
-}
-
-/// The two radio split buttons on one line.
-fn split_row(app: &AppState, inner: u32) -> Node {
-    let bw = inner.saturating_sub(GAP) / 2;
+/// A page's top row: the back arrow and the page's title.
+fn page_head(app: &AppState, page: DashPage) -> Node {
     Row::new()
-        .gap(GAP)
-        .child(wifi_button(app, bw))
-        .child(bt_button(app, bw))
+        .gap(theme::SPACE_MD)
+        .child(components::icon_button_size(
+            app,
+            glyph::LEFT,
+            Target::DashPageBack,
+            false,
+            PAGE_HEAD_H,
+        ))
+        .child(crate::panels::header(page.title()))
         .into()
 }
 
-fn wifi_button(app: &AppState, width: u32) -> Node {
-    let n = &app.model.net;
-    // The label is the current value: the SSID in use, else the radio's name.
-    let label = if n.connected && !n.wired && !n.ssid.is_empty() {
-        n.ssid.clone()
-    } else {
-        "Wi-Fi".to_string()
-    };
-    components::split_button(
-        app,
-        glyph::WIFI,
-        &label,
-        n.powered,
-        app.dash_open[0].value(),
-        Target::DashWifiRadio,
-        Target::DashWifi,
-        width,
-    )
+/// A page's body: the existing section bodies, reused.
+fn page_body(app: &AppState, page: DashPage, inner: u32) -> Node {
+    let body = inner.saturating_sub(BODY_PAD * 2);
+    match page {
+        DashPage::Wifi => body_group(inner, wifi::build(app, body)),
+        DashPage::Bluetooth => body_group(inner, bt::build(app, body)),
+        DashPage::Sound => body_group(inner, crate::panels::sound::body(app, body)),
+        DashPage::Energy => energy_page(app, inner),
+        DashPage::Vpn => Pad::new(hint("VPN is not available yet"))
+            .insets(Insets::xh(theme::SPACE_LG, theme::SPACE_MD))
+            .into(),
+    }
 }
 
-fn bt_button(app: &AppState, width: u32) -> Node {
-    let bt = &app.model.bt;
-    let label = bt
-        .devices
-        .iter()
-        .find(|d| d.connected)
-        .map(|d| {
-            if d.name.is_empty() {
-                d.address.clone()
-            } else {
-                d.name.clone()
+/// The Energy page: the power profiles in one row of equal segments, the
+/// current one selected; without a profile daemon, a one-line notice.
+fn energy_page(app: &AppState, inner: u32) -> Node {
+    let power = quick::power_state();
+    if !power.available() {
+        return Pad::new(hint("Energy control is not available (powerprofilesctl)"))
+            .insets(Insets::xh(theme::SPACE_LG, theme::SPACE_MD))
+            .into();
+    }
+    let choices: Vec<PowerProfile> = if power.choices.is_empty() {
+        PowerProfile::ALL.to_vec()
+    } else {
+        power.choices.clone()
+    };
+    let row = profile_row(&app.fonts, inner, &choices, power.current, &|t| {
+        app.panel_feedback(t)
+    });
+    Pad::new(row)
+        .insets(Insets::xh(theme::SPACE_LG, theme::SPACE_MD))
+        .into()
+}
+
+/// The profile segments for `inner` px: `choices` equal segments with a
+/// small gap, `current` (if among them) on the secondary container with its
+/// own ink, the rest plain; each is tagged `Target::DashProfile`.
+fn profile_row(
+    fonts: &crate::ui::render::font::FontSet,
+    inner: u32,
+    choices: &[PowerProfile],
+    current: Option<PowerProfile>,
+    feedback: &dyn Fn(&Target) -> Feedback,
+) -> Node {
+    let tk = theme::t();
+    let gap = theme::SPACE_XS;
+    let each = inner.saturating_sub(gap * choices.len().saturating_sub(1) as u32)
+        / choices.len().max(1) as u32;
+    let mut row = Row::new().gap(gap).align(Align::Start);
+    for p in choices {
+        let target = Target::DashProfile(*p);
+        let fb = feedback(&target);
+        let selected = current == Some(*p);
+        let (fill, ink) = if selected {
+            (Some(tk.secondary_container), tk.on_secondary_container)
+        } else {
+            (Some(tk.surface_container_high), tk.on_surface_variant)
+        };
+        let label = crate::panels::elide(
+            Family::Sans,
+            p.title(),
+            each.saturating_sub(theme::SPACE_SM * 2),
+            fonts,
+            theme::TYPE_BODY_SMALL,
+        );
+        let mut f = Frame::new(
+            TextNode::new(label)
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
+                .family(Family::Sans)
+                .color(ink),
+        )
+        .insets(Insets::xh(theme::SPACE_SM, 0))
+        .size(each, 40)
+        .radius(theme::SHAPE_FULL)
+        .tag(target);
+        let bg = match fill {
+            Some(c) => fb.over(c, ink),
+            None => fb.veil(ink).unwrap_or(tk.surface_container),
+        };
+        f = f.bg(bg);
+        row = row.child(f);
+    }
+    row.into()
+}
+
+/// The footer: today's date, and a greyed task count that answers nothing
+/// (a placeholder the user asked for).
+fn footer_row(app: &AppState, _inner: u32) -> Node {
+    let (y, m, d) = crate::model::today_ymd();
+    let date = long_date(y, m, d);
+    footer_row_parts(&app.fonts, &date)
+}
+
+fn footer_row_parts(fonts: &crate::ui::render::font::FontSet, date: &str) -> Node {
+    let tk = theme::t();
+    let _ = fonts;
+    Row::new()
+        .gap(theme::SPACE_XS)
+        .child(
+            TextNode::new(date)
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
+                .family(Family::Sans)
+                .color(tk.on_surface),
+        )
+        .child(
+            TextNode::new("· Tasks: 0")
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
+                .family(Family::Sans)
+                .color(config::alpha(tk.on_surface, 0.38)),
+        )
+        .into()
+}
+
+/// The power button's choices (poweroff, reboot, suspend) and, once one is
+/// chosen, the confirm row the launcher footer uses. The scrim under it is
+/// the cancel target, so anything else tapped puts the menu away.
+fn power_menu(app: &AppState, w: u32) -> Option<(Node, Node)> {
+    let tk = theme::t();
+    if !app.model.dashboard.power_menu {
+        return None;
+    }
+    let scrim = components::scrim(Target::PowerCancel);
+    let card: Node = match app.model.power_confirm {
+        Some(action) => {
+            let text_w = POWER_W.saturating_sub(2 * theme::SPACE_MD);
+            let title = format!("Confirm {}?", action.label());
+            let mut col = Column::new()
+                .gap(theme::SPACE_SM)
+                .align(Align::Stretch)
+                .child(
+                    TextNode::new(crate::panels::wrap(
+                        &title,
+                        text_w,
+                        2,
+                        &app.fonts,
+                        theme::TYPE_BODY_MEDIUM,
+                    ))
+                    .size(theme::TYPE_BODY_MEDIUM)
+                    .tracking(theme::TRACK_BODY)
+                    .family(Family::Sans)
+                    .color(tk.on_surface),
+                );
+            col = col.child(
+                Row::new()
+                    .gap(theme::SPACE_SM)
+                    .spacer()
+                    .child(components::button(
+                        Button::Text,
+                        "Cancel",
+                        Target::PowerCancel,
+                        app.panel_feedback(&Target::PowerCancel),
+                    ))
+                    .child(components::button(
+                        Button::Tonal,
+                        "Yes",
+                        Target::PowerConfirm,
+                        app.panel_feedback(&Target::PowerConfirm),
+                    )),
+            );
+            col.into()
+        }
+        None => {
+            let mut col = Column::new().gap(theme::SPACE_XS).align(Align::Stretch);
+            for (g, label, action) in [
+                (glyph::SHUTDOWN, "Shut down", PowerAction::Shutdown),
+                (glyph::REBOOT, "Reboot", PowerAction::Reboot),
+                (glyph::SUSPEND, "Suspend", PowerAction::Suspend),
+            ] {
+                let target = Target::Power(action);
+                col = col.child(dash_item(
+                    app,
+                    POWER_W.saturating_sub(2 * theme::SPACE_MD),
+                    44,
+                    Some(
+                        TextNode::new(g)
+                            .size(config::FONT_SIZE)
+                            .family(Family::Mono)
+                            .color(tk.on_surface_variant)
+                            .into(),
+                    ),
+                    label,
+                    "",
+                    None,
+                    target,
+                ));
             }
-        })
-        .unwrap_or_else(|| "Bluetooth".to_string());
-    components::split_button(
-        app,
-        glyph::BLUETOOTH,
-        &label,
-        bt.powered,
-        app.dash_open[1].value(),
-        Target::DashBtRadio,
-        Target::DashBt,
-        width,
-    )
+            col.into()
+        }
+    };
+    let _ = w;
+    Some((
+        scrim,
+        Frame::new(card)
+            .pad(theme::SPACE_MD)
+            .size(POWER_W, 0)
+            .radius(theme::SHAPE_LG)
+            .bg(tk.surface_container_high)
+            .into(),
+    ))
 }
 
 /// An expanded Wi-Fi/Bluetooth body on its own group surface.
@@ -503,6 +1146,7 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
             focused: app.model.dashboard.slider_focus == Some(i),
             icon_target,
             track,
+            // Every pill has a `>`: Displays, the sound page, the sound page.
             action: Some(action),
             hover_icon,
             hover_action,
@@ -538,7 +1182,7 @@ fn more_button(app: &AppState, target: Target) -> Node {
 }
 
 /// An unavailable brightness/microphone keeps its row, without a pill but
-/// still with its `>` (the Settings Displays page, or the sound panel).
+/// still with its `>` (the Settings Displays page, or the sound page).
 fn unavailable_row(
     app: &AppState,
     inner: u32,
@@ -625,6 +1269,15 @@ fn plain_head(
     Frame::new(row)
         .insets(Insets::xh(BODY_PAD, 0))
         .size(inner, GROUP_HEAD_H)
+        .into()
+}
+
+fn hint(text: &str) -> Node {
+    TextNode::new(text)
+        .size(theme::TYPE_BODY_SMALL)
+        .tracking(theme::TRACK_BODY)
+        .family(Family::Sans)
+        .color(theme::t().on_surface_variant)
         .into()
 }
 
@@ -986,5 +1639,368 @@ fn hit_of(item: &Item) -> Option<(Rect, &Target)> {
             rect, tag: Some(t), ..
         } => Some((*rect, t)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PageStack as DashStack;
+    use crate::ui::render::font::{FontSet, Painter};
+
+    fn fonts() -> FontSet {
+        let first = |list: &[&str]| {
+            list.iter()
+                .find_map(|p| Painter::new(p).ok())
+                .expect("a test font")
+        };
+        FontSet::new(first(crate::config::MONO_FONTS), first(crate::config::SANS_FONTS))
+    }
+
+    fn tagged(items: &[Item], t: &Target) -> Option<Rect> {
+        items.iter().find_map(|i| match i {
+            Item::Rect {
+                rect, tag: Some(x), ..
+            } if x == t => Some(*rect),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_four_rows_fill_two_columns_without_touching() {
+        let inner = config::DASH_W - 2 * PAD;
+        let cells = split_cells(inner);
+        for (i, c) in cells.iter().enumerate() {
+            assert!(c.w > 0 && c.h == ROW_H, "{c:?}");
+            assert!(c.x + c.w <= inner && c.y + c.h <= 2 * ROW_H + GAP, "{c:?}");
+            for o in cells.iter().skip(i + 1) {
+                let apart = c.x + c.w <= o.x || o.x + o.w <= c.x || c.y + c.h <= o.y || o.y + o.h <= c.y;
+                assert!(apart, "{c:?} overlaps {o:?}");
+            }
+        }
+        assert_eq!(cells[1].x - cells[0].right(), GAP);
+        assert_eq!(cells[2].y - cells[0].bottom(), GAP);
+        // Two rows of two, as wide as the sidebar's inner width.
+        assert_eq!(cells[1].right(), inner);
+        assert_eq!(cells[3].right(), inner);
+    }
+
+    #[test]
+    fn the_header_keeps_its_four_buttons_inside_the_sidebar() {
+        let fonts = fonts();
+        let inner = config::DASH_W - 2 * PAD;
+        let build = |editing: Option<&str>, width: u32| {
+            let node = header_row_parts(
+                &fonts,
+                width,
+                "A longer name than the header has room for",
+                "workstation",
+                editing,
+                None,
+                &|_| Feedback::default(),
+            );
+            scene::layout(&node, Rect::new(PAD, PAD, width, ROW_H), &fonts)
+        };
+        let items = build(None, inner);
+        let mut last = 0;
+        for t in [Target::DashName, Target::DashSettings, Target::DashLock, Target::DashPower] {
+            let r = tagged(&items, &t).expect("header button");
+            assert_eq!((r.h, r.w), (HEAD_BTN, HEAD_BTN));
+            assert!(r.right() as u32 <= PAD + inner, "{t:?}: {r:?}");
+            assert!(r.x as u32 >= last, "{t:?} sits after the one before");
+            last = r.right() as u32;
+        }
+        let texts: Vec<Rect> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 7, "the name, the host and four glyphs");
+        for r in &texts {
+            assert!(r.x >= PAD && r.right() as u32 <= PAD + inner, "{r:?}");
+            assert!(r.y >= PAD && r.bottom() <= PAD + ROW_H, "{r:?}");
+        }
+        // The name is cut to the room left of the buttons, never under them.
+        let name = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { text, rect, .. } if text.starts_with("A longer") => Some(*rect),
+                _ => None,
+            })
+            .expect("the name");
+        assert_eq!(name.x, PAD + AVATAR + theme::SPACE_MD);
+        assert!(name.right() as u32 <= tagged(&items, &Target::DashName).unwrap().x as u32);
+        // The edit field takes the name's place and nothing moves.
+        let editing = build(Some("Alex"), inner);
+        let field = tagged(&editing, &Target::DashNameField).expect("the name field");
+        assert_eq!(field.x, name.x, "the field takes the name's place");
+        assert!(field.right() as u32 <= tagged(&items, &Target::DashName).unwrap().x as u32);
+        assert!(field.bottom() <= PAD + ROW_H);
+        let editing = build(Some(""), inner);
+        let placeholder = editing
+            .iter()
+            .any(|i| matches!(i, Item::Text { text, .. } if text == "Name"));
+        assert!(placeholder, "an empty field says Name");
+    }
+
+    #[test]
+    fn the_footer_and_the_summaries_say_what_they_stand_for() {
+        assert_eq!(long_date(2026, 10, 27), "Friday 27 November");
+        assert_eq!(long_date(2026, 11, 25), "Friday 25 December");
+        let fonts = fonts();
+        let node = footer_row_parts(&fonts, "Friday 27 November");
+        let items = scene::layout(&node, Rect::new(PAD, 0, config::DASH_W - 2 * PAD, FOOTER_H), &fonts);
+        let texts: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Friday 27 November", "· Tasks: 0"]);
+        assert!(tagged(&items, &Target::PanelBody).is_none(), "the task count does nothing");
+
+        let mut net = crate::model::NetState::default();
+        net.powered = false;
+        assert_eq!(wifi_summary(&net), "Off");
+        net.powered = true;
+        net.iface = "wlan0".into();
+        assert_eq!(wifi_summary(&net), "Not connected");
+        net.connected = true;
+        net.ssid = "Home".into();
+        assert_eq!(wifi_summary(&net), "Home");
+        net.wired = true;
+        assert_eq!(wifi_summary(&net), "Wired");
+
+        let mut bt = crate::model::BtState::default();
+        assert_eq!(bt_summary(&bt), "Unavailable");
+        bt.available = true;
+        assert_eq!(bt_summary(&bt), "Off");
+        bt.powered = true;
+        assert_eq!(bt_summary(&bt), "On");
+        bt.devices.push(crate::model::BtDevice {
+            name: "Earbuds".into(),
+            address: "AA:BB".into(),
+            connected: true,
+            paired: true,
+            battery: None,
+        });
+        assert_eq!(bt_summary(&bt), "Earbuds");
+
+        let none = PowerState::default();
+        assert_eq!(energy_summary(&none), "Unavailable");
+        let on = PowerState {
+            current: Some(PowerProfile::PowerSaver),
+            choices: PowerProfile::ALL.to_vec(),
+        };
+        assert_eq!(energy_summary(&on), "Power-saver");
+        let some = PowerState {
+            current: None,
+            choices: vec![PowerProfile::Balanced],
+        };
+        assert_eq!(energy_summary(&some), "Unavailable", "no current profile is Unavailable");
+        assert!(some.available());
+    }
+
+    #[test]
+    fn the_energy_choices_fill_one_row_and_mark_the_current_profile() {
+        let fonts = fonts();
+        let inner = config::DASH_W - 2 * (PAD + theme::SPACE_LG) - 2 * theme::SPACE_MD;
+        for current in [None, Some(PowerProfile::Balanced)] {
+            let node = profile_row(
+                &fonts,
+                inner,
+                &PowerProfile::ALL,
+                current,
+                &|_| Feedback::default(),
+            );
+            let items = scene::layout(&node, Rect::new(0, 0, inner, 40), &fonts);
+            let mut right = 0;
+            let mut selected = 0;
+            let t = theme::t();
+            for p in PowerProfile::ALL {
+                let r = tagged(&items, &Target::DashProfile(p)).expect("a segment");
+                assert!(r.x >= right, "segments never overlap: {r:?}");
+                assert!(r.right() as u32 <= inner, "{r:?}");
+                assert_eq!((r.y, r.h), (0, 40));
+                right = r.right() as u32;
+                let on = items.iter().any(|i| match i {
+                    Item::Rect { rect, style, .. } => {
+                        rect.x == r.x && style.bg == Some(t.secondary_container)
+                    }
+                    _ => false,
+                });
+                assert_eq!(on, current == Some(p), "{p:?}");
+                selected += on as usize;
+                // The label stays inside its own segment.
+                let label = items
+                    .iter()
+                    .find_map(|i| match i {
+                        Item::Text { text, rect, .. } if text == p.title() => Some(*rect),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{} has its label", p.title()));
+                assert!(label.x >= r.x && label.right() as u32 <= r.right() as u32);
+            }
+            assert_eq!(selected, usize::from(current.is_some()));
+        }
+    }
+
+    #[test]
+    fn the_page_stack_holds_one_page_over_the_root() {
+        let mut s = DashStack::default();
+        assert!(!s.pop(), "nothing to pop on the root");
+        assert!(s.upper().is_none());
+        s.push(DashPage::Wifi);
+        assert_eq!(s.page, Some(DashPage::Wifi));
+        assert_eq!(s.upper(), Some(DashPage::Wifi));
+        // A push while a page is up replaces it: never two.
+        s.push(DashPage::Sound);
+        assert_eq!(s.upper(), Some(DashPage::Sound));
+        assert!(s.pop());
+        assert_eq!(s.page, None, "the stack is at the root at once");
+        assert_eq!(s.upper(), Some(DashPage::Sound), "the page stays while it slides out");
+        assert!(!s.pop(), "a second pop finds nothing");
+        s.settled();
+        assert!(s.upper().is_none());
+        s.push(DashPage::Bluetooth);
+        assert!(s.pop());
+        // Back pushed during the slide: the new page is simply the one shown.
+        s.push(DashPage::Vpn);
+        assert_eq!(s.upper(), Some(DashPage::Vpn));
+        assert_eq!(s.page, Some(DashPage::Vpn));
+        assert_eq!(s.leaving, None);
+    }
+
+    #[test]
+    fn the_root_and_the_page_meet_at_one_seam_through_the_slide() {
+        let w = config::DASH_W as i32;
+        for slide in [0, 1, 97, w / 2, w - 1, w] {
+            assert_eq!(level_x(0, slide, w as u32) + w, level_x(1, slide, w as u32));
+        }
+        assert_eq!(level_x(0, 0, w as u32), 0);
+        assert_eq!(level_x(1, 0, w as u32), w);
+        assert_eq!(level_x(0, w, w as u32), -w);
+        assert_eq!(level_x(1, w, w as u32), 0);
+    }
+
+    fn page_items(fonts: &FontSet) -> Vec<Item> {
+        let node: Node = Row::new()
+            .gap(theme::SPACE_MD)
+            .child(
+                Frame::new(
+                    TextNode::new(glyph::LEFT)
+                        .size(config::FONT_SIZE)
+                        .family(Family::Mono),
+                )
+                .size(40, 40)
+                .radius(theme::SHAPE_FULL)
+                .bg(theme::t().surface_container_high)
+                .tag(Target::DashPageBack),
+            )
+            .child(
+                TextNode::new("Wi-Fi")
+                    .size(theme::TYPE_TITLE_LARGE)
+                    .family(Family::Sans),
+            )
+            .child(
+                TextNode::new("centred")
+                    .size(theme::TYPE_BODY_SMALL)
+                    .family(Family::Sans)
+                    .halign(scene::HAlign::Center)
+                    .width(60),
+            )
+            .into();
+        scene::layout(&node, Rect::new(PAD, PAD, 200, PAGE_HEAD_H), fonts)
+    }
+
+    #[test]
+    fn a_page_leaving_to_the_left_is_clipped_at_the_edge_not_stuck_to_it() {
+        let fonts = fonts();
+        let items = page_items(&fonts);
+        let back = tagged(&items, &Target::DashPageBack).unwrap();
+        let title = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { text, rect, .. } if text == "Wi-Fi" => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
+        let centred = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { text, rect, .. } if text == "centred" => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
+
+        // Fully out: nothing is left to draw or hit.
+        let mut gone = items.clone();
+        shift_x(&mut gone, -(title.right() as i32) - 1);
+        assert!(gone.iter().all(|i| tagged(std::slice::from_ref(i), &Target::DashPageBack).is_none()));
+        assert!(gone.iter().all(|i| !matches!(i, Item::Text { text, .. } if text == "Wi-Fi")));
+
+        // Straddling the edge: the back button keeps only its visible part.
+        let mut part = items.clone();
+        shift_x(&mut part, -(back.x as i32 + 20));
+        let clipped = tagged(&part, &Target::DashPageBack).expect("still partly visible");
+        assert_eq!((clipped.x, clipped.w), (0, back.w - 20));
+        assert!(part.iter().all(|i| match i {
+            Item::Rect { rect, .. } | Item::Text { rect, .. } | Item::Icon { rect, .. } => rect.w > 0,
+            _ => true,
+        }), "nothing is left as a zero-width mark");
+
+        // Text sliding out keeps its true origin in `dx`: the title is
+        // partly off the edge, never re-drawn from the edge.
+        let mut out = items.clone();
+        shift_x(&mut out, -(title.x as i32 + 10));
+        let shifted = out
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { text, rect, dx, halign, .. } if text == "Wi-Fi" => Some((rect.x, rect.w, *dx, *halign)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(shifted, (0, title.w - 10, -10, scene::HAlign::Left));
+
+        // A centred label keeps its centre where it was, even with the
+        // box's centre off the edge.
+        for visible in [20i32, 5, 1] {
+            let mut out = items.clone();
+            let shift = visible - centred.right() as i32;
+            shift_x(&mut out, shift);
+            let (x, bw, dx) = out
+                .iter()
+                .find_map(|i| match i {
+                    Item::Text { text, rect, dx, .. } if text == "centred" => Some((rect.x, rect.w, *dx)),
+                    _ => None,
+                })
+                .unwrap();
+            let true_centre = centred.x as i32 + (centred.w as i32) / 2 + shift;
+            assert_eq!((x, bw, dx), (0, 0, true_centre), "{visible} px of the box left on screen");
+        }
+
+        // To the right, everything just moves.
+        let mut right = items.clone();
+        shift_x(&mut right, 30);
+        let moved = tagged(&right, &Target::DashPageBack).unwrap();
+        assert_eq!((moved.x, moved.w), (back.x + 30, back.w));
+    }
+
+    #[test]
+    fn a_scrolled_column_keeps_its_content_coordinates() {
+        // The column's own x is the renderer's job: items stay in content
+        // coordinates (0..w) so the offscreen buffer holds all of them.
+        let sc = DashScroll {
+            fixed_end: 3,
+            content_h: 400,
+            scroll: 40,
+            x: -12,
+            viewport: Rect::new(0, 72, config::DASH_W, 300),
+        };
+        assert_eq!(sc.viewport.y + (200 - sc.scroll as u32), 72 + 160);
+        assert_eq!(sc.x, -12);
     }
 }
