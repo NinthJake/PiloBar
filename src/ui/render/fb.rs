@@ -989,6 +989,60 @@ impl<'a> Buf<'a> {
         };
         self.px[i] = oa << 24 | or_ << 16 | og << 8 | ob;
     }
+
+    /// Source-over of an anti-aliased shape's coverage in **linear light**.
+    ///
+    /// The same contract as [`blend_text`] for a filled shape rim (the
+    /// analytic circle path): `cov` is the fraction of the pixel the shape
+    /// covers, so it weights light rather than the sRGB-encoded value. A
+    /// half-covered bright circle on a dark card must encode to 132, not the
+    /// 104 an sRGB blend gives, or the rim reads as a hard dark step.
+    #[inline]
+    pub fn blend_cov_linear(&mut self, x: u32, y: u32, src: Premul, cov: u8) {
+        let a = src >> 24;
+        if cov == 255 && a == 255 {
+            if let Some(i) = self.idx(x, y) {
+                self.px[i] = src;
+            }
+            return;
+        }
+        let sa = a * cov as u32 / 255;
+        if sa == 0 {
+            return;
+        }
+        let Some(i) = self.idx(x, y) else { return };
+        let (dec, enc) = srgb_tables();
+        let d = self.px[i];
+        let inv = 255 - sa;
+        let da = d >> 24;
+        let (sr, sg, sb) = if a == 255 {
+            (src >> 16 & 0xFF, src >> 8 & 0xFF, src & 0xFF)
+        } else {
+            (
+                (src >> 16 & 0xFF) * 255 / a,
+                (src >> 8 & 0xFF) * 255 / a,
+                (src & 0xFF) * 255 / a,
+            )
+        };
+        let lr = (dec[sr as usize] as u32 * sa + dec[(d >> 16 & 0xFF) as usize] as u32 * inv) / 255;
+        let lg = (dec[sg as usize] as u32 * sa + dec[(d >> 8 & 0xFF) as usize] as u32 * inv) / 255;
+        let lb = (dec[sb as usize] as u32 * sa + dec[(d & 0xFF) as usize] as u32 * inv) / 255;
+        let oa = sa + da * inv / 255;
+        let (or_, og, ob) = if oa == 255 {
+            (
+                enc[lr as usize] as u32,
+                enc[lg as usize] as u32,
+                enc[lb as usize] as u32,
+            )
+        } else {
+            (
+                enc[lr as usize] as u32 * oa / 255,
+                enc[lg as usize] as u32 * oa / 255,
+                enc[lb as usize] as u32 * oa / 255,
+            )
+        };
+        self.px[i] = oa << 24 | or_ << 16 | og << 8 | ob;
+    }
 }
 
 
@@ -1124,6 +1178,24 @@ mod tests {
         assert!(((px >> 8) & 0xFF) >= 127 && ((px >> 8) & 0xFF) <= 128);
         assert!((px & 0xFF) <= 128);
         assert_eq!(dst.pixel(0, 1), 0xFF_00_00_FF, "outside the source band");
+    }
+
+    #[test]
+    fn blend_cov_linear_weights_light_not_srgb() {
+        // Half-covered white over black: half the light encodes to 188, not
+        // the 128 an sRGB blend gives.
+        let mut fb = Framebuf::new(4, 4);
+        fb.view().fill(0xFF_00_00_00);
+        fb.view().blend_cov_linear(0, 0, 0xFFFF_FFFF, 128);
+        let p = fb.pixel(0, 0);
+        let r = (p >> 16) & 0xFF;
+        assert!((187..=189).contains(&r), "linear-light half coverage: {r}");
+        fb.view().blend_cov(1, 0, 0xFFFF_FFFF, 128);
+        let q = fb.pixel(1, 0);
+        assert_eq!((q >> 16) & 0xFF, 128, "sRGB blend stays 128");
+        // Full coverage still replaces the pixel exactly.
+        fb.view().blend_cov_linear(2, 0, 0xFF12_3456, 255);
+        assert_eq!(fb.pixel(2, 0), 0xFF12_3456);
     }
 
     #[test]

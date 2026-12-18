@@ -1348,6 +1348,173 @@ mod tests {
             }
         }
     }
+
+    /// Exact area coverage of the circle centred at (cx, cy) with radius `r`
+    /// inside pixel (x, y), by supersampling.
+    fn circle_coverage(x: u32, y: u32, cx: f64, cy: f64, r: f64) -> f64 {
+        const N: u32 = 32;
+        let mut inside = 0;
+        for sy in 0..N {
+            for sx in 0..N {
+                let dx = x as f64 + (sx as f64 + 0.5) / N as f64 - cx;
+                let dy = y as f64 + (sy as f64 + 0.5) / N as f64 - cy;
+                if dx * dx + dy * dy <= r * r {
+                    inside += 1;
+                }
+            }
+        }
+        inside as f64 / (N * N) as f64
+    }
+
+    fn srgb_decode(v: u8) -> f64 {
+        let c = v as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn srgb_encode(l: f64) -> f64 {
+        let c = if l <= 0.0031308 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        c * 255.0
+    }
+
+    #[test]
+    fn full_circle_rim_is_analytic_and_linear_light() {
+        let bg = [28u8, 28, 29, 255];
+        let fg = [179u8, 211, 206, 255];
+        let mut fb = Framebuf::new(48, 48);
+        fb.view().fill(premul(bg));
+        fill_round_rect(&mut fb.view(), Rect::new(0, 0, 48, 48), [9999.0; 4], fg);
+        let mut max_err = 0.0f64;
+        let mut worst = (0u32, 0u32, 0.0f64, 0.0f64, 0.0f64);
+        let mut edge = 0;
+        for y in 0..48 {
+            for x in 0..48 {
+                let c = circle_coverage(x, y, 24.0, 24.0, 24.0);
+                let p = fb.pixel(x, y);
+                if c <= 0.0 {
+                    assert_eq!(p, premul(bg), "pixel ({x},{y}) outside the circle");
+                    continue;
+                }
+                if c >= 1.0 {
+                    assert_eq!(p, premul(fg), "pixel ({x},{y}) inside the circle");
+                    continue;
+                }
+                edge += 1;
+                for (i, sh) in [(0, 16usize), (1, 8), (2, 0)] {
+                    let want = srgb_encode(
+                        srgb_decode(bg[i]) * (1.0 - c) + srgb_decode(fg[i]) * c,
+                    );
+                    let got = ((p >> sh) & 0xFF) as f64;
+                    let e = (got - want).abs();
+                    if e > max_err {
+                        max_err = e;
+                        worst = (x, y, c, got, want);
+                    }
+                }
+            }
+        }
+        assert!(edge > 100, "rim has edge pixels ({edge})");
+        assert!(
+            max_err <= 2.5,
+            "circle rim differs from analytic linear-light AA by {max_err:.1}/255 at ({},{}) c={:.3} got={} want={:.1}",
+            worst.0,
+            worst.1,
+            worst.2,
+            worst.3,
+            worst.4
+        );
+        // A half-covered bright-rim pixel must not be the dark sRGB midpoint.
+        let half = fb.pixel(0, 24);
+        assert!(
+            ((half >> 16) & 0xFF) >= 125,
+            "half-covered rim pixel is {} (linear light ~132, sRGB ~104)",
+            (half >> 16) & 0xFF
+        );
+    }
+
+    #[test]
+    fn full_circle_is_symmetric() {
+        let mut fb = Framebuf::new(48, 48);
+        fb.view().fill(0);
+        fill_round_rect(
+            &mut fb.view(),
+            Rect::new(0, 0, 48, 48),
+            [9999.0; 4],
+            [255, 255, 255, 255],
+        );
+        for y in 0..48 {
+            for x in 0..48 {
+                let p = fb.pixel(x, y);
+                assert_eq!(p, fb.pixel(47 - x, y), "mirror x at ({x},{y})");
+                assert_eq!(p, fb.pixel(x, 47 - y), "mirror y at ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn full_circle_ring_is_an_annulus() {
+        let mut fb = Framebuf::new(56, 56);
+        fb.view().fill(premul([28, 28, 29, 255]));
+        fill_round_rect_border(
+            &mut fb.view(),
+            Rect::new(0, 0, 56, 56),
+            [9999.0; 4],
+            2.0,
+            [255, 255, 255, 255],
+        );
+        assert_eq!(fb.pixel(28, 28), premul([28, 28, 29, 255]), "hole stays clear");
+        assert_eq!(fb.pixel(1, 28), 0xFFFF_FFFF, "ring body is solid white");
+        assert_eq!(fb.pixel(28, 54), 0xFFFF_FFFF, "bottom ring body");
+        // A pixel on the outer rim is partially covered, not hard-edged.
+        let rim = fb.pixel(48, 8);
+        let r = ((rim >> 16) & 0xFF) as u32;
+        assert!(r > 30 && r < 250, "outer rim partial coverage, got {r}");
+        for y in 0..56 {
+            for x in 0..56 {
+                assert_eq!(fb.pixel(x, y), fb.pixel(55 - x, y), "mirror x ({x},{y})");
+                assert_eq!(fb.pixel(x, y), fb.pixel(x, 55 - y), "mirror y ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn non_circle_rounded_rects_keep_the_polygon_path() {
+        // A stadium and a card keep the exact outline rasterizer they had.
+        for (rect, radii) in [
+            (Rect::new(0, 0, 100, 36), [9999.0; 4]),
+            (Rect::new(0, 0, 120, 80), [12.0; 4]),
+        ] {
+            let color = [200u8, 100, 50, 180];
+            let mut fast = Framebuf::new(rect.w, rect.h);
+            fast.view().fill(premul([20, 30, 40, 255]));
+            let mut reference = fast.clone();
+            fill_round_rect(&mut fast.view(), rect, radii, color);
+            let o = round_rect_outline(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                radii,
+            );
+            fill_outline(&mut reference.view(), &o, color);
+            for y in 0..rect.h {
+                for x in 0..rect.w {
+                    assert_eq!(
+                        fast.pixel(x, y),
+                        reference.pixel(x, y),
+                        "non-circle rounded rect changed at ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- rounded --
@@ -1565,8 +1732,192 @@ pub fn fill_round_rect(buf: &mut Buf, r: Rect, radii: [f32; 4], color: [u8; 4]) 
         }
         return;
     }
+    if let Some(rad) = full_circle_radius(r.w, r.h, radii) {
+        fill_circle(buf, r.x as f32 + rad, r.y as f32 + rad, rad, color);
+        return;
+    }
     let o = round_rect_outline(r.x as f32, r.y as f32, r.w as f32, r.h as f32, radii);
     fill_outline(buf, &o, color);
+}
+
+/// A square whose four corner radii reach half its side is a full circle.
+/// Those take the analytic circle path: the polygon outline's quarter arcs
+/// are flattened to 6 segments (a 24-gon), whose chord sits up to 0.205 px
+/// inside a 48 px circle and up to 0.154 px inside a 36 px one — a visibly
+/// faceted rim at 1x. Everything else stays on the polygon path unchanged.
+fn full_circle_radius(w: u32, h: u32, radii: [f32; 4]) -> Option<f32> {
+    if w != h || w == 0 {
+        return None;
+    }
+    let r = w as f32 / 2.0;
+    let c = radii.map(|x| x.max(0.0).min(r));
+    (c[0] == r && c[1] == r && c[2] == r && c[3] == r).then_some(r)
+}
+
+/// Antiderivative of the upper half-circle `sqrt(r² - x²)`: the area under
+/// it from 0 to `x` (for `|x| <= r`).
+#[inline]
+fn circle_quad(r: f32, x: f32) -> f32 {
+    let x = x.clamp(-r, r);
+    let s = (r * r - x * x).max(0.0).sqrt();
+    0.5 * (x * s + r * r * (x / r).clamp(-1.0, 1.0).asin())
+}
+
+/// Exact area of the disk of radius `r` centred at the origin inside the
+/// rectangle `[x0, x1] × [y0, y1]`. Between the x where the circle meets
+/// `y0`, `y1` or `±r`, the rectangle's vertical overlap is either a constant
+/// or `±sqrt(r² - x²)`, so each piece integrates in closed form.
+fn circle_rect_area(r: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let xa = x0.max(-r);
+    let xb = x1.min(r);
+    if xb <= xa {
+        return 0.0;
+    }
+    let mut bp = [0.0f32; 12];
+    let mut n = 0usize;
+    bp[n] = xa;
+    n += 1;
+    let mut add = |v: f32| {
+        if v > xa && v < xb {
+            bp[n] = v;
+            n += 1;
+        }
+    };
+    add(-r);
+    add(r);
+    for y in [y0, y1] {
+        if y.abs() < r {
+            let t = (r * r - y * y).sqrt();
+            add(-t);
+            add(t);
+        }
+    }
+    bp[n] = xb;
+    n += 1;
+    bp[..n].sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut area = 0.0f32;
+    for i in 0..n - 1 {
+        let (a, b) = (bp[i], bp[i + 1]);
+        if b <= a {
+            continue;
+        }
+        let mid = 0.5 * (a + b);
+        let s = (r * r - mid * mid).max(0.0).sqrt();
+        let top = y1.min(s);
+        let bot = y0.max(-s);
+        if top <= bot {
+            continue;
+        }
+        // top is y1 (constant) unless the circle is lower; bottom is y0
+        // (constant) unless the circle's lower arc is higher.
+        let top_s = y1 >= 0.0 && s < y1;
+        let bot_s = y0 <= 0.0 && -s > y0;
+        let c = (if top_s { 0.0 } else { y1 }) - (if bot_s { 0.0 } else { y0 });
+        let k = if top_s { 1.0 } else { 0.0 } + if bot_s { 1.0 } else { 0.0 };
+        area += c * (b - a) + k * (circle_quad(r, b) - circle_quad(r, a));
+    }
+    area.clamp(0.0, (x1 - x0) * (y1 - y0))
+}
+
+#[inline]
+fn blend_circle_pixel(buf: &mut Buf, x: u32, y: u32, src: u32, cov: f32) {
+    if cov <= 0.0 {
+        return;
+    }
+    let c = (cov.min(1.0) * 255.0).round() as u8;
+    if c >= 255 {
+        buf.blend_cov(x, y, src, 255);
+    } else if c > 0 {
+        buf.blend_cov_linear(x, y, src, c);
+    }
+}
+
+/// Fill a full circle with exact analytic pixel coverage, with the partial
+/// rim composited in linear light (see `Buf::blend_cov_linear`). Fully
+/// covered pixels keep the exact solid blend of the old path.
+fn fill_circle(buf: &mut Buf, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
+    if r <= 0.0 || color[3] == 0 {
+        return;
+    }
+    let src = premul(color);
+    // A pixel can touch the circle if its centre is within r plus half a
+    // pixel diagonal, and is fully inside only within r minus that.
+    const HALF_DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let outer = r + HALF_DIAG;
+    let outer2 = outer * outer;
+    let inner = (r - HALF_DIAG).max(0.0);
+    let inner2 = inner * inner;
+    let y0 = ((cy - outer).floor() as i64).max(buf.y0 as i64);
+    let y1 = ((cy + outer).ceil() as i64).min(buf.h as i64);
+    for y in y0..y1 {
+        let dy = y as f32 + 0.5 - cy;
+        let rem = outer2 - dy * dy;
+        if rem <= 0.0 {
+            continue;
+        }
+        let half = rem.sqrt();
+        let xa = ((cx - half - 0.5).floor() as i64).max(buf.x0 as i64);
+        let xb = ((cx + half - 0.5).ceil() as i64).min(buf.w as i64);
+        let inside_rem = inner2 - dy * dy;
+        for x in xa..xb {
+            let dx = x as f32 + 0.5 - cx;
+            if inside_rem > 0.0 && dx * dx <= inside_rem {
+                buf.blend_cov(x as u32, y as u32, src, 255);
+                continue;
+            }
+            let cov = circle_rect_area(
+                r,
+                x as f32 - cx,
+                y as f32 - cy,
+                x as f32 + 1.0 - cx,
+                y as f32 + 1.0 - cy,
+            );
+            blend_circle_pixel(buf, x as u32, y as u32, src, cov);
+        }
+    }
+}
+
+/// Fill a circular ring between `r_out` and `r_in` (a full-circle border),
+/// with the same exact coverage and linear-light rim blend.
+#[allow(clippy::too_many_arguments)]
+fn fill_circle_ring(buf: &mut Buf, cx: f32, cy: f32, r_out: f32, r_in: f32, color: [u8; 4]) {
+    if r_out <= 0.0 || color[3] == 0 {
+        return;
+    }
+    if r_in <= 0.0 {
+        fill_circle(buf, cx, cy, r_out, color);
+        return;
+    }
+    let src = premul(color);
+    const HALF_DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let outer = r_out + HALF_DIAG;
+    let y0 = ((cy - outer).floor() as i64).max(buf.y0 as i64);
+    let y1 = ((cy + outer).ceil() as i64).min(buf.h as i64);
+    let inner = r_in - HALF_DIAG;
+    let inner2 = inner.max(0.0) * inner.max(0.0);
+    for y in y0..y1 {
+        let dy = y as f32 + 0.5 - cy;
+        let rem = outer * outer - dy * dy;
+        if rem <= 0.0 {
+            continue;
+        }
+        let half = rem.sqrt();
+        let xa = ((cx - half - 0.5).floor() as i64).max(buf.x0 as i64);
+        let xb = ((cx + half - 0.5).ceil() as i64).min(buf.w as i64);
+        let hole = inner2 - dy * dy;
+        for x in xa..xb {
+            let dx = x as f32 + 0.5 - cx;
+            // Far enough inside the hole that the inner disk covers the pixel.
+            if hole > 0.0 && dx * dx <= hole {
+                continue;
+            }
+            let (px0, py0) = (x as f32 - cx, y as f32 - cy);
+            let (px1, py1) = (x as f32 + 1.0 - cx, y as f32 + 1.0 - cy);
+            let cov = circle_rect_area(r_out, px0, py0, px1, py1)
+                - circle_rect_area(r_in, px0, py0, px1, py1);
+            blend_circle_pixel(buf, x as u32, y as u32, src, cov);
+        }
+    }
 }
 
 /// Fill a rounded-rectangle border of `width` px (a ring, so the inside stays
@@ -1576,6 +1927,17 @@ pub fn fill_round_rect_border(buf: &mut Buf, r: Rect, radii: [f32; 4], width: f3
         return;
     }
     let w = width.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0);
+    if let Some(rad) = full_circle_radius(r.w, r.h, radii) {
+        fill_circle_ring(
+            buf,
+            r.x as f32 + rad,
+            r.y as f32 + rad,
+            rad,
+            rad - w,
+            color,
+        );
+        return;
+    }
     let outer = round_rect_outline(r.x as f32, r.y as f32, r.w as f32, r.h as f32, radii);
     let inner = round_rect_outline(
         r.x as f32 + w,
