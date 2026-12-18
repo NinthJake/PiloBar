@@ -604,7 +604,8 @@ fn header_row_parts(
             TextNode::new(glyph::USER)
                 .size(config::FONT_SIZE)
                 .family(Family::Mono)
-                .color(tk.on_surface_variant),
+                .color(tk.on_surface_variant)
+                .center_ink(),
         )
         .size(AVATAR, AVATAR)
         .radius(theme::SHAPE_FULL)
@@ -669,7 +670,7 @@ fn header_row_parts(
         (glyph::SHUTDOWN, Target::DashPower),
     ] {
         let selected = matches!(target, Target::DashName) && editing.is_some();
-        buttons = buttons.child(components::icon_button_colored(
+        buttons = buttons.child(components::icon_button_centered(
             feedback(&target),
             g,
             target,
@@ -913,20 +914,20 @@ fn quick_tile(
     } else {
         ring
     };
-    let mut stack = Stack::new();
-    stack = stack.child(
-        RectNode::new()
-            .size(TILE, TILE)
-            .radius(theme::SHAPE_FULL)
-            .bg(fill)
-            .tag(Target::DashQuick(kind)),
-    );
-    stack = stack.child(
+    let face: Node = Frame::new(
         TextNode::new(quick_glyph(kind))
             .size(config::FONT_SIZE)
             .family(Family::Mono)
-            .color(ink),
-    );
+            .color(ink)
+            .center_ink(),
+    )
+    .size(TILE, TILE)
+    .radius(theme::SHAPE_FULL)
+    .bg(fill)
+    .tag(Target::DashQuick(kind))
+    .into();
+    let mut stack = Stack::new();
+    stack = stack.child(face);
     stack = stack.child(ring);
     stack.into()
 }
@@ -1920,6 +1921,180 @@ mod tests {
         let a = scene::layout(&plain, Rect::new(0, 0, TILE_CELL, TILE_CELL), &fonts);
         let b = scene::layout(&hot, Rect::new(0, 0, TILE_CELL, TILE_CELL), &fonts);
         assert_eq!(a, b, "unavailable tiles do not react to the pointer");
+    }
+
+    fn ink_bbox_centre(
+        fonts: &FontSet,
+        items: &[Item],
+        w: u32,
+        h: u32,
+        glyph_text: &str,
+    ) -> (f32, f32) {
+        let item = items
+            .iter()
+            .find(|i| matches!(i, Item::Text { text, .. } if text == glyph_text))
+            .unwrap_or_else(|| panic!("no glyph {glyph_text:?}"))
+            .clone();
+        let mut fb = crate::ui::render::fb::Framebuf::new(w, h);
+        fb.view().fill(0);
+        {
+            let mut view = fb.view();
+            scene::CpuRenderer::new(fonts).render(std::slice::from_ref(&item), &mut view);
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                if fb.pixel(x, y) != 0 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x + 1);
+                    y1 = y1.max(y + 1);
+                }
+            }
+        }
+        assert!(x1 > x0 && y1 > y0, "glyph {glyph_text:?} drew no ink");
+        ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0)
+    }
+
+    fn assert_ink_in_circle(
+        fonts: &FontSet,
+        name: &str,
+        items: &[Item],
+        w: u32,
+        h: u32,
+        circle: Rect,
+        glyph_text: &str,
+    ) {
+        let ink = ink_bbox_centre(fonts, items, w, h, glyph_text);
+        let cx = circle.x as f32 + circle.w as f32 / 2.0;
+        let cy = circle.y as f32 + circle.h as f32 / 2.0;
+        assert!(
+            (ink.0 - cx).abs() <= 0.5 + 1e-4,
+            "{name}: ink x {} vs circle centre {cx}",
+            ink.0
+        );
+        assert!(
+            (ink.1 - cy).abs() <= 0.5 + 1e-4,
+            "{name}: ink y {} vs circle centre {cy}",
+            ink.1
+        );
+    }
+
+    #[test]
+    fn every_dashboard_icon_ink_sits_in_its_circle_centre() {
+        let fonts = fonts();
+
+        // The six quick tiles, in all three looks.
+        for kind in QuickKind::ALL {
+            for (state, t) in [
+                (QuickState::On, 1.0),
+                (QuickState::Off, 0.0),
+                (QuickState::Unavailable, 0.0),
+            ] {
+                let node = quick_tile(kind, state, t, false, Feedback::default());
+                let items = scene::layout(&node, Rect::new(0, 0, TILE_CELL, TILE_CELL), &fonts);
+                let circle = tagged(&items, &Target::DashQuick(kind)).expect("tile face");
+                assert_ink_in_circle(
+                    &fonts,
+                    &format!("{kind:?} {state:?}"),
+                    &items,
+                    TILE_CELL,
+                    TILE_CELL,
+                    circle,
+                    quick_glyph(kind),
+                );
+            }
+        }
+
+        // The four split-row circles (Wi-Fi, Bluetooth, VPN, Energy).
+        for (glyph_text, title, enabled) in [
+            (glyph::WIFI, "Wi-Fi", true),
+            (glyph::BLUETOOTH, "Bluetooth", true),
+            (glyph::KEY, "VPN", false),
+            (glyph::BOLT, "Energy", true),
+        ] {
+            let node = components::split_row(
+                &fonts,
+                components::SplitRow {
+                    width: 180,
+                    height: ROW_H,
+                    glyph: glyph_text,
+                    title,
+                    supporting: "x",
+                    on: false,
+                    enabled,
+                    leading: None,
+                    trailing: None,
+                    lead_feedback: Feedback::default(),
+                    trail_feedback: Feedback::default(),
+                },
+            );
+            let items = scene::layout(&node, Rect::new(0, 0, 180, ROW_H), &fonts);
+            let circle = items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Rect { rect, style, .. }
+                        if (rect.w, rect.h)
+                            == (components::SPLIT_CIRCLE, components::SPLIT_CIRCLE)
+                            && style.bg.is_some() =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{title} circle"));
+            assert_ink_in_circle(&fonts, title, &items, 180, ROW_H, circle, glyph_text);
+        }
+
+        // The header's four round buttons and the default avatar icon.
+        let inner = config::DASH_W - 2 * PAD;
+        let header = header_row_parts(
+            &fonts,
+            inner,
+            "Name",
+            "host",
+            None,
+            None,
+            &|_| Feedback::default(),
+        );
+        let items = scene::layout(&header, Rect::new(0, 0, inner, ROW_H), &fonts);
+        for (glyph_text, target, name) in [
+            (glyph::PENCIL, Target::DashName, "rename"),
+            (glyph::SETTINGS, Target::DashSettings, "settings"),
+            (glyph::LOCK, Target::DashLock, "lock"),
+            (glyph::SHUTDOWN, Target::DashPower, "power"),
+        ] {
+            let circle = tagged(&items, &target).unwrap_or_else(|| panic!("{name} button"));
+            assert_ink_in_circle(
+                &fonts,
+                name,
+                &items,
+                inner,
+                ROW_H,
+                circle,
+                glyph_text,
+            );
+        }
+        let avatar = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Rect { rect, style, .. }
+                    if (rect.w, rect.h) == (AVATAR, AVATAR) && style.bg.is_some() =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("avatar circle");
+        assert_ink_in_circle(
+            &fonts,
+            "avatar",
+            &items,
+            inner,
+            ROW_H,
+            avatar,
+            glyph::USER,
+        );
     }
 
     #[test]

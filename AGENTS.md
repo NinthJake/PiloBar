@@ -50,7 +50,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   states on the frame clock (`DashboardState::quick_t`, fast spring) and the
   focused tile gets a 2 px primary ring; a click or Space on the focused tile
   calls `quick::toggle(kind)` and pointer feedback goes through
-  `panel_feedback` with the pressed-contrast rule.
+  `panel_feedback` with the pressed-contrast rule. Round icon glyphs (tiles,
+  split-row circles, header buttons, default avatar) use
+  `TextNode::center_ink()` so the drawn ink, not the advance/line box, is
+  centred in the circle.
   - The pencil turns the name into a field; Enter or the pencil again saves it
     in `settings.json` as `dash_name` (empty means the account's name again),
     Escape discards it. The gear closes the sidebar and opens Settings, as the

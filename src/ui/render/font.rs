@@ -30,6 +30,9 @@ struct Glyph {
     top: i32,  // bitmap top edge above the baseline (px, screen-down coords)
     adv: f32,
     cov: Arc<Vec<u8>>, // 1 byte coverage per pixel, row-major w*h
+    /// Bounds of the glyph's actual ink inside its bitmap: (x0, y0, x1, y1)
+    /// half-open in bitmap pixels, `None` when nothing is drawn.
+    ink: Option<(u32, u32, u32, u32)>,
     /// A colour glyph (emoji): premultiplied ARGB, w*h, drawn as is instead of
     /// tinting `cov` with the text colour.
     color: Option<Arc<Vec<u32>>>,
@@ -72,7 +75,7 @@ impl Emoji {
     /// The emoji drawn `size` px em, box-filtered down from the strike.
     fn render(&self, ch: char, size: f32) -> Option<Glyph> {
         if is_emoji_mark(ch) {
-            return Some(Glyph { w: 0, h: 0, xmin: 0, top: 0, adv: 0.0, cov: Arc::new(Vec::new()), color: None });
+            return Some(Glyph { w: 0, h: 0, xmin: 0, top: 0, adv: 0.0, cov: Arc::new(Vec::new()), ink: None, color: None });
         }
         let id = self.face.glyph_index(ch)?;
         let img = self.face.glyph_raster_image(id, (size * 2.0).ceil() as u16)?;
@@ -124,6 +127,7 @@ impl Emoji {
             top: ((img.y as f32 + ih as f32) * k).round() as i32,
             adv,
             cov: Arc::new(Vec::new()),
+            ink: None,
             color: Some(Arc::new(out)),
         })
     }
@@ -191,6 +195,7 @@ impl Painter {
                         top: 0,
                         adv: 0.0,
                         cov: Arc::new(Vec::new()),
+                        ink: None,
                         color: None,
                     }),
             );
@@ -218,6 +223,18 @@ impl Painter {
             None => (0, 0, 0, 0, Vec::new()),
         };
 
+        let mut ink: Option<(u32, u32, u32, u32)> = None;
+        for y in 0..h {
+            for x in 0..w {
+                if cov[(y * w + x) as usize] != 0 {
+                    let e = ink.get_or_insert((x, y, x + 1, y + 1));
+                    e.0 = e.0.min(x);
+                    e.1 = e.1.min(y);
+                    e.2 = e.2.max(x + 1);
+                    e.3 = e.3.max(y + 1);
+                }
+            }
+        }
         let g = Arc::new(Glyph {
             w,
             h,
@@ -225,6 +242,7 @@ impl Painter {
             top,
             adv,
             cov: Arc::new(cov),
+            ink,
             color: None,
         });
         self.cache.borrow_mut().insert(key, g.clone());
@@ -254,6 +272,20 @@ impl Painter {
             pen -= tracking; // no trailing tracking
         }
         pen.round() as u32
+    }
+
+    /// The box of actual drawn ink for one character, relative to the pen
+    /// origin (x) and baseline (y grows down), in pixels: (left, top, right,
+    /// bottom). `None` when the glyph draws nothing.
+    pub fn ink_box(&self, ch: char, size: f32) -> Option<(f32, f32, f32, f32)> {
+        let g = self.glyph(ch, size);
+        let (x0, y0, x1, y1) = g.ink?;
+        Some((
+            (g.xmin + x0 as i32) as f32,
+            (-g.top + y0 as i32) as f32,
+            (g.xmin + x1 as i32) as f32,
+            (-g.top + y1 as i32) as f32,
+        ))
     }
 
     /// (ascent, line_height) in px for a given point size, for baseline math.
@@ -382,6 +414,10 @@ impl FontSet {
     }
     pub fn metrics(&self, f: Family, size: f32) -> (i32, u32) {
         self.pick(f).metrics(size)
+    }
+    /// Actual ink bounds of one glyph relative to pen/baseline (y down).
+    pub fn ink_box(&self, f: Family, ch: char, size: f32) -> Option<(f32, f32, f32, f32)> {
+        self.pick(f).ink_box(ch, size)
     }
     /// `s` shortened with a trailing "…" so it fits `max_w` px (QML
     /// `elide: Text.ElideRight`). Returned unchanged if it already fits.

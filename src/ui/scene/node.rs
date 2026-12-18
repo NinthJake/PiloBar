@@ -46,6 +46,8 @@ pub enum Item {
         /// A signed shift of the glyph origins, for a rect clipped to the
         /// surface's left edge by a page sliding out (its x cannot be < 0).
         dx: i32,
+        /// Center a single glyph by its drawn ink rather than its advance box.
+        ink_center: bool,
         tag: Option<Target>,
     },
     Icon {
@@ -207,6 +209,7 @@ impl Node {
                 valign: t.valign,
                 clip: t.clip,
                 dx: 0,
+                ink_center: t.ink_center,
                 tag: t.tag.clone(),
             }),
             Node::Icon(i) => {
@@ -447,6 +450,9 @@ pub struct TextNode {
     pub valign: VAlign,
     pub clip: bool,
     pub width: Option<u32>,
+    /// Center a single glyph by its drawn ink instead of its advance/line box
+    /// (round icon buttons and tiles).
+    pub ink_center: bool,
     pub tag: Option<Target>,
 }
 
@@ -462,6 +468,7 @@ impl TextNode {
             valign: VAlign::Center,
             clip: false,
             width: None,
+            ink_center: false,
             tag: None,
         }
     }
@@ -495,6 +502,14 @@ impl TextNode {
     }
     pub fn width(mut self, w: u32) -> Self {
         self.width = Some(w);
+        self
+    }
+    /// Center the glyph's drawn ink (not its advance or line box) in the
+    /// text rect, so an icon sits in the middle of its circle.
+    pub fn center_ink(mut self) -> Self {
+        self.halign = HAlign::Center;
+        self.valign = VAlign::Center;
+        self.ink_center = true;
         self
     }
     pub fn tag(mut self, t: Target) -> Self {
