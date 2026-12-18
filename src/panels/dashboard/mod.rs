@@ -883,7 +883,7 @@ fn tile_row_node(
     Pad::new(row).insets(Insets::xh(side, 0)).into()
 }
 
-/// One round tile: a 48 px face centred in its 56 px cell, with a 2 px
+/// One round tile: a 48 px face centred in its 52 px cell, with a 2 px
 /// primary focus ring outside the face when focused. On is the primary
 /// circle with `on_primary` ink; Off is the tonal secondary container with
 /// its own ink; Unavailable is greyed and ignores the pointer feedback. The
