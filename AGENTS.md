@@ -91,9 +91,11 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     away from the bar. With a centred or islands bar it is a floating card
     (`app::sidebar_floating()`) that keeps the bar's gap and fades in as it
     slides. It has its own `Kind::Dashboard` layer surface (namespace
-    `pilo-popup`), `config::DASH_W` wide; its content slides in and its
-    exclusive zone steps with the tween so Hyprland pushes tiled windows as it
-    opens. Only one dashboard exists at a time (`model.panel` + `panel_out`),
+    `pilo-popup`), as wide as the face being shown (`sidebar_w`: `DASH_W`
+    for Control, `SETTINGS_W` for Settings, capped to the narrowest screen
+    minus `2 * SIDEBAR_GAP`); its content slides in and its exclusive zone
+    steps with the tween so Hyprland pushes tiled windows as it opens. Only
+    one dashboard exists at a time (`model.panel` + `panel_out`),
     like other panels. The layer takes on-demand keyboard while open:
     Tab/Shift-Tab move focus through the quick tiles and the available slider
     pills, Space toggles a focused tile, arrows/PageUp/PageDown/Home/End
@@ -258,11 +260,13 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
 - Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.
-- The settings window is an xdg-shell toplevel (`app_id=pilo-settings`); the
-  bar's gear and `pilo toggle settings` open it. It has Bar, Theming,
-  Clock/Calendar, Motion, Layout, System, Displays, Advanced and About pages,
-  plus search and arrow-based layout ordering. It is excluded from the
-  taskbar. Hyprland tiles it unless a float rule matches the class.
+- The settings window is an xdg-shell toplevel (`app_id=pilo-settings`);
+  `pilo toggle settings-window` and the sidebar's "All settings…" open it
+  (the bar's gear and `pilo toggle settings` open the settings sidebar
+  instead). Its pages are the seven shared `settings_groups::Group`s and
+  their sub-`Page`s (as in the settings-sidebar note), plus search and
+  arrow-based layout ordering. It is excluded from the taskbar. Hyprland
+  tiles it unless a float rule matches the class.
 - Displays actions go through `hyprctl eval` with `hl.monitor({...})` — on
   this Hyprland `hyprctl keyword monitor` answers "unknown request". The page
   has a visual canvas: monitors can be dragged over each other, edges and
@@ -327,10 +331,15 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   an unrelated pointer event arrives.
 - **The dashboard is seated by the bar's exclusive zone, not by its margin.**
   A top/bottom-anchored layer is already placed below/above the bar's zone, so
-  `dashboard_margins(zone)` is `BAR_H - max(0, zone)`: 0 while the bar
-  reserves `BAR_H`, `BAR_H` when it reserves nothing (`over_windows`,
-  auto-hidden). Adding `BAR_H` unconditionally doubled the gap (y=64 on a
-  32 px bar). Margins are surface-local/logical; buffers are logical x scale.
+  `dashboard_margins(zone)` adds `BAR_H - max(0, zone)` on the bar side: 0
+  while the bar reserves `BAR_H`, `BAR_H` when it reserves nothing
+  (`over_windows`, auto-hidden). With a floating bar (`sidebar_floating()`,
+  any non-flush chrome) the anchored edge, right and other side also get
+  `SIDEBAR_GAP`, so the card keeps its gap from the screen edge and the bar.
+  Adding `BAR_H` unconditionally doubled the gap (y=64 on a 32 px bar).
+  Margins are surface-local/logical; buffers are logical x scale. The
+  exclusive zone is the sidebar width alone, not margin plus width: the
+  compositor adds the anchored edge's margin itself.
 - **The scene has no clip, so the slider pill's fill is born clipped.** The
   fill is a `w*frac` rect whose left corners follow the pill and whose right
   edge stays square; a plain rect would show a square corner at 0-100 %. The

@@ -961,8 +961,10 @@ impl AppState {
         if mode == DashMode::Settings {
             crate::services::power_profile_refresh(&self.services, None);
         }
-        // The two faces have their own widths.
+        // The two faces have their own widths; resize the layer and move the
+        // exclusive zone to match so tiled windows never overlap the card.
         self.apply_dashboard_edge();
+        self.apply_dashboard_zone();
         self.dirty_all();
     }
 
