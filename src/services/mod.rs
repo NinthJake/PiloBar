@@ -7,6 +7,7 @@
 
 pub mod brightness;
 pub mod compositor;
+pub mod quick;
 pub mod wallpaper;
 
 use std::collections::HashSet;
@@ -131,6 +132,9 @@ pub fn start() -> Worker {
         fast_audio: AtomicBool::new(false),
         fast_bt: AtomicBool::new(false),
     });
+    // The quick-controls worker wakes this loop through its own duplicate of
+    // the services pipe.
+    quick::init(duplicate(&write));
 
     // Prime synchronously so the first frame shows real values.
     {
@@ -369,7 +373,7 @@ fn run_stdin(cmd: &str, args: &[&str], input: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut esc = false;
     for c in s.chars() {

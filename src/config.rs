@@ -45,6 +45,11 @@ pub fn hsv(h: f32, s: f32, v: f32) -> Rgba {
 pub struct Scheme {
     pub id: &'static str,
     pub name: &'static str,
+    /// True for a dark palette, false for a light one.
+    pub dark: bool,
+    /// The id of this family's counterpart in the other polarity ("" when
+    /// the theme has no paired opposite; the default pair is then used).
+    pub pair: &'static str,
     pub bg: Rgba,
     pub fg: Rgba,
     pub line: Rgba,
@@ -59,6 +64,8 @@ pub struct Scheme {
 pub const VAGUE: Scheme = Scheme {
     id: "vague",
     name: "Vague",
+    dark: true,
+    pair: "vague-light",
     bg: rgb(0x141415),
     fg: rgb(0xcdcdcd),
     line: rgb(0x252530),
@@ -70,9 +77,29 @@ pub const VAGUE: Scheme = Scheme {
     plus: rgb(0x7fa563),
 };
 
+/// Vague's light counterpart: the default light theme the dark-theme toggle
+/// switches to when the current theme has no paired light scheme.
+pub const VAGUE_LIGHT: Scheme = Scheme {
+    id: "vague-light",
+    name: "Vague Light",
+    dark: false,
+    pair: "vague",
+    bg: rgb(0xf2f1ee),
+    fg: rgb(0x232329),
+    line: rgb(0xd6d5d8),
+    muted: rgb(0x66667a),
+    teal: rgb(0x1f5c57),
+    steel: rgb(0x3f6785),
+    error: rgb(0xb03a55),
+    warning: rgb(0x96601a),
+    plus: rgb(0x4d7a32),
+};
+
 pub const GRUVBOX: Scheme = Scheme {
     id: "gruvbox",
     name: "Gruvbox",
+    dark: true,
+    pair: "",
     bg: rgb(0x282828),
     fg: rgb(0xebdbb2),
     line: rgb(0x3c3836),
@@ -87,6 +114,8 @@ pub const GRUVBOX: Scheme = Scheme {
 pub const FROST: Scheme = Scheme {
     id: "frost",
     name: "Frost",
+    dark: true,
+    pair: "",
     bg: rgb(0x0f1418),
     fg: rgb(0xe6eef4),
     line: rgb(0x1e2830),
@@ -101,6 +130,8 @@ pub const FROST: Scheme = Scheme {
 pub const EVERFOREST: Scheme = Scheme {
     id: "everforest",
     name: "Everforest",
+    dark: true,
+    pair: "",
     bg: rgb(0x2d353b),
     fg: rgb(0xd3c6aa),
     line: rgb(0x343f44),
@@ -115,6 +146,8 @@ pub const EVERFOREST: Scheme = Scheme {
 pub const ROSE_PINE: Scheme = Scheme {
     id: "rose-pine",
     name: "Rosé Pine",
+    dark: true,
+    pair: "",
     bg: rgb(0x191724),
     fg: rgb(0xe0def4),
     line: rgb(0x26233a),
@@ -129,6 +162,8 @@ pub const ROSE_PINE: Scheme = Scheme {
 pub const CATPPUCCIN: Scheme = Scheme {
     id: "catppuccin",
     name: "Catppuccin",
+    dark: true,
+    pair: "",
     bg: rgb(0x1e1e2e),
     fg: rgb(0xcdd6f4),
     line: rgb(0x313244),
@@ -143,6 +178,8 @@ pub const CATPPUCCIN: Scheme = Scheme {
 pub const DRACULA: Scheme = Scheme {
     id: "dracula",
     name: "Dracula",
+    dark: true,
+    pair: "",
     bg: rgb(0x282a36),
     fg: rgb(0xf8f8f2),
     line: rgb(0x44475a),
@@ -157,6 +194,8 @@ pub const DRACULA: Scheme = Scheme {
 pub const MATERIAL: Scheme = Scheme {
     id: "material",
     name: "Material",
+    dark: true,
+    pair: "",
     bg: rgb(0x263238),
     fg: rgb(0xeeffff),
     line: rgb(0x314549),
@@ -171,6 +210,8 @@ pub const MATERIAL: Scheme = Scheme {
 pub const NORD: Scheme = Scheme {
     id: "nord",
     name: "Nord",
+    dark: true,
+    pair: "",
     bg: rgb(0x2e3440),
     fg: rgb(0xd8dee9),
     line: rgb(0x3b4252),
@@ -182,12 +223,24 @@ pub const NORD: Scheme = Scheme {
     plus: rgb(0xa3be8c),
 };
 
-pub const THEMES: [Scheme; 9] = [
-    VAGUE, GRUVBOX, FROST, EVERFOREST, ROSE_PINE, CATPPUCCIN, DRACULA, MATERIAL, NORD,
+pub const THEMES: [Scheme; 10] = [
+    VAGUE,
+    VAGUE_LIGHT,
+    GRUVBOX,
+    FROST,
+    EVERFOREST,
+    ROSE_PINE,
+    CATPPUCCIN,
+    DRACULA,
+    MATERIAL,
+    NORD,
 ];
 
-/// The default scheme id (a fresh install / reset).
+/// The default dark scheme id (a fresh install / reset).
 pub const THEME: &str = "vague";
+/// The default light scheme id: the dark-theme toggle's fallback when the
+/// current dark theme has no paired light scheme.
+pub const THEME_LIGHT: &str = "vague-light";
 
 pub fn scheme_for(id: &str) -> &'static Scheme {
     THEMES.iter().find(|s| s.id == id).unwrap_or(&VAGUE)

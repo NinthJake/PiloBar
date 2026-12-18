@@ -266,15 +266,38 @@ pub fn of(s: &Scheme) -> Tokens {
     }
     let tertiary_container = mix(s.warning, s.bg, 0.82);
     let error_container = mix(s.error, s.bg, 0.80);
+    // Dark surfaces step lighter as they rise (lowest is below the base,
+    // bright above the top); light surfaces step slightly darker and the
+    // "lowest"/"bright" ends go toward white instead.
+    let (lowest, dim, low, high, highest, bright) = if s.dark {
+        (
+            mix(s.bg, BLACK, 0.10),
+            mix(s.bg, BLACK, 0.18),
+            mix(s.bg, s.fg, 0.03),
+            mix(s.bg, s.fg, 0.08),
+            mix(s.bg, s.fg, 0.11),
+            mix(s.bg, s.fg, 0.16),
+        )
+    } else {
+        const WHITE: Rgba = [255, 255, 255, 255];
+        (
+            mix(s.bg, WHITE, 0.55),
+            mix(s.bg, BLACK, 0.20),
+            mix(s.bg, s.fg, 0.03),
+            mix(s.bg, s.fg, 0.08),
+            mix(s.bg, s.fg, 0.11),
+            mix(s.bg, WHITE, 0.85),
+        )
+    };
     Tokens {
         surface: s.bg,
-        surface_container_lowest: mix(s.bg, BLACK, 0.10),
-        surface_container_low: mix(s.bg, s.fg, 0.03),
+        surface_container_lowest: lowest,
+        surface_container_low: low,
         surface_container: mix(s.bg, s.fg, 0.05),
-        surface_container_high: mix(s.bg, s.fg, 0.08),
-        surface_container_highest: mix(s.bg, s.fg, 0.11),
-        surface_bright: mix(s.bg, s.fg, 0.16),
-        surface_dim: mix(s.bg, BLACK, 0.18),
+        surface_container_high: high,
+        surface_container_highest: highest,
+        surface_bright: bright,
+        surface_dim: dim,
         on_surface: s.fg,
         // Supporting labels also sit on elevated rows, not just the base.
         on_surface_variant: on_container(s, s.muted, mix(s.bg, s.fg, 0.11), 0.0),
@@ -598,15 +621,28 @@ mod tests {
 
     #[test]
     fn container_ramp_is_monotone() {
-        for tk in all() {
-            let l = |c: Rgba| luminance(c);
-            assert!(l(tk.surface_dim) < l(tk.surface_container_lowest));
-            assert!(l(tk.surface_container_lowest) < l(tk.surface));
-            assert!(l(tk.surface) < l(tk.surface_container_low));
-            assert!(l(tk.surface_container_low) < l(tk.surface_container));
-            assert!(l(tk.surface_container) < l(tk.surface_container_high));
-            assert!(l(tk.surface_container_high) < l(tk.surface_container_highest));
-            assert!(l(tk.surface_container_highest) < l(tk.surface_bright));
+        let l = |c: Rgba| luminance(c);
+        for s in &config::THEMES {
+            let tk = of(s);
+            if s.dark {
+                assert!(l(tk.surface_dim) < l(tk.surface_container_lowest));
+                assert!(l(tk.surface_container_lowest) < l(tk.surface));
+                assert!(l(tk.surface) < l(tk.surface_container_low));
+                assert!(l(tk.surface_container_low) < l(tk.surface_container));
+                assert!(l(tk.surface_container) < l(tk.surface_container_high));
+                assert!(l(tk.surface_container_high) < l(tk.surface_container_highest));
+                assert!(l(tk.surface_container_highest) < l(tk.surface_bright));
+            } else {
+                // Light: dim is darkest, raised containers darken as they
+                // rise, then lowest/bright go toward white.
+                assert!(l(tk.surface_dim) < l(tk.surface_container_highest));
+                assert!(l(tk.surface_container_highest) < l(tk.surface_container_high));
+                assert!(l(tk.surface_container_high) < l(tk.surface_container));
+                assert!(l(tk.surface_container) < l(tk.surface_container_low));
+                assert!(l(tk.surface_container_low) < l(tk.surface));
+                assert!(l(tk.surface) < l(tk.surface_container_lowest));
+                assert!(l(tk.surface_container_lowest) < l(tk.surface_bright));
+            }
         }
     }
 

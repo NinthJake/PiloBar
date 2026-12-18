@@ -115,6 +115,8 @@ pub struct Settings {
     pub holiday_footer: bool,
     pub launcher_sort: String,
     pub file_search: bool,
+    /// Do not disturb: notifications still go to the history, no toast.
+    pub dnd: bool,
     pub usage: BTreeMap<String, Usage>,
     pub layout: Layout,
 }
@@ -144,6 +146,7 @@ impl Default for Settings {
             holiday_footer: CONFIG.holiday_footer,
             launcher_sort: "frequent".into(),
             file_search: true,
+            dnd: false,
             usage: BTreeMap::new(),
             layout: Layout {
                 left: LAYOUT_LEFT.iter().map(|w| w.key().to_string()).collect(),
@@ -438,6 +441,9 @@ pub fn launcher_sort() -> LaunchSort {
 }
 pub fn file_search() -> bool {
     with(|s| s.file_search)
+}
+pub fn dnd() -> bool {
+    with(|s| s.dnd)
 }
 pub fn usage() -> BTreeMap<String, Usage> {
     with(|s| s.usage.clone())

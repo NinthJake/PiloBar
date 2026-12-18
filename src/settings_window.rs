@@ -19,6 +19,7 @@ use crate::app::Change;
 use crate::config::{self, glyph, Widget};
 use crate::model::Target;
 use crate::services::compositor::Monitor;
+use crate::services::quick::{self, PowerProfile};
 use crate::settings::{self, Section};
 use crate::ui::anim::{Anim, Tween};
 use crate::ui::components::{self, Button};
@@ -1024,15 +1025,16 @@ impl SettingsWindow {
                 app.refresh_launcher_results();
             }
             Action::PowerProfile(i) => {
-                let keys = ["power-saver", "balanced", "performance"];
+                let keys = [
+                    PowerProfile::PowerSaver,
+                    PowerProfile::Balanced,
+                    PowerProfile::Performance,
+                ];
                 if let Some(key) = keys.get(i.min(2)) {
-                    let _ = Command::new("powerprofilesctl")
-                        .args(["set", key])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                    let _ = quick::set_power(*key);
                     self.refresh_power();
-                    self.notice = format!("Profile set to {key} (read back from the daemon).");
+                    self.notice =
+                        format!("Profile set to {} (read back from the daemon).", key.key());
                     self.surf.change = Change::Full;
                 }
                 return;
@@ -1416,16 +1418,12 @@ impl SettingsWindow {
     }
 
     fn refresh_power(&mut self) {
-        if let Ok(out) = Command::new("powerprofilesctl").arg("get").output() {
-            self.power_profile = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        } else {
-            self.power_profile.clear();
-        }
-        self.power_performance = Command::new("powerprofilesctl")
-            .arg("list")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("performance"))
-            .unwrap_or(false);
+        let st = quick::refresh_power();
+        self.power_profile = st
+            .current
+            .map(|p| p.key().to_string())
+            .unwrap_or_default();
+        self.power_performance = st.offers(PowerProfile::Performance);
     }
 
     fn page_launcher(
