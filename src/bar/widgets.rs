@@ -329,16 +329,6 @@ fn sound(app: &AppState, idx: usize) -> Node {
     )
 }
 
-fn settings(app: &AppState, idx: usize) -> Node {
-    bar_icon(
-        app,
-        idx,
-        glyph::SETTINGS,
-        Target::Settings,
-        app.settings_open() || app.settings_side_open(),
-    )
-}
-
 fn spacer() -> Node {
     RectNode::new().size(theme::SPACE_LG, BAR_H).into()
 }
@@ -351,7 +341,6 @@ pub fn widget(app: &AppState, out_idx: usize, w: Widget) -> Option<Node> {
         Widget::Clock => clock(app, out_idx),
         Widget::Network => network(app, out_idx),
         Widget::Sound => sound(app, out_idx),
-        Widget::Settings => settings(app, out_idx),
         Widget::Spacer => spacer(),
     })
 }

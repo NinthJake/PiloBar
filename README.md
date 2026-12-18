@@ -54,7 +54,7 @@ bind = SUPER, Escape, exec, pilo close
   silhouettes (sampled polygons, flares and per-corner radii).
 - Widgets: launcher, taskbar (grouped running apps + custom SVG icons),
   workspaces (all or occupied), clock/date, network + Bluetooth pip, sound,
-  settings, spacer. Hover pills, click/wheel actions.
+  spacer. Hover pills, click/wheel actions.
 - Anchored panels: calendar (ISO week numbers, today, month navigation),
   network (iwd/NetworkManager/ConnMan/wpa/kernel backends, Wi-Fi list,
   passphrase entry, Bluetooth devices), sound (volume slider, mute, outputs),
@@ -90,10 +90,11 @@ bind = SUPER, Escape, exec, pilo close
   (`pilo toggle dashboard` opens the sidebar; network and sound stay available as panels).
   Hyprland starts `~/.local/bin/pilo`; its exec PATH does not include
   `~/.local/bin`, so the config spells the path out.
-- A native settings window (`pilo toggle settings`, or the bar's gear) with
-  live pages for Bar, Theming, Clock/Calendar, Motion, Layout, System,
+- A native settings window (`pilo toggle settings-window`, or the dashboard
+  header's gear) with pages shared with the right-edge settings sidebar
+  (`pilo toggle settings`): Appearance, Bar, Clock & calendar, Launcher,
   Displays (visual drag arrangement: drag over other monitors, snap to edges
-  and centres, hold for a second to make room), Advanced and About, plus
+  and centres, hold for a second to make room), System and Pilo, plus
   settings search and per-section widget ordering (arrows). Settings are saved atomically to
   `~/.local/state/pilo/settings.json`; `config.rs` is the defaults, and the
   old QML settings are imported once.
