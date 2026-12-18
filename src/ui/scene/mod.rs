@@ -161,11 +161,22 @@ impl<'a> CpuRenderer<'a> {
                     halign,
                     valign,
                     clip,
+                    dx,
                     ..
                 } => {
                     let clip = clip.then_some(*rect);
                     self.text(
-                        buf, *rect, text, *color, *size, *family, *tracking, *halign, *valign, clip,
+                        buf,
+                        *rect,
+                        text,
+                        *color,
+                        *size,
+                        *family,
+                        *tracking,
+                        *halign,
+                        *valign,
+                        clip,
+                        *dx,
                     )
                 }
                 Item::Icon {
@@ -250,6 +261,7 @@ impl<'a> CpuRenderer<'a> {
         halign: HAlign,
         valign: VAlign,
         clip: Option<Rect>,
+        dx: i32,
     ) {
         let (ascent, line) = self.fonts.metrics(family, size);
         let lines: Vec<&str> = text.split('\n').collect();
@@ -269,7 +281,15 @@ impl<'a> CpuRenderer<'a> {
             };
             let baseline = top as i32 + ascent + (i as i32) * line as i32;
             self.fonts.text(
-                b, family, x as i32, baseline, l, color, size, tracking, clip,
+                b,
+                family,
+                x as i32 + dx,
+                baseline,
+                l,
+                color,
+                size,
+                tracking,
+                clip,
             );
         }
     }
@@ -354,11 +374,13 @@ pub fn scale_items(items: &mut [Item], s: f32) {
                 rect,
                 size,
                 tracking,
+                dx,
                 ..
             } => {
                 r(rect);
                 *size *= s;
                 *tracking *= s;
+                *dx = (*dx as f32 * s).round() as i32;
             }
             Item::Icon { rect, .. } => r(rect),
             Item::Image {

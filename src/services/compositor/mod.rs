@@ -556,6 +556,24 @@ pub fn exit_session() {
     dispatch("hl.dsp.exit()".into());
 }
 
+/// Lock the session: ask logind to lock it (`loginctl lock-session`), the
+/// signal a lock screen listens for. Hyprland 0.57.2 has no lock dispatcher
+/// here (`hl.dsp` lists neither `hyprlock` nor `lock`), so this is the
+/// supported way; nothing happens while no lock screen is running.
+pub fn lock_session() {
+    // This session when its id is known, else every session of the user.
+    let mut cmd = Command::new("loginctl");
+    match std::env::var("XDG_SESSION_ID") {
+        Ok(id) if !id.is_empty() => cmd.args(["lock-session", &id]),
+        _ => cmd.arg("lock-sessions"),
+    };
+    let _ = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null())
+        .spawn();
+}
+
 pub fn close_window(addr: &str) {
     dispatch(format!(
         "hl.dsp.window.close({{ window = \"address:{addr}\" }})"

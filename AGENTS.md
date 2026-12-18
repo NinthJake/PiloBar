@@ -30,24 +30,55 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `compositor::swap_workspace_into` issues move, move-back, focus, focus.
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
-  sidebar: Wi-Fi and Bluetooth as M3 split buttons on one line (the leading
-  half toggles the radio, the trailing half expands the section with a chevron
-  turned on the frame clock; the label is the SSID or connected device),
-  brightness, volume and microphone as full-width slider pills
+  sidebar, laid out like a phone's quick settings. Its root page, top to
+  bottom: a header (the user's avatar from `~/.face`, `~/.face.icon` or
+  `~/.local/share/avatars/<uid>`, else an icon chip; the real or user name
+  over the short hostname; four round buttons: pencil, gear, lock, power),
+  four split rows in two columns (`components::split_row`: a filled circle
+  with the icon, two lines of text and a `>`; the leading part toggles the
+  radio, the chevron opens the row's page) for Wi-Fi, Bluetooth, VPN (a greyed
+  placeholder that answers nothing) and Energy, three full-width slider pills
   (`components::slider_pill`: fill clipped to the pill, handle tick, quarter
-  ticks, percentage, and a trailing `>` to the sound panel or the Settings
-  Displays page), and a persisted notification history
-  (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100). The sidebar is joined
-  to the bar: it starts at the bar's edge and uses the bar's own fill and
-  opacity with no top border, rounded only on the corners away from the bar.
-  It has its own `Kind::Dashboard` layer surface (namespace `pilo-popup`),
-  always `config::DASH_W` wide; its content slides in and its exclusive zone
-  steps with the tween so Hyprland pushes tiled windows as it opens. Only one
-  dashboard exists at a time (`model.panel` + `panel_out`), like other panels.
-  The layer takes on-demand keyboard while open: Tab/Shift-Tab move focus
-  through the available slider pills, arrows/PageUp/PageDown/Home/End change
-  the focused value, Escape releases the focus first and closes on a second
-  press. The network/sound panels stay reachable over IPC.
+  ticks, percentage, and a trailing `>`), the notification history
+  (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100) and a footer with
+  today's date and a greyed `Tasks: 0`. No tile row yet (T52 adds it).
+  - The pencil turns the name into a field; Enter or the pencil again saves it
+    in `settings.json` as `dash_name` (empty means the account's name again),
+    Escape discards it. The gear closes the sidebar and opens Settings, as the
+    bar's gear does. The power button opens the power confirm the launcher
+    footer uses (shut down, reboot, suspend; Yes runs `systemctl`, anything
+    else cancels).
+  - **Locking uses `loginctl lock-session`** (`compositor::lock_session`):
+    this Hyprland 0.57.2 has no lock dispatcher (`hl.dsp` lists neither
+    `hyprlock` nor `lock`), so logind's Lock signal is the supported way, and
+    a lock screen must be running to act on it (none is installed here).
+  - The sidebar is a page stack (`model::PageStack`): a row's chevron or a
+    slider's `>` (volume and microphone) pushes one page over the root (Wi-Fi,
+    Bluetooth, Sound, Energy, VPN; the Wi-Fi and Bluetooth bodies are the
+    existing `wifi`/`bt` sections, Sound is `sound::body`), and its back arrow
+    pops it. Only one page sits above the root. The page slides in from the
+    right while the root leaves to the left, back plays reversed, on the frame
+    clock (`app::dash_step` in `src/app/input.rs` marks the surface dirty);
+    with motion off it switches in one frame. The scene has no clip and rects
+    cannot be negative, so a leaving page goes through `shift_x`, which drops
+    what is gone, clips what straddles x = 0 and keeps text's true origin in
+    `Item::Text::dx`. Escape leaves the name field, the passphrase field, the
+    power menu and then a page before it closes the sidebar; Tab and the
+    arrows only work on the root page.
+  - Energy shows `Unavailable` (and its page a one-line notice) until T50's
+    power-profile service lands: `model.power_profile` is what the row and the
+    page read.
+  - The sidebar is joined to the bar: it starts at the bar's edge and uses the
+    bar's own fill and opacity with no top border, rounded only on the corners
+    away from the bar. It has its own `Kind::Dashboard` layer surface
+    (namespace `pilo-popup`), always `config::DASH_W` wide; its content slides
+    in and its exclusive zone steps with the tween so Hyprland pushes tiled
+    windows as it opens. Only one dashboard exists at a time (`model.panel` +
+    `panel_out`), like other panels. The layer takes on-demand keyboard while
+    open: Tab/Shift-Tab move focus through the available slider pills,
+    arrows/PageUp/PageDown/Home/End change the focused value, Escape releases
+    the focus first and closes on a second press. The network/sound panels
+    stay reachable over IPC.
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::app::surface::{unsid, Hit, Kind};
 use crate::app::AppState;
-use crate::model::{Panel, Target};
+use crate::model::{DashPage, Panel, Target};
 use crate::services;
 use crate::services::compositor;
 use crate::ui::render::fb::Rect;
@@ -376,7 +376,10 @@ impl AppState {
             return;
         }
         if let Some(hit) = self.active_hit() {
-            if let Some(i) = Self::slider_focus_index(&hit.target) {
+            if let Some(i) = Self::slider_focus_index(&hit.target).filter(|_| {
+                self.model.panel != Some(Panel::Dashboard)
+                    || self.model.dashboard.pages.page.is_none()
+            }) {
                 if self.model.dashboard.slider_focus != Some(i) {
                     self.model.dashboard.slider_focus = Some(i);
                     self.dirty_all();
@@ -657,6 +660,100 @@ impl AppState {
         }
     }
 
+    // ------------------------------------------------ the sidebar's pages --
+
+    /// Push a page over the control center's root; it slides in from the
+    /// right while the root leaves to the left.
+    pub(crate) fn dash_push_page(&mut self, page: DashPage) {
+        let d = &mut self.model.dashboard;
+        d.pages.push(page);
+        d.fixed_scroll.set(0);
+        d.slider_focus = None;
+        d.power_menu = false;
+        self.model.power_confirm = None;
+        if page == DashPage::Bluetooth {
+            services::bt_scan_start(&self.services);
+        }
+        self.dash_slide_to(1.0);
+        self.dirty_all();
+    }
+
+    /// Pop the page over the root (the slide plays reversed). Returns
+    /// whether there was one.
+    pub(crate) fn dash_pop_page(&mut self) -> bool {
+        let d = &mut self.model.dashboard;
+        if !d.pages.pop() {
+            return false;
+        }
+        if d.pages.leaving == Some(DashPage::Bluetooth) {
+            services::bt_scan_stop(&self.services);
+        }
+        d.fixed_scroll.set(0);
+        d.slider_focus = None;
+        self.dash_slide_to(0.0);
+        self.dirty_all();
+        true
+    }
+
+    /// One step of the page slide on the frame clock. Returns whether the
+    /// sidebar must be painted again.
+    pub(super) fn dash_step(&mut self, dt: f32) -> bool {
+        let d = &mut self.model.dashboard;
+        let moved = d.page_t.step(dt);
+        if !d.page_t.is_active() && d.pages.page.is_none() && d.pages.leaving.is_some() {
+            // Back on the root: the page that was leaving is gone.
+            d.pages.settled();
+            return true;
+        }
+        moved
+    }
+
+    fn dash_slide_to(&mut self, target: f32) {
+        let d = &mut self.model.dashboard;
+        let scale = crate::config::motion_scale();
+        crate::ui::theme::Transition::Panel.drive(&mut d.page_t, target, scale);
+        // With motion off the first frame already shows the destination.
+        let _ = d.page_t.step(0.0);
+    }
+
+    /// The sidebar opens on its root, with nothing left over from the last
+    /// time (the page, the power menu and the name field).
+    pub(crate) fn dash_reset(&mut self) {
+        let d = &mut self.model.dashboard;
+        d.pages = Default::default();
+        d.page_t.set(0.0);
+        d.power_menu = false;
+        d.name_edit = None;
+        d.slider_focus = None;
+    }
+
+    /// Escape on the control center: put the power menu away, or go back
+    /// one page. Returns whether something was dismissed.
+    fn dash_dismiss(&mut self) -> bool {
+        let d = &mut self.model.dashboard;
+        if d.power_menu || self.model.power_confirm.is_some() {
+            d.power_menu = false;
+            self.model.power_confirm = None;
+            self.dirty_all();
+            return true;
+        }
+        self.dash_pop_page()
+    }
+
+    /// Save the name typed in the header; an empty one means the default.
+    fn dash_name_commit(&mut self) {
+        let typed = self.model.dashboard.name_edit.take();
+        self.dirty_all();
+        let Some(typed) = typed else {
+            return;
+        };
+        let name = typed.trim().to_string();
+        if name != crate::settings::dash_name() {
+            crate::settings::set_dash_name(&name);
+            crate::settings::save_now();
+        }
+    }
+
     pub fn click(&mut self, target: Target, rect: Rect, button: u32) {
         let idx = self.focused_output();
         const BTN_RIGHT: u32 = 0x111;
@@ -839,21 +936,45 @@ impl AppState {
                 self.dirty_all();
             }
             Target::MicSlider => {}
-            Target::DashWifi => {
-                self.model.dashboard.wifi_open = !self.model.dashboard.wifi_open;
-                if !self.model.dashboard.wifi_open {
-                    self.model.dashboard.wifi_edit = None;
-                    self.model.dashboard.wifi_pass.clear();
-                }
+            // A row's chevron pushes the row's page over the root.
+            Target::DashWifi => self.dash_push_page(DashPage::Wifi),
+            Target::DashBt => self.dash_push_page(DashPage::Bluetooth),
+            Target::DashEnergy => self.dash_push_page(DashPage::Energy),
+            Target::DashPageBack => {
+                self.dash_pop_page();
+            }
+            Target::DashProfile(p) => {
+                // T50's service reads and sets the profile; until it is
+                // merged the page shows no choices, so this cannot be hit.
+                self.model.power_profile = Some(p);
                 self.dirty_all();
             }
-            Target::DashBt => {
-                self.model.dashboard.bt_open = !self.model.dashboard.bt_open;
-                if self.model.dashboard.bt_open {
-                    services::bt_scan_start(&self.services);
+            // The pencil opens the name field; while it is open it saves.
+            Target::DashName => {
+                if self.model.dashboard.name_edit.is_some() {
+                    self.dash_name_commit();
                 } else {
-                    services::bt_scan_stop(&self.services);
+                    let saved = crate::settings::dash_name();
+                    let name = if saved.is_empty() {
+                        self.model.dashboard.default_name.clone()
+                    } else {
+                        saved
+                    };
+                    self.model.dashboard.name_edit = Some(name);
+                    self.dirty_all();
                 }
+            }
+            Target::DashNameField => {}
+            // The header's gear is the bar's: the sidebar makes way for Settings.
+            Target::DashSettings => {
+                self.close_panel();
+                self.open_settings();
+            }
+            Target::DashLock => compositor::lock_session(),
+            Target::DashPower => {
+                let d = &mut self.model.dashboard;
+                d.power_menu = !d.power_menu;
+                self.model.power_confirm = None;
                 self.dirty_all();
             }
             Target::DashBright => {
@@ -876,11 +997,8 @@ impl AppState {
                     self.close_panel();
                     self.open_settings_page(7); // CATEGORIES[7] is "Displays"
                 }
-                // Volume and microphone: the sound panel.
-                1 | 2 => {
-                    let anchor = Some(self.anchor_for(rect));
-                    self.toggle_panel(Panel::Sound, idx, anchor);
-                }
+                // Volume and microphone: the sidebar's Sound page.
+                1 | 2 => self.dash_push_page(DashPage::Sound),
                 _ => {}
             },
             Target::DashClearAll => {
@@ -1056,6 +1174,7 @@ impl AppState {
             }
             Target::PowerCancel => {
                 self.model.power_confirm = None;
+                self.model.dashboard.power_menu = false;
                 self.dirty_all();
             }
             Target::AppAction(app_i, action_i) => {
@@ -1132,14 +1251,26 @@ impl AppState {
             return;
         }
         if key == Key::Escape {
-            // Escape leaves the password field first, then the slider focus;
-            // only after that does it close the panel.
+            // Escape leaves the name field, the password field, the power menu,
+            // a page or the slider focus; only after that does it close.
+            if self.model.panel == Some(Panel::Dashboard)
+                && self.model.dashboard.name_edit.is_some()
+            {
+                self.model.dashboard.name_edit = None;
+                self.dirty_all();
+                return;
+            }
             if self.model.panel == Some(Panel::Dashboard)
                 && self.model.dashboard.wifi_edit.is_some()
             {
                 self.model.dashboard.wifi_edit = None;
                 self.model.dashboard.wifi_pass.clear();
                 self.dirty_all();
+                return;
+            }
+            // Then the power menu, a page above the root (Escape goes back
+            // one page first), and the slider focus.
+            if self.model.panel == Some(Panel::Dashboard) && self.dash_dismiss() {
                 return;
             }
             if self.model.panel == Some(Panel::Dashboard)
@@ -1167,6 +1298,17 @@ impl AppState {
     /// The dashboard only takes text while its Wi-Fi passphrase field is
     /// open; everything else goes through the targets.
     fn dashboard_key(&mut self, key: Key) {
+        // The header's name field: Enter saves, anything else types.
+        if let Some(mut typed) = self.model.dashboard.name_edit.clone() {
+            if key == Key::Enter {
+                self.dash_name_commit();
+            } else if Self::edit_text(&mut typed, &key) {
+                typed.truncate(48);
+                self.model.dashboard.name_edit = Some(typed);
+                self.dirty_all();
+            }
+            return;
+        }
         if let Some(ssid) = self.model.dashboard.wifi_edit.clone() {
             match key {
                 Key::Enter => {
@@ -1179,14 +1321,18 @@ impl AppState {
                     self.dirty_all();
                 }
                 k => {
-                    if Self::edit_text(&mut self.model.dashboard.wifi_pass, k) {
+                    if Self::edit_text(&mut self.model.dashboard.wifi_pass, &k) {
                         self.dirty_all();
                     }
                 }
             }
             return;
         }
-        // The slider pills take keyboard focus while the sidebar is open.
+        // The slider pills take keyboard focus while the root page is the
+        // one shown; a page above it has no tab order of its own.
+        if !self.model.dashboard.pages.page.is_none() {
+            return;
+        }
         let shift = self.keyboard.shift();
         match key {
             Key::Tab => self.slider_focus_step(true),
@@ -1309,7 +1455,7 @@ impl AppState {
         }
     }
 
-    fn edit_text(s: &mut String, key: Key) -> bool {
+    fn edit_text(s: &mut String, key: &Key) -> bool {
         match key {
             Key::Text(t) => {
                 s.push_str(&t);
@@ -1374,7 +1520,7 @@ impl AppState {
                 self.dirty_all();
             }
             k => {
-                if Self::edit_text(&mut self.model.launcher_query, k) {
+                if Self::edit_text(&mut self.model.launcher_query, &k) {
                     self.model.launcher_sel = 0;
                     self.refresh_launcher_results();
                     self.request_file_search();
@@ -1404,7 +1550,7 @@ impl AppState {
                 }
             }
             k => {
-                if Self::edit_text(&mut self.model.net_pass, k) {
+                if Self::edit_text(&mut self.model.net_pass, &k) {
                     self.dirty_all();
                 }
             }

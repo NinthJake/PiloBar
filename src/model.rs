@@ -65,6 +65,19 @@ pub enum Target {
     DashBtNearbyRow(usize),
     DashBtPromptYes,
     DashBtPromptNo,
+    /// The second page's back arrow.
+    DashPageBack,
+    /// The Energy row's chevron.
+    DashEnergy,
+    /// One power profile choice on the Energy page.
+    DashProfile(PowerProfile),
+    /// The sidebar header: rename, Settings, lock, power.
+    DashName,
+    DashSettings,
+    DashLock,
+    DashPower,
+    /// The header's name field while it is being edited.
+    DashNameField,
 
     WinFocus(usize),
     WinClose(usize),
@@ -283,12 +296,18 @@ pub struct NotifHistory {
     pub at: u64,
 }
 
-/// Dashboard open state that is not a service: which headers are expanded and
-/// where the notification history is scrolled.
+/// Dashboard open state that is not a service: which page is up and where
+/// the page slide is, and where the notification history is scrolled.
 #[derive(Clone, Debug, Default)]
 pub struct DashboardState {
-    pub wifi_open: bool,
-    pub bt_open: bool,
+    /// The page stack: the root, and the one page that can sit above it.
+    pub pages: PageStack,
+    /// The page slide: 0 shows the root, 1 the page above it.
+    pub page_t: crate::ui::anim::Tween,
+    /// The power button's menu is open on the sidebar.
+    pub power_menu: bool,
+    /// The header's name field is being edited; this is the typed text.
+    pub name_edit: Option<String>,
     pub history: Vec<NotifHistory>,
     /// Index of the newest entry shown at the top of the list.
     pub history_scroll: usize,
@@ -304,6 +323,11 @@ pub struct DashboardState {
     /// Keyboard focus on the sidebar's slider pills (0 brightness,
     /// 1 volume, 2 microphone), set by Tab or a click.
     pub slider_focus: Option<usize>,
+    /// The header's default name: the account's real name, else the user
+    /// name. Read once at start.
+    pub default_name: String,
+    /// The computer's short hostname, read once at start.
+    pub hostname: String,
     /// SSID whose password field is open (not an index: the scan reorders
     /// the list) and what has been typed.
     pub wifi_edit: Option<String>,
@@ -398,6 +422,94 @@ pub enum PowerAction {
     Shutdown,
     Reboot,
     Suspend,
+}
+
+/// A power profile, as powerprofilesctl names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerProfile {
+    PowerSaver,
+    Balanced,
+    Performance,
+}
+
+impl PowerProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            PowerProfile::PowerSaver => "Power saver",
+            PowerProfile::Balanced => "Balanced",
+            PowerProfile::Performance => "Performance",
+        }
+    }
+    pub const ALL: [PowerProfile; 3] = [
+        PowerProfile::PowerSaver,
+        PowerProfile::Balanced,
+        PowerProfile::Performance,
+    ];
+}
+
+/// A control-center page that sits above the root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashPage {
+    Wifi,
+    Bluetooth,
+    Sound,
+    Energy,
+    Vpn,
+}
+
+impl DashPage {
+    pub fn title(self) -> &'static str {
+        match self {
+            DashPage::Wifi => "Wi-Fi",
+            DashPage::Bluetooth => "Bluetooth",
+            DashPage::Sound => "Sound",
+            DashPage::Energy => "Energy",
+            DashPage::Vpn => "VPN",
+        }
+    }
+}
+
+/// The sidebar's page stack. The root is the bottom and is always there;
+/// `page` is the one pushed above it. `leaving` is a page on its way back:
+/// the stack is at the root the moment it is popped, and the page only stays
+/// listed while its slide runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PageStack {
+    pub page: Option<DashPage>,
+    pub leaving: Option<DashPage>,
+}
+
+impl PageStack {
+    /// Push `page`. A push during a slide simply makes it the page shown.
+    pub fn push(&mut self, page: DashPage) {
+        self.page = Some(page);
+        self.leaving = None;
+    }
+
+    /// Pop the page, if one is up. Returns whether there was one.
+    pub fn pop(&mut self) -> bool {
+        self.leaving = self.page.take();
+        self.leaving.is_some()
+    }
+
+    /// The page drawn at the second level, if any (the one up, or one
+    /// sliding out).
+    pub fn upper(&self) -> Option<DashPage> {
+        self.page.or(self.leaving)
+    }
+
+    /// The slide has come to rest on the root: the leaving page is gone.
+    pub fn settled(&mut self) {
+        if self.page.is_none() {
+            self.leaving = None;
+        }
+    }
+
+    /// Where a level sits while the slide is at `t` (0 root, 1 page): the
+    /// fraction of the sidebar width it is shifted right by.
+    pub fn offset(level: u32, t: f32) -> f32 {
+        level as f32 - t.clamp(0.0, 1.0)
+    }
 }
 
 impl PowerAction {
@@ -537,8 +649,11 @@ pub struct Model {
     pub cal_month: u32,
     pub net_sel: Option<usize>,
     pub net_pass: String,
-    /// Launcher footer confirmation (shutdown/reboot/suspend).
+    /// Footer confirmation (shutdown/reboot/suspend): the launcher's and the
+    /// control center's power button.
     pub power_confirm: Option<PowerAction>,
+    /// The power profile the machine is on; `None` when none can be read.
+    pub power_profile: Option<PowerProfile>,
 }
 
 impl Model {
@@ -555,6 +670,8 @@ impl Model {
             brightness: Default::default(),
             dashboard: DashboardState {
                 history: crate::history::load(),
+                default_name: account_name(),
+                hostname: short_hostname(),
                 ..Default::default()
             },
             toasts: Vec::new(),
@@ -579,6 +696,7 @@ impl Model {
             net_sel: None,
             net_pass: String::new(),
             power_confirm: None,
+            power_profile: None,
         }
     }
 
@@ -673,6 +791,48 @@ pub fn today_ymd() -> (i32, u32, u32) {
             tm.tm_mday.max(1) as u32,
         )
     }
+}
+
+/// The account's real name (the password entry's first field of the comment),
+/// else the user name, else `$USER`.
+pub fn account_name() -> String {
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0u8; 4096];
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            libc::getuid(),
+            &mut pwd,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut out,
+        );
+        if rc == 0 && !out.is_null() {
+            let gecos = std::ffi::CStr::from_ptr(pwd.pw_gecos).to_string_lossy();
+            let real = gecos.split(',').next().unwrap_or_default().trim();
+            if !real.is_empty() {
+                return real.to_string();
+            }
+            let user = std::ffi::CStr::from_ptr(pwd.pw_name).to_string_lossy();
+            if !user.is_empty() {
+                return user.to_string();
+            }
+        }
+    }
+    std::env::var("USER").unwrap_or_default()
+}
+
+/// The computer's short hostname (up to the first dot).
+pub fn short_hostname() -> String {
+    let mut buf = [0u8; 256];
+    let host = unsafe {
+        if libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len() - 1) == 0 {
+            std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char).to_string_lossy()
+        } else {
+            std::env::var("HOSTNAME").unwrap_or_default().into()
+        }
+    };
+    host.split('.').next().unwrap_or_default().to_string()
 }
 
 /// "HH:MM" or "HH:MM:SS" from the same clock the bar shows.

@@ -313,7 +313,7 @@ impl AppState {
                                 (sc.viewport.h as f32 * s).round() as u32,
                             );
                             let dy = (sc.viewport.y as f32 * s).round() as i32;
-                            clipped.blit_over(0, dy, &src, band);
+                            clipped.blit_over((sc.x as f32 * s).round() as i32, dy, &src, band);
                         }
                         CpuRenderer::new(fonts).render(&job.items[sc.fixed_end..], &mut clipped);
                     },

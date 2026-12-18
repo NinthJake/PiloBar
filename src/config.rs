@@ -600,6 +600,11 @@ pub mod glyph {
     pub const REFRESH: &str = "\u{f021}";
     pub const CALENDAR: &str = "\u{f073}";
     pub const LOCK: &str = "\u{f023}";
+    /// The control center header's placeholder avatar, rename pencil and
+    /// the VPN row's key.
+    pub const USER: &str = "\u{f007}";
+    pub const PENCIL: &str = "\u{f040}";
+    pub const KEY: &str = "\u{f084}";
     pub const BLUETOOTH_OFF: &str = "\u{f00d}";
     pub const NOTIFICATIONS: &str = "\u{f0f3}";
     pub const SHUTDOWN: &str = "\u{f011}";

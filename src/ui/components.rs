@@ -14,7 +14,6 @@ use crate::app::AppState;
 use crate::config::{self, Rgba};
 use crate::model::Target;
 use crate::ui::render::font::Family;
-use crate::ui::scene::node::ShapeNode;
 use crate::ui::scene::style::Insets;
 use crate::ui::scene::{
     Align, Column, Corners, Frame, HAlign, Node, Place, RectNode, Row, Stack, TextNode,
@@ -240,91 +239,76 @@ pub fn slider_feedback(
     .into()
 }
 
-/// A 40 px M3 split button: the leading segment toggles, the trailing one
-/// expands. `open` is the animated chevron position (0 = closed, 1 = open).
-/// The label is the current value; it is elided, never allowed to push the
-/// trailing segment.
-#[allow(clippy::too_many_arguments)]
-pub fn split_button(
-    app: &AppState,
-    glyph: &str,
-    label: &str,
-    on: bool,
-    open: f32,
-    leading: Target,
-    trailing: Target,
-    width: u32,
-) -> Node {
-    split_button_parts(
-        &app.fonts,
-        app.panel_feedback(&leading),
-        app.panel_feedback(&trailing),
-        glyph,
-        label,
-        on,
-        open,
-        leading,
-        trailing,
-        width,
-    )
+/// A control-center row: a filled circle with the icon, two lines of text
+/// and a `>` at the right end. The leading part (the circle and the text) is
+/// `leading`'s hit area and the last [`SPLIT_TRAIL_W`] px are `trailing`'s;
+/// a row with no targets (a placeholder) answers nothing and lets the click
+/// through to the surface behind. The text is elided, never allowed to reach
+/// the chevron.
+pub struct SplitRow<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub glyph: &'a str,
+    pub title: &'a str,
+    pub supporting: &'a str,
+    /// The radio is on: the circle takes the primary fill.
+    pub on: bool,
+    /// A greyed placeholder: the row keeps its place but reads as inert.
+    pub enabled: bool,
+    pub leading: Option<Target>,
+    pub trailing: Option<Target>,
+    pub lead_feedback: Feedback,
+    pub trail_feedback: Feedback,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn split_button_parts(
-    fonts: &crate::ui::render::font::FontSet,
-    hov_l: Feedback,
-    hov_t: Feedback,
-    glyph: &str,
-    label: &str,
-    on: bool,
-    open: f32,
-    leading: Target,
-    trailing: Target,
-    width: u32,
-) -> Node {
+/// The trailing chevron's hit area, at the row's right end.
+pub const SPLIT_TRAIL_W: u32 = 36;
+/// The leading icon's circle, and the inset it sits in.
+pub const SPLIT_CIRCLE: u32 = 36;
+const SPLIT_INSET: u32 = 6;
+
+pub fn split_row(fonts: &crate::ui::render::font::FontSet, r: SplitRow) -> Node {
     let t = theme::t();
-    let h = 40u32;
-    let width = width.max(96);
-    let tw = 48u32.min(width.saturating_sub(32));
-    let lw = width.saturating_sub(tw);
-    let ink = if on { t.on_primary } else { t.on_surface };
-
-    // The label is the current value: elide it inside the leading segment.
-    let pad = theme::SPACE_LG;
-    let glyph_w = fonts.measure(Family::Mono, glyph, config::FONT_SIZE, 0.0);
-    let label = fit(
-        fonts,
-        label,
-        theme::TYPE_BODY_MEDIUM,
-        lw.saturating_sub(pad * 2 + glyph_w + theme::SPACE_SM),
+    let w = r.width.max(SPLIT_CIRCLE + SPLIT_INSET * 2 + SPLIT_TRAIL_W);
+    let h = r.height.max(SPLIT_CIRCLE + SPLIT_INSET * 2);
+    let ink = if r.enabled { t.on_surface } else { config::alpha(t.on_surface, 0.38) };
+    let sub_ink = if r.enabled {
+        t.on_surface_variant
+    } else {
+        config::alpha(t.on_surface_variant, 0.38)
+    };
+    let circle_x = SPLIT_INSET as i32;
+    let circle_y = (h - SPLIT_CIRCLE) / 2;
+    let text_x = SPLIT_INSET + SPLIT_CIRCLE + theme::SPACE_SM;
+    let text_w = w.saturating_sub(text_x + SPLIT_TRAIL_W + theme::SPACE_XS);
+    let (title, sub) = (
+        fit(fonts, r.title, theme::TYPE_BODY_MEDIUM, text_w),
+        fit(fonts, r.supporting, theme::TYPE_BODY_SMALL, text_w),
     );
-
-    let content = Row::new()
-        .gap(theme::SPACE_SM)
-        .child(
-            TextNode::new(glyph)
-                .size(config::FONT_SIZE)
-                .family(Family::Mono)
-                .color(ink),
-        )
-        .child(
-            TextNode::new(label)
-                .size(theme::TYPE_BODY_MEDIUM)
-                .tracking(theme::TRACK_TITLE)
-                .family(Family::Sans)
-                .color(ink),
-        );
+    let fill = if r.enabled {
+        t.surface_container_high
+    } else {
+        t.surface_container
+    };
 
     let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
     // The two hit areas exist whether or not their half is hovered.
-    stack = stack.child(Place::new(RectNode::new().size(lw, h).tag(leading)).at(0, 0));
-    stack = stack.child(Place::new(RectNode::new().size(tw, h).tag(trailing)).at(lw as i32, 0));
-    // Per-segment state layers, rounded only on the pill's outer side.
-    if let Some(bg) = hov_l.veil(ink) {
+    let lead_w = w - SPLIT_TRAIL_W;
+    if let Some(target) = r.leading {
+        stack = stack.child(Place::new(RectNode::new().size(lead_w, h).tag(target)).at(0, 0));
+    }
+    if let Some(target) = r.trailing {
+        stack = stack.child(
+            Place::new(RectNode::new().size(SPLIT_TRAIL_W, h).tag(target)).at(lead_w as i32, 0),
+        );
+    }
+    // Per-part state layers: the leading part is rounded on the left, the
+    // trailing one on the right, so the two never make a seam across the pill.
+    if let Some(bg) = r.lead_feedback.veil(t.on_surface) {
         stack = stack.child(
             Place::new(
                 RectNode::new()
-                    .size(lw, h)
+                    .size(lead_w, h)
                     .corners(Corners {
                         tl: theme::SHAPE_FULL,
                         bl: theme::SHAPE_FULL,
@@ -336,11 +320,11 @@ fn split_button_parts(
             .at(0, 0),
         );
     }
-    if let Some(bg) = hov_t.veil(ink) {
+    if let Some(bg) = r.trail_feedback.veil(t.on_surface) {
         stack = stack.child(
             Place::new(
                 RectNode::new()
-                    .size(tw, h)
+                    .size(SPLIT_TRAIL_W, h)
                     .corners(Corners {
                         tl: 0.0,
                         bl: 0.0,
@@ -349,33 +333,74 @@ fn split_button_parts(
                     })
                     .bg(bg),
             )
-            .at(lw as i32, 0),
+            .at(lead_w as i32, 0),
         );
     }
-    // A 1 px divider, 8 px in from each edge.
-    if lw > 0 {
-        stack = stack.child(
-            Place::new(RectNode::new().size(1, h - 16).bg(if on {
-                config::alpha(t.on_primary, 0.38)
-            } else {
-                t.outline
-            }))
-            .at(lw as i32, 8),
-        );
-    }
-    stack = stack
-        .child(Place::new(Frame::new(content).insets(Insets::xh(pad, 0)).size(lw, h)).at(0, 0));
+    // The icon's circle: the primary fill while the radio is on.
+    let (circle_bg, circle_ink) = if !r.enabled {
+        (t.surface_container_highest, sub_ink)
+    } else if r.on {
+        (t.primary, t.on_primary)
+    } else {
+        (t.surface_container_highest, t.on_surface_variant)
+    };
     stack = stack.child(
-        Place::new(chevron(open, ink)).at(lw as i32 + (tw as i32 - 14) / 2, (h as i32 - 14) / 2),
+        Place::new(
+            Frame::new(
+                TextNode::new(r.glyph)
+                    .size(config::FONT_SIZE)
+                    .family(Family::Mono)
+                    .color(circle_ink)
+                    .halign(HAlign::Center),
+            )
+            .size(SPLIT_CIRCLE, SPLIT_CIRCLE)
+            .radius(theme::SHAPE_FULL)
+            .bg(circle_bg),
+        )
+        .at(circle_x, circle_y as i32),
+    );
+    let mut text = Column::new().gap(1).child(
+        TextNode::new(title)
+            .size(theme::TYPE_BODY_MEDIUM)
+            .tracking(theme::TRACK_BODY)
+            .family(Family::Sans)
+            .color(ink),
+    );
+    if !sub.is_empty() {
+        text = text.child(
+            TextNode::new(sub)
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
+                .family(Family::Sans)
+                .color(sub_ink),
+        );
+    }
+    // A Row centres its children across the row's full height.
+    stack = stack.child(
+        Place::new(
+            Frame::new(Row::new().child(text)).size(text_w, h),
+        )
+        .at(text_x as i32, 0),
+    );
+    let chevron_ink = if r.enabled { ink } else { sub_ink };
+    stack = stack.child(
+        Place::new(
+            Frame::new(
+                TextNode::new(crate::config::glyph::RIGHT)
+                    .size(config::FONT_CAPTION)
+                    .family(Family::Mono)
+                    .color(chevron_ink),
+            )
+            .size(SPLIT_TRAIL_W, h),
+        )
+        .at(lead_w as i32, 0),
     );
 
-    let mut f = Frame::new(stack).size(width, h).radius(theme::SHAPE_FULL);
-    if on {
-        f = f.bg(t.primary);
-    } else {
-        f = f.bg(t.surface_container_high);
-    }
-    f.into()
+    Frame::new(stack)
+        .size(w, h)
+        .radius(theme::SHAPE_FULL)
+        .bg(fill)
+        .into()
 }
 
 /// A 48 px M3 slider row with the icon inside the track's leading inset. The
@@ -710,40 +735,6 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
         .into()
 }
 
-/// A down chevron that rotates 180 degrees as `open` goes 0 -> 1, drawn as two
-/// thin arms so it can turn on the frame clock (text cannot rotate).
-fn chevron(open: f32, color: Rgba) -> Node {
-    let w = 12.0f32;
-    let h = 7.0f32;
-    let thick = 1.8f32;
-    let (cx, cy) = (w / 2.0, h / 2.0);
-    let angle = std::f32::consts::PI * open.clamp(0.0, 1.0);
-    let (sin, cos) = angle.sin_cos();
-    let rot = |x: f32, y: f32| {
-        let (dx, dy) = (x - cx, y - cy);
-        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
-    };
-    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(8);
-    for ax in [0.0f32, w] {
-        let (dx, dy) = (cx - ax, h);
-        let len = (dx * dx + dy * dy).sqrt().max(0.001);
-        let (nx, ny) = (-dy / len * thick / 2.0, dx / len * thick / 2.0);
-        pts.push(rot(ax + nx, ny));
-        pts.push(rot(cx + nx, h + ny));
-        pts.push(rot(cx - nx, h - ny));
-        pts.push(rot(ax - nx, -ny));
-    }
-    let min_x = pts.iter().map(|p| p.0).fold(f32::MAX, f32::min);
-    let min_y = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min);
-    let max_x = pts.iter().map(|p| p.0).fold(f32::MIN, f32::max);
-    let max_y = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
-    let (bw, bh) = (max_x - min_x, max_y - min_y);
-    let tx = (14.0 - bw) / 2.0 - min_x;
-    let ty = (14.0 - bh) / 2.0 - min_y;
-    let pts: Vec<(f32, f32)> = pts.into_iter().map(|(x, y)| (x + tx, y + ty)).collect();
-    ShapeNode::new(pts, 14, 14, color).into()
-}
-
 /// Fit `text` to `max_w` at `size`, cutting with a trailing ellipsis.
 fn fit(fonts: &crate::ui::render::font::FontSet, text: &str, size: f32, max_w: u32) -> String {
     if fonts.measure(Family::Sans, text, size, 0.0) <= max_w {
@@ -752,6 +743,9 @@ fn fit(fonts: &crate::ui::render::font::FontSet, text: &str, size: f32, max_w: u
     let mut out = text.to_string();
     while !out.is_empty() && fonts.measure(Family::Sans, &format!("{out}…"), size, 0.0) > max_w {
         out.pop();
+    }
+    if out.is_empty() && fonts.measure(Family::Sans, "…", size, 0.0) > max_w {
+        return String::new();
     }
     format!("{out}…")
 }
@@ -1035,27 +1029,87 @@ mod tests {
         assert_ne!(sel, sel_hov);
     }
 
-    #[test]
-    fn split_button_halves_split_the_pill_and_keep_their_own_targets() {
-        let fonts = FontSet::new(painter(), painter());
-        let node = split_button_parts(
-            &fonts,
-            Feedback::default(),
-            Feedback::default(),
-            crate::config::glyph::WIFI,
-            "HomeNet",
-            true,
-            0.0,
-            Target::DashWifiRadio,
-            Target::DashWifi,
-            182,
+    fn row(fonts: &FontSet, width: u32, enabled: bool) -> Vec<Item> {
+        let node = split_row(
+            fonts,
+            SplitRow {
+                width,
+                height: 48,
+                glyph: crate::config::glyph::WIFI,
+                title: "Wi-Fi",
+                supporting: "Not connected",
+                on: true,
+                enabled,
+                leading: Some(Target::DashWifiRadio),
+                trailing: Some(Target::DashWifi),
+                lead_feedback: Feedback::default(),
+                trail_feedback: Feedback::default(),
+            },
         );
-        let items = layout_at(&node, 182, 40, &fonts);
-        let lead = rect_tagged(&items, &Target::DashWifiRadio).expect("leading segment");
-        let trail = rect_tagged(&items, &Target::DashWifi).expect("trailing segment");
-        assert_eq!((lead.x, lead.y, lead.w, lead.h), (0, 0, 134, 40));
-        assert_eq!((trail.x, trail.y, trail.w, trail.h), (134, 0, 48, 40));
-        assert_eq!(lead.right(), trail.x, "the halves meet once, no overlap");
+        layout_at(&node, width, 48, &fonts)
+    }
+
+    #[test]
+    fn a_split_row_keeps_its_two_hit_areas_apart_and_inside_the_row() {
+        let fonts = FontSet::new(painter(), painter());
+        for width in [184u32, 96, 300] {
+            let items = row(&fonts, width, true);
+            let lead = rect_tagged(&items, &Target::DashWifiRadio).expect("leading part");
+            let trail = rect_tagged(&items, &Target::DashWifi).expect("trailing part");
+            assert_eq!((lead.x, lead.y, lead.h), (0, 0, 48));
+            assert_eq!(trail.right(), width, "the chevron ends at the row's edge");
+            assert_eq!(trail.w, SPLIT_TRAIL_W);
+            assert_eq!(lead.right(), trail.x, "the parts meet once, no overlap");
+            // The text stops short of the chevron, and every mark stays in the row.
+            let mut text_right = 0;
+            for it in &items {
+                let r = match it {
+                    Item::Rect { rect, .. } | Item::Text { rect, .. } | Item::Icon { rect, .. } => *rect,
+                    _ => continue,
+                };
+                assert!(r.right() <= width && r.bottom() <= 48, "{r:?}");
+                if matches!(it, Item::Text { .. }) && r.x < trail.x {
+                    // The title and the subtitle; the chevron is the trail.
+                    text_right = text_right.max(r.right());
+                }
+            }
+            assert!(text_right <= trail.x, "{width}: text reaches {text_right}");
+        }
+    }
+
+    #[test]
+    fn a_placeholder_row_has_no_hit_and_is_greyed() {
+        let fonts = FontSet::new(painter(), painter());
+        let node = split_row(
+            &fonts,
+            SplitRow {
+                width: 184,
+                height: 48,
+                glyph: crate::config::glyph::WIFI,
+                title: "VPN",
+                supporting: "Not connected",
+                on: false,
+                enabled: false,
+                leading: None,
+                trailing: None,
+                lead_feedback: Feedback(0.12),
+                trail_feedback: Feedback(0.12),
+            },
+        );
+        let items = layout_at(&node, 184, 48, &fonts);
+        assert!(items.iter().all(|i| !matches!(i, Item::Rect { tag: Some(_), .. })));
+        let live = row(&fonts, 184, true);
+        let inks = |list: &[Item]| -> Vec<Rgba> {
+            list.iter()
+                .filter_map(|i| match i {
+                    Item::Text { color, .. } => Some(*color),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (live, grey) = (inks(&live), inks(&items));
+        assert_eq!(live.len(), grey.len());
+        assert!(live.iter().zip(&grey).all(|(a, b)| a != b));
     }
 
     #[test]

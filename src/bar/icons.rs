@@ -178,7 +178,12 @@ fn aliases_for(name: &str) -> Vec<&str> {
 
 fn rasterize(path: &Path, size: u32) -> Option<IconPx> {
     let bytes = std::fs::read(path).ok()?;
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    // An avatar file (`~/.face`) has no extension: go by its magic bytes.
+    let ext = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else {
+        path.extension().and_then(|s| s.to_str()).unwrap_or("")
+    };
     if ext.eq_ignore_ascii_case("png") {
         decode_png(&bytes, size)
     } else {
