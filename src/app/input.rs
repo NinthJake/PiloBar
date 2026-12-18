@@ -15,7 +15,6 @@ pub enum Key {
     Text(String),
     Enter,
     Escape,
-    Space,
     Backspace,
     Delete,
     Left,
@@ -80,6 +79,13 @@ fn same_target(a: &Target, b: &Target) -> bool {
         (Target::WallPick(i, k, _), Target::WallPick(j, l, _)) => i == j && k == l,
         _ => a == b,
     }
+}
+
+#[test]
+fn edit_text_accepts_a_typed_space() {
+    let mut s = String::from("My Home");
+    assert!(AppState::edit_text(&mut s, &Key::Text(" ".into())));
+    assert_eq!(s, "My Home ");
 }
 
 #[test]
@@ -1390,7 +1396,10 @@ impl AppState {
         match key {
             Key::Tab => self.dash_focus_step(true),
             Key::BackTab => self.dash_focus_step(false),
-            Key::Space => self.dash_activate_focus(),
+            // Space stays a typed character everywhere; on the dashboard root
+            // (after the name and passphrase fields have returned above) it
+            // toggles the focused quick tile.
+            Key::Text(t) if t == " " => self.dash_activate_focus(),
             Key::Left | Key::Down => self.slider_nudge(-1.0, shift),
             Key::Right | Key::Up => self.slider_nudge(1.0, shift),
             Key::PageUp => self.slider_nudge(1.0, true),
