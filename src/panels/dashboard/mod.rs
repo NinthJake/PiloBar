@@ -39,8 +39,8 @@ use crate::ui::scene::{
 };
 use crate::ui::theme::{self, Feedback};
 
-const PAD: u32 = 12;
-const GAP: u32 = 12;
+const PAD: u32 = 6;
+const GAP: u32 = 6;
 /// A split row, the header and the footer.
 const ROW_H: u32 = 48;
 /// A group header and every dashboard list row: M3's minimum touch target.
@@ -58,22 +58,24 @@ const FOOTER_H: u32 = 48;
 /// The header's avatar and its four buttons.
 const AVATAR: u32 = 44;
 const HEAD_BTN: u32 = 32;
-/// Room beside the name in the header: the avatar, the three gaps around
-/// the name, and the four buttons with three small gaps between them.
-const HEAD_SIDE: u32 = AVATAR + 3 * theme::SPACE_MD + 4 * HEAD_BTN + 3 * theme::SPACE_XS;
+/// The gap between the four header buttons.
+const HEAD_BTN_GAP: u32 = 2;
+/// Room beside the name in the header: the avatar, the gaps around the
+/// name, and the four buttons with three small gaps between them.
+const HEAD_SIDE: u32 = AVATAR + 3 * GAP + 4 * HEAD_BTN + 3 * HEAD_BTN_GAP;
 /// The power button's menu.
 const POWER_W: u32 = 200;
-/// One quick tile's round face, its cell (4 px around the face so the 2 px
-/// focus ring can sit 2 px outside it without changing the row's height) and
-/// the gap between cells (56 + 4 puts 12 px between the faces).
+/// One quick tile's round face, its cell (2 px around the face, exactly the
+/// 2 px focus ring, so it stays inside the cell and clear of neighbours) and
+/// the gap between cells (52 + 2 puts 6 px between the faces).
 pub const TILE: u32 = 48;
-const TILE_CELL: u32 = 56;
-const TILE_GAP: u32 = 4;
+const TILE_CELL: u32 = 52;
+const TILE_GAP: u32 = 2;
 /// The gap between two tile faces.
-pub const TILE_FACE_GAP: u32 = 12;
+pub const TILE_FACE_GAP: u32 = 6;
 
 /// The six tile faces in the row's own coordinates (the row is centred in
-/// `inner`): 48 px circles, 12 px apart, equal margins at both ends.
+/// `inner`): 48 px circles, 6 px apart, equal margins at both ends.
 pub fn tile_cells(inner: u32) -> [Rect; 6] {
     let cell = TILE_CELL;
     let row_w = cell * 6 + TILE_GAP * 5;
@@ -597,7 +599,7 @@ fn header_row_parts(
 ) -> Node {
     let tk = theme::t();
     let text_w = inner.saturating_sub(HEAD_SIDE);
-    let mut row = Row::new().gap(theme::SPACE_MD);
+    let mut row = Row::new().gap(GAP);
     let avatar: Node = match avatar {
         Some(img) => img.into(),
         None => Frame::new(
@@ -662,7 +664,7 @@ fn header_row_parts(
         .color(tk.on_surface_variant),
     );
     row = row.child(text).spacer();
-    let mut buttons = Row::new().gap(theme::SPACE_XS);
+    let mut buttons = Row::new().gap(HEAD_BTN_GAP);
     for (g, target) in [
         (glyph::PENCIL, Target::DashName),
         (glyph::SETTINGS, Target::DashSettings),
@@ -1820,7 +1822,7 @@ mod tests {
             assert_eq!(r, cells[i], "{kind:?}");
             assert_eq!((r.w, r.h), (TILE, TILE));
             assert!(r.x + r.w <= inner, "{r:?} stays inside the column");
-            assert_eq!((r.y, r.h), (4, TILE), "faces share one centred line");
+            assert_eq!((r.y, r.h), (2, TILE), "faces share one centred line");
             if let Some(pr) = prev_right {
                 assert_eq!(r.x - pr, TILE_FACE_GAP, "even gap before {kind:?}");
                 assert!(r.x >= pr, "hit targets never overlap");
@@ -1863,7 +1865,7 @@ mod tests {
                         _ => None,
                     })
                     .unwrap_or_else(|| panic!("{kind:?} face"));
-                assert_eq!(rect, Rect::new(4, 4, TILE, TILE), "{kind:?}");
+                assert_eq!(rect, Rect::new(2, 2, TILE, TILE), "{kind:?}");
                 assert_eq!(style.bg, Some(want_bg), "{kind:?} {state:?} fill");
                 let ink = items
                     .iter()
@@ -2112,6 +2114,16 @@ mod tests {
             _ => None,
         });
         assert_eq!(ring, Some((2.0, tk.primary)));
+        // The ring fills the cell and sits 2 px outside the face; with the
+        // cells TILE_GAP apart it never reaches the neighbouring face.
+        let face = tagged(&items, &Target::DashQuick(QuickKind::Dark)).expect("tile face");
+        assert_eq!((face.x, face.y), (2, 2));
+        assert_eq!(TILE_CELL - (face.x + face.w), 2, "ring is even around the face");
+        let inner = config::DASH_W - 2 * PAD;
+        let cells = tile_cells(inner);
+        assert_eq!(cells[1].x - cells[0].right(), TILE_FACE_GAP);
+        assert_eq!(TILE_FACE_GAP, 6, "faces stay clear for the two 2 px rings");
+        assert!(TILE_GAP >= 2, "neighbouring rings keep at least 2 px between them");
     }
 
     #[test]
@@ -2178,7 +2190,7 @@ mod tests {
                 _ => None,
             })
             .expect("the name");
-        assert_eq!(name.x, PAD + AVATAR + theme::SPACE_MD);
+        assert_eq!(name.x, PAD + AVATAR + GAP);
         assert!(name.right() as u32 <= tagged(&items, &Target::DashName).unwrap().x as u32);
         // The edit field takes the name's place and nothing moves.
         let editing = build(Some("Alex"), inner);
