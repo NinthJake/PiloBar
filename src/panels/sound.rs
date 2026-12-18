@@ -17,6 +17,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         .align(Align::Stretch)
         .child(header("Sound"))
         .child(body(app, inner))
+        .child(
+            TextNode::new("Scroll the bar icon to adjust · drag the slider")
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
+                .family(Family::Sans)
+                .color(theme::t().on_surface_variant),
+        )
         .into()
 }
 
@@ -109,11 +116,5 @@ pub fn body(app: &AppState, inner: u32) -> Node {
         }
     }
 
-    let hint = TextNode::new("Scroll the bar icon to adjust · drag the slider")
-        .size(theme::TYPE_BODY_SMALL)
-        .tracking(theme::TRACK_BODY)
-        .family(Family::Sans)
-        .color(tk.on_surface_variant);
-    col = col.child(hint);
     col.into()
 }

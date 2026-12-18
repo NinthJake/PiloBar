@@ -65,9 +65,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     `Item::Text::dx`. Escape leaves the name field, the passphrase field, the
     power menu and then a page before it closes the sidebar; Tab and the
     arrows only work on the root page.
-  - Energy shows `Unavailable` (and its page a one-line notice) until T50's
-    power-profile service lands: `model.power_profile` is what the row and the
-    page read.
+  - Energy reads the quick-controls service: the row shows the current
+    profile (`quick::power_state()`, "Unavailable" without powerprofilesctl)
+    and its page one choice per offered profile, the current one selected;
+    a choice goes through `quick::request_power_set` and the sidebar repaints
+    when the service's revision moves. The service's snapshot is read at
+    startup only, so opening the sidebar queues `quick::refresh()`.
   - The sidebar is joined to the bar: it starts at the bar's edge and uses the
     bar's own fill and opacity with no top border, rounded only on the corners
     away from the bar. It has its own `Kind::Dashboard` layer surface

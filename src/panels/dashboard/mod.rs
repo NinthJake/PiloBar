@@ -25,7 +25,8 @@ pub mod wifi;
 use crate::app::surface::Hit;
 use crate::app::AppState;
 use crate::config::{self, glyph, Edge};
-use crate::model::{DashPage, NotifHistory, PowerAction, PowerProfile, Target};
+use crate::model::{DashPage, NotifHistory, PowerAction, Target};
+use crate::services::quick::{self, PowerProfile, PowerState};
 use crate::ui::components::{self, Button, SplitRow};
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::Family;
@@ -141,8 +142,10 @@ pub fn bt_summary(bt: &crate::model::BtState) -> String {
 
 /// The Energy row's subtitle: the profile with a capital first letter, or
 /// "Unavailable".
-pub fn energy_summary(profile: Option<PowerProfile>) -> String {
-    profile.map_or_else(|| "Unavailable".into(), |p| p.label().to_string())
+pub fn energy_summary(power: &PowerState) -> String {
+    power
+        .current
+        .map_or_else(|| "Unavailable".into(), |p| p.title().to_string())
 }
 
 /// Today's date in long form, "Friday 27 November".
@@ -741,8 +744,8 @@ fn split_grid(app: &AppState, inner: u32) -> Node {
         height: ROW_H,
         glyph: glyph::BOLT,
         title: "Energy",
-        supporting: &energy_summary(app.model.power_profile),
-        on: app.model.power_profile.is_some(),
+        supporting: &energy_summary(&quick::power_state()),
+        on: quick::power_state().available(),
         enabled: true,
         leading: None,
         trailing: Some(Target::DashEnergy),
@@ -830,30 +833,78 @@ fn page_body(app: &AppState, page: DashPage, inner: u32) -> Node {
     }
 }
 
-/// The Energy page: the three power profiles in one row, the current one
-/// selected; without a profile daemon, a one-line notice.
-fn energy_page(app: &AppState, _inner: u32) -> Node {
-    match app.model.power_profile {
-        None => Pad::new(hint("Energy control is not available (powerprofilesctl)"))
+/// The Energy page: the power profiles in one row of equal segments, the
+/// current one selected; without a profile daemon, a one-line notice.
+fn energy_page(app: &AppState, inner: u32) -> Node {
+    let power = quick::power_state();
+    if !power.available() {
+        return Pad::new(hint("Energy control is not available (powerprofilesctl)"))
             .insets(Insets::xh(theme::SPACE_LG, theme::SPACE_MD))
-            .into(),
-        Some(current) => {
-            let gap = theme::SPACE_SM;
-            let mut row = Row::new().gap(gap).align(Align::Start);
-            for p in PowerProfile::ALL {
-                let target = Target::DashProfile(p);
-                row = row.child(components::toggle_button(
-                    p.label(),
-                    p == current,
-                    target.clone(),
-                    app.panel_feedback(&target),
-                ));
-            }
-            Stack::new()
-                .child(row)
-                .into()
-        }
+            .into();
     }
+    let choices: Vec<PowerProfile> = if power.choices.is_empty() {
+        PowerProfile::ALL.to_vec()
+    } else {
+        power.choices.clone()
+    };
+    let row = profile_row(&app.fonts, inner, &choices, power.current, &|t| {
+        app.panel_feedback(t)
+    });
+    Pad::new(row)
+        .insets(Insets::xh(theme::SPACE_LG, theme::SPACE_MD))
+        .into()
+}
+
+/// The profile segments for `inner` px: `choices` equal segments with a
+/// small gap, `current` (if among them) on the secondary container with its
+/// own ink, the rest plain; each is tagged `Target::DashProfile`.
+fn profile_row(
+    fonts: &crate::ui::render::font::FontSet,
+    inner: u32,
+    choices: &[PowerProfile],
+    current: Option<PowerProfile>,
+    feedback: &dyn Fn(&Target) -> Feedback,
+) -> Node {
+    let tk = theme::t();
+    let gap = theme::SPACE_XS;
+    let each = inner.saturating_sub(gap * choices.len().saturating_sub(1) as u32)
+        / choices.len().max(1) as u32;
+    let mut row = Row::new().gap(gap).align(Align::Start);
+    for p in choices {
+        let target = Target::DashProfile(*p);
+        let fb = feedback(&target);
+        let selected = current == Some(*p);
+        let (fill, ink) = if selected {
+            (Some(tk.secondary_container), tk.on_secondary_container)
+        } else {
+            (Some(tk.surface_container_high), tk.on_surface_variant)
+        };
+        let label = crate::panels::elide(
+            Family::Sans,
+            p.title(),
+            each.saturating_sub(theme::SPACE_SM * 2),
+            fonts,
+            theme::TYPE_BODY_SMALL,
+        );
+        let mut f = Frame::new(
+            TextNode::new(label)
+                .size(theme::TYPE_BODY_SMALL)
+                .tracking(theme::TRACK_BODY)
+                .family(Family::Sans)
+                .color(ink),
+        )
+        .insets(Insets::xh(theme::SPACE_SM, 0))
+        .size(each, 40)
+        .radius(theme::SHAPE_FULL)
+        .tag(target);
+        let bg = match fill {
+            Some(c) => fb.over(c, ink),
+            None => fb.veil(ink).unwrap_or(tk.surface_container),
+        };
+        f = f.bg(bg);
+        row = row.child(f);
+    }
+    row.into()
 }
 
 /// The footer: today's date, and a greyed task count that answers nothing
@@ -1738,8 +1789,63 @@ mod tests {
         });
         assert_eq!(bt_summary(&bt), "Earbuds");
 
-        assert_eq!(energy_summary(None), "Unavailable");
-        assert_eq!(energy_summary(Some(PowerProfile::Balanced)), "Balanced");
+        let none = PowerState::default();
+        assert_eq!(energy_summary(&none), "Unavailable");
+        let on = PowerState {
+            current: Some(PowerProfile::PowerSaver),
+            choices: PowerProfile::ALL.to_vec(),
+        };
+        assert_eq!(energy_summary(&on), "Power-saver");
+        let some = PowerState {
+            current: None,
+            choices: vec![PowerProfile::Balanced],
+        };
+        assert_eq!(energy_summary(&some), "Unavailable", "no current profile is Unavailable");
+        assert!(some.available());
+    }
+
+    #[test]
+    fn the_energy_choices_fill_one_row_and_mark_the_current_profile() {
+        let fonts = fonts();
+        let inner = config::DASH_W - 2 * (PAD + theme::SPACE_LG) - 2 * theme::SPACE_MD;
+        for current in [None, Some(PowerProfile::Balanced)] {
+            let node = profile_row(
+                &fonts,
+                inner,
+                &PowerProfile::ALL,
+                current,
+                &|_| Feedback::default(),
+            );
+            let items = scene::layout(&node, Rect::new(0, 0, inner, 40), &fonts);
+            let mut right = 0;
+            let mut selected = 0;
+            let t = theme::t();
+            for p in PowerProfile::ALL {
+                let r = tagged(&items, &Target::DashProfile(p)).expect("a segment");
+                assert!(r.x >= right, "segments never overlap: {r:?}");
+                assert!(r.right() as u32 <= inner, "{r:?}");
+                assert_eq!((r.y, r.h), (0, 40));
+                right = r.right() as u32;
+                let on = items.iter().any(|i| match i {
+                    Item::Rect { rect, style, .. } => {
+                        rect.x == r.x && style.bg == Some(t.secondary_container)
+                    }
+                    _ => false,
+                });
+                assert_eq!(on, current == Some(p), "{p:?}");
+                selected += on as usize;
+                // The label stays inside its own segment.
+                let label = items
+                    .iter()
+                    .find_map(|i| match i {
+                        Item::Text { text, rect, .. } if text == p.title() => Some(*rect),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{} has its label", p.title()));
+                assert!(label.x >= r.x && label.right() as u32 <= r.right() as u32);
+            }
+            assert_eq!(selected, usize::from(current.is_some()));
+        }
     }
 
     #[test]

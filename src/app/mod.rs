@@ -1427,6 +1427,9 @@ impl AppState {
             self.model.dashboard.wifi_since = None;
             // It opens on its root page, with nothing left open from before.
             self.dash_reset();
+            // The quick controls' snapshot is read at startup only: read it
+            // again now that the sidebar is open.
+            services::quick::refresh();
             self.dash_slider[0].set((self.model.brightness.percent as f32 / 100.0).clamp(0.0, 1.0));
             self.dash_slider[1].set(self.model.audio.volume.clamp(0.0, 1.0));
             self.dash_slider[2].set(self.model.audio.mic_volume.clamp(0.0, 1.0));

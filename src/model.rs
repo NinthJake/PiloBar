@@ -70,7 +70,8 @@ pub enum Target {
     /// The Energy row's chevron.
     DashEnergy,
     /// One power profile choice on the Energy page.
-    DashProfile(PowerProfile),
+    /// One power profile choice on the Energy page.
+    DashProfile(crate::services::quick::PowerProfile),
     /// The sidebar header: rename, Settings, lock, power.
     DashName,
     DashSettings,
@@ -424,29 +425,6 @@ pub enum PowerAction {
     Suspend,
 }
 
-/// A power profile, as powerprofilesctl names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PowerProfile {
-    PowerSaver,
-    Balanced,
-    Performance,
-}
-
-impl PowerProfile {
-    pub fn label(self) -> &'static str {
-        match self {
-            PowerProfile::PowerSaver => "Power saver",
-            PowerProfile::Balanced => "Balanced",
-            PowerProfile::Performance => "Performance",
-        }
-    }
-    pub const ALL: [PowerProfile; 3] = [
-        PowerProfile::PowerSaver,
-        PowerProfile::Balanced,
-        PowerProfile::Performance,
-    ];
-}
-
 /// A control-center page that sits above the root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DashPage {
@@ -652,8 +630,6 @@ pub struct Model {
     /// Footer confirmation (shutdown/reboot/suspend): the launcher's and the
     /// control center's power button.
     pub power_confirm: Option<PowerAction>,
-    /// The power profile the machine is on; `None` when none can be read.
-    pub power_profile: Option<PowerProfile>,
 }
 
 impl Model {
@@ -696,7 +672,6 @@ impl Model {
             net_sel: None,
             net_pass: String::new(),
             power_confirm: None,
-            power_profile: None,
         }
     }
 

@@ -943,12 +943,9 @@ impl AppState {
             Target::DashPageBack => {
                 self.dash_pop_page();
             }
-            Target::DashProfile(p) => {
-                // T50's service reads and sets the profile; until it is
-                // merged the page shows no choices, so this cannot be hit.
-                self.model.power_profile = Some(p);
-                self.dirty_all();
-            }
+            // The quick-controls service sets it off the frame thread and
+            // the sidebar repaints when its state comes back.
+            Target::DashProfile(p) => services::quick::request_power_set(p),
             // The pencil opens the name field; while it is open it saves.
             Target::DashName => {
                 if self.model.dashboard.name_edit.is_some() {
