@@ -989,6 +989,94 @@ impl<'a> Buf<'a> {
         };
         self.px[i] = oa << 24 | or_ << 16 | og << 8 | ob;
     }
+
+    /// Source-over of an anti-aliased shape's coverage in **linear light**.
+    ///
+    /// The same contract as [`blend_text`] for a filled shape rim (the
+    /// analytic circle path): `cov` is the fraction of the pixel the shape
+    /// covers, so it weights light rather than the sRGB-encoded value. A
+    /// half-covered bright circle on a dark card must encode to 132, not the
+    /// 104 an sRGB blend gives, or the rim reads as a hard dark step.
+    ///
+    /// Unlike `blend_text`, the destination's premultiplied alpha is handled
+    /// properly: the stored channels are straight colour × alpha, so they are
+    /// un-premultiplied before linearising and weighted by the destination
+    /// alpha. Treating the premultiplied channels as straight and then
+    /// re-premultiplying by the composite alpha darkened the background by
+    /// the panel's transparency (about 10 % at opacity 0.9) and left a halo
+    /// around circles on translucent panels. Over an opaque destination this
+    /// is bit-identical to the old arithmetic.
+    #[inline]
+    pub fn blend_cov_linear(&mut self, x: u32, y: u32, src: Premul, cov: u8) {
+        let a = src >> 24;
+        if cov == 255 && a == 255 {
+            if let Some(i) = self.idx(x, y) {
+                self.px[i] = src;
+            }
+            return;
+        }
+        let sa = a * cov as u32 / 255;
+        if sa == 0 {
+            return;
+        }
+        let Some(i) = self.idx(x, y) else { return };
+        let (dec, enc) = srgb_tables();
+        let d = self.px[i];
+        let da = d >> 24;
+        let inv = 255 - sa;
+        // `src` is premultiplied; recover the straight colour it carries.
+        let (sr, sg, sb) = if a == 255 {
+            (src >> 16 & 0xFF, src >> 8 & 0xFF, src & 0xFF)
+        } else {
+            (
+                (src >> 16 & 0xFF) * 255 / a,
+                (src >> 8 & 0xFF) * 255 / a,
+                (src & 0xFF) * 255 / a,
+            )
+        };
+        // The destination is premultiplied sRGB: recover its straight colour
+        // so it can be linearised, then weight by its alpha.
+        let (dr, dg, db) = if da == 255 {
+            (d >> 16 & 0xFF, d >> 8 & 0xFF, d & 0xFF)
+        } else if da == 0 {
+            (0, 0, 0)
+        } else {
+            let rec = |c: u32| ((c * 255 + da / 2) / da).min(255);
+            (
+                rec(d >> 16 & 0xFF),
+                rec(d >> 8 & 0xFF),
+                rec(d & 0xFF),
+            )
+        };
+        let wd = da * inv / 255;
+        let oa = sa + wd;
+        if oa == 0 {
+            return;
+        }
+        let mix = |s: u32, ds: u32| -> u32 {
+            dec[s as usize] as u32 * sa + dec[ds as usize] as u32 * wd
+        };
+        let index = |l: u32| (l / oa).min(65535) as usize;
+        let (lr, lg, lb) = (
+            index(mix(sr, dr)),
+            index(mix(sg, dg)),
+            index(mix(sb, db)),
+        );
+        let (or_, og, ob) = if oa == 255 {
+            (
+                enc[lr] as u32,
+                enc[lg] as u32,
+                enc[lb] as u32,
+            )
+        } else {
+            (
+                enc[lr] as u32 * oa / 255,
+                enc[lg] as u32 * oa / 255,
+                enc[lb] as u32 * oa / 255,
+            )
+        };
+        self.px[i] = oa << 24 | or_ << 16 | og << 8 | ob;
+    }
 }
 
 
@@ -1124,6 +1212,56 @@ mod tests {
         assert!(((px >> 8) & 0xFF) >= 127 && ((px >> 8) & 0xFF) <= 128);
         assert!((px & 0xFF) <= 128);
         assert_eq!(dst.pixel(0, 1), 0xFF_00_00_FF, "outside the source band");
+    }
+
+    #[test]
+    fn blend_cov_linear_weights_light_not_srgb() {
+        // Half-covered white over black: half the light encodes to 188, not
+        // the 128 an sRGB blend gives.
+        let mut fb = Framebuf::new(4, 4);
+        fb.view().fill(0xFF_00_00_00);
+        fb.view().blend_cov_linear(0, 0, 0xFFFF_FFFF, 128);
+        let p = fb.pixel(0, 0);
+        let r = (p >> 16) & 0xFF;
+        assert!((187..=189).contains(&r), "linear-light half coverage: {r}");
+        fb.view().blend_cov(1, 0, 0xFFFF_FFFF, 128);
+        let q = fb.pixel(1, 0);
+        assert_eq!((q >> 16) & 0xFF, 128, "sRGB blend stays 128");
+        // Full coverage still replaces the pixel exactly.
+        fb.view().blend_cov_linear(2, 0, 0xFF12_3456, 255);
+        assert_eq!(fb.pixel(2, 0), 0xFF12_3456);
+    }
+
+    #[test]
+    fn blend_cov_linear_keeps_translucent_destination() {
+        // A panel pixel at opacity 0.9: a tiny rim coverage must leave the
+        // destination near itself, not scale it by its alpha (a dark halo).
+        let bg = premul([232, 216, 210, 230]);
+        let mut fb = Framebuf::new(2, 1);
+        fb.view().fill(bg);
+        let before = fb.pixel(0, 0);
+        fb.view().blend_cov_linear(0, 0, premul([255, 255, 255, 255]), 5);
+        let p = fb.pixel(0, 0);
+        assert_eq!(p >> 24, 230, "composite alpha keeps the panel alpha");
+        for sh in [16usize, 8, 0] {
+            let b = ((before >> sh) & 0xFF) as i32;
+            let a = ((p >> sh) & 0xFF) as i32;
+            assert!(a >= b, "channel moves toward the light source: {b} -> {a}");
+            assert!(a - b <= 3, "no dark halo from premultiplied dest: {b} -> {a}");
+        }
+        // Half coverage over the translucent dest: linear-light mix weighted
+        // by the panel's alpha, straight 232 -> toward white.
+        let mut fb2 = Framebuf::new(1, 1);
+        fb2.view().fill(bg);
+        fb2.view().blend_cov_linear(0, 0, premul([255, 255, 255, 255]), 128);
+        let q = fb2.pixel(0, 0);
+        // Half coverage of white raises the composite alpha to 242 and the
+        // premultiplied red from 209 to about 232 (straight ≈ 245 × 242/255).
+        let sr = ((q >> 16) & 0xFF) as i32;
+        assert!(
+            (228..=235).contains(&sr),
+            "half-covered translucent dest premul red {sr} (expected ~232)"
+        );
     }
 
     #[test]
