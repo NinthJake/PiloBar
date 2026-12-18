@@ -180,3 +180,27 @@ impl Keyboard {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_reaches_text_fields_as_text() {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let km = xkb::Keymap::new_from_names(
+            &ctx,
+            "",
+            "",
+            "us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("a us keymap");
+        let mut kb = Keyboard::default();
+        kb.state = Some(xkb::State::new(&km));
+        // Linux evdev KEY_SPACE = 57 falls through to text, never a special key.
+        assert_eq!(kb.translate(57), Some(Key::Text(" ".to_string())));
+    }
+}

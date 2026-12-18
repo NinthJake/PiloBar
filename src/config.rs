@@ -618,4 +618,11 @@ pub mod glyph {
     pub const MONITOR: &str = "\u{f108}";
     pub const LAYOUT: &str = "\u{f00a}";
     pub const FILE: &str = "\u{f15b}";
+    /// The control center's quick tiles.
+    pub const AIRPLANE: &str = "\u{f072}";
+    pub const DND: &str = "\u{f1f6}";
+    pub const MOON: &str = "\u{f186}";
+    pub const AWAKE: &str = "\u{f0f4}";
+    pub const NIGHT: &str = "\u{f185}";
+    pub const CAMERA: &str = "\u{f030}";
 }

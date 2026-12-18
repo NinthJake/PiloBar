@@ -25,15 +25,17 @@ pub mod wifi;
 use crate::app::surface::Hit;
 use crate::app::AppState;
 use crate::config::{self, glyph, Edge};
-use crate::model::{DashPage, NotifHistory, PowerAction, Target};
-use crate::services::quick::{self, PowerProfile, PowerState};
+use crate::model::{DashFocus, DashPage, NotifHistory, PowerAction, Target};
+use crate::services::quick::{
+    self, PowerProfile, PowerState, QuickKind, QuickSnapshot, QuickState,
+};
 use crate::ui::components::{self, Button, SplitRow};
 use crate::ui::render::fb::Rect;
 use crate::ui::render::font::Family;
 use crate::ui::scene::node::Pad;
 use crate::ui::scene::style::Insets;
 use crate::ui::scene::{
-    self, Align, Column, Corners, Frame, ImageNode, Item, Node, Row, Stack, TextNode,
+    self, Align, Column, Corners, Frame, ImageNode, Item, Node, RectNode, Row, Stack, TextNode,
 };
 use crate::ui::theme::{self, Feedback};
 
@@ -61,6 +63,27 @@ const HEAD_BTN: u32 = 32;
 const HEAD_SIDE: u32 = AVATAR + 3 * theme::SPACE_MD + 4 * HEAD_BTN + 3 * theme::SPACE_XS;
 /// The power button's menu.
 const POWER_W: u32 = 200;
+/// One quick tile's round face, its cell (4 px around the face so the 2 px
+/// focus ring can sit 2 px outside it without changing the row's height) and
+/// the gap between cells (56 + 4 puts 12 px between the faces).
+pub const TILE: u32 = 48;
+const TILE_CELL: u32 = 56;
+const TILE_GAP: u32 = 4;
+/// The gap between two tile faces.
+pub const TILE_FACE_GAP: u32 = 12;
+
+/// The six tile faces in the row's own coordinates (the row is centred in
+/// `inner`): 48 px circles, 12 px apart, equal margins at both ends.
+pub fn tile_cells(inner: u32) -> [Rect; 6] {
+    let cell = TILE_CELL;
+    let row_w = cell * 6 + TILE_GAP * 5;
+    let x0 = inner.saturating_sub(row_w) / 2;
+    std::array::from_fn(|i| {
+        let cx = x0 + i as u32 * (cell + TILE_GAP);
+        let pad = (cell - TILE) / 2;
+        Rect::new(cx + pad, pad, TILE, TILE)
+    })
+}
 
 fn history_height(rows: usize) -> u32 {
     rows as u32 * NOTIF_ROW_H + NOTIF_GAP * rows.saturating_sub(1) as u32
@@ -770,6 +793,7 @@ fn split_grid(app: &AppState, inner: u32) -> Node {
 fn root_sections(app: &AppState, inner: u32) -> Node {
     let mut sections = Column::new().gap(GAP).align(Align::Stretch);
     sections = sections.child(split_grid(app, inner));
+    sections = sections.child(quick_tiles(app, inner));
     if app.model.brightness.available {
         sections = sections.child(slider_pill_row(app, inner, 0));
     } else {
@@ -802,6 +826,109 @@ fn root_sections(app: &AppState, inner: u32) -> Node {
         ));
     }
     sections.into()
+}
+
+/// The six quick tiles between the split rows and the slider pills.
+fn quick_tiles(app: &AppState, inner: u32) -> Node {
+    let snap = quick::snapshot();
+    let ticks: [f32; 6] =
+        std::array::from_fn(|i| app.model.dashboard.quick_t[i].value());
+    tile_row_node(
+        &snap,
+        &ticks,
+        app.model.dashboard.focus,
+        &|t| app.panel_feedback(t),
+        inner,
+    )
+}
+
+fn quick_glyph(kind: QuickKind) -> &'static str {
+    match kind {
+        QuickKind::Airplane => glyph::AIRPLANE,
+        QuickKind::Dnd => glyph::DND,
+        QuickKind::Dark => glyph::MOON,
+        QuickKind::Awake => glyph::AWAKE,
+        QuickKind::Night => glyph::NIGHT,
+        QuickKind::Shot => glyph::CAMERA,
+    }
+}
+
+/// The tile row as a pure node: snapshot states, the tiles' eased on/off
+/// values (0..1), the keyboard focus and the feedback lookup.
+fn tile_row_node(
+    snapshot: &QuickSnapshot,
+    ticks: &[f32; 6],
+    focus: Option<DashFocus>,
+    feedback: &dyn Fn(&Target) -> Feedback,
+    inner: u32,
+) -> Node {
+    let row_w = TILE_CELL * 6 + TILE_GAP * 5;
+    let side = inner.saturating_sub(row_w) / 2;
+    let mut row = Row::new().gap(TILE_GAP).align(Align::Start);
+    for (i, kind) in QuickKind::ALL.iter().enumerate() {
+        let tile = snapshot.tile(*kind);
+        let target = Target::DashQuick(*kind);
+        let focused = focus == Some(DashFocus::Tile(*kind));
+        row = row.child(quick_tile(
+            *kind,
+            tile.state,
+            ticks.get(i).copied().unwrap_or(0.0),
+            focused,
+            feedback(&target),
+        ));
+    }
+    Pad::new(row).insets(Insets::xh(side, 0)).into()
+}
+
+/// One round tile: a 48 px face centred in its 56 px cell, with a 2 px
+/// primary focus ring outside the face when focused. On is the primary
+/// circle with `on_primary` ink; Off is the tonal secondary container with
+/// its own ink; Unavailable is greyed and ignores the pointer feedback. The
+/// eased value `t` blends Off (0) to On (1).
+fn quick_tile(
+    kind: QuickKind,
+    state: QuickState,
+    t: f32,
+    focused: bool,
+    feedback: Feedback,
+) -> Node {
+    let tk = theme::t();
+    let (fill, ink) = match state {
+        QuickState::Unavailable => (
+            tk.surface_container_high,
+            config::alpha(tk.on_surface_variant, 0.38),
+        ),
+        _ => {
+            let v = t.clamp(0.0, 1.0);
+            let raw = theme::mix(tk.secondary_container, tk.primary, v);
+            let ink = theme::mix(tk.on_secondary_container, tk.on_primary, v);
+            (feedback.over(raw, ink), ink)
+        }
+    };
+    let ring = RectNode::new()
+        .size(TILE_CELL, TILE_CELL)
+        .radius(theme::SHAPE_FULL);
+    let ring = if focused {
+        ring.border(2.0, tk.primary)
+    } else {
+        ring
+    };
+    let mut stack = Stack::new();
+    stack = stack.child(
+        RectNode::new()
+            .size(TILE, TILE)
+            .radius(theme::SHAPE_FULL)
+            .bg(fill)
+            .tag(Target::DashQuick(kind)),
+    );
+    stack = stack.child(
+        TextNode::new(quick_glyph(kind))
+            .size(config::FONT_SIZE)
+            .family(Family::Mono)
+            .color(ink),
+    );
+    stack = stack.child(ring);
+    stack.into()
 }
 
 /// A page's top row: the back arrow and the page's title.
@@ -1143,7 +1270,7 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
             percent,
             frac: app.dash_slider[i].value(),
             muted,
-            focused: app.model.dashboard.slider_focus == Some(i),
+            focused: app.model.dashboard.focus == Some(DashFocus::Slider(i)),
             icon_target,
             track,
             // Every pill has a `>`: Displays, the sound page, the sound page.
@@ -1664,6 +1791,152 @@ mod tests {
             } if x == t => Some(*rect),
             _ => None,
         })
+    }
+
+    fn snapshot_of(states: [QuickState; 6]) -> QuickSnapshot {
+        let tiles: Vec<_> = QuickKind::ALL
+            .iter()
+            .zip(states)
+            .map(|(k, s)| crate::services::quick::QuickTile::new(*k, s, ""))
+            .collect();
+        QuickSnapshot {
+            tiles: tiles.try_into().ok().expect("six tiles"),
+        }
+    }
+
+    #[test]
+    fn the_six_tiles_fit_the_inner_width_with_even_gaps() {
+        let fonts = fonts();
+        let inner = config::DASH_W - 2 * PAD;
+        let snap = snapshot_of([QuickState::Off; 6]);
+        let node = tile_row_node(&snap, &[0.0; 6], None, &|_| Feedback::default(), inner);
+        let items = scene::layout(&node, Rect::new(0, 0, inner, TILE_CELL), &fonts);
+        let cells = tile_cells(inner);
+        let mut prev_right: Option<u32> = None;
+        for (i, kind) in QuickKind::ALL.iter().enumerate() {
+            let r = tagged(&items, &Target::DashQuick(*kind))
+                .unwrap_or_else(|| panic!("{kind:?} has its tile"));
+            assert_eq!(r, cells[i], "{kind:?}");
+            assert_eq!((r.w, r.h), (TILE, TILE));
+            assert!(r.x + r.w <= inner, "{r:?} stays inside the column");
+            assert_eq!((r.y, r.h), (4, TILE), "faces share one centred line");
+            if let Some(pr) = prev_right {
+                assert_eq!(r.x - pr, TILE_FACE_GAP, "even gap before {kind:?}");
+                assert!(r.x >= pr, "hit targets never overlap");
+            }
+            prev_right = Some(r.right());
+        }
+        let first = cells[0];
+        let last = cells[5];
+        assert_eq!(first.x, inner - last.right(), "the row is centred");
+        assert_eq!(first.x - 0, inner - last.right());
+    }
+
+    #[test]
+    fn each_tile_looks_on_off_and_unavailable() {
+        let fonts = fonts();
+        let tk = theme::t();
+        let muted = config::alpha(tk.on_surface_variant, 0.38);
+        for kind in QuickKind::ALL {
+            let looks = [
+                (QuickState::On, 1.0, tk.primary, tk.on_primary),
+                (
+                    QuickState::Off,
+                    0.0,
+                    tk.secondary_container,
+                    tk.on_secondary_container,
+                ),
+                (QuickState::Unavailable, 0.0, tk.surface_container_high, muted),
+            ];
+            for (state, t, want_bg, want_ink) in looks {
+                let node = quick_tile(kind, state, t, false, Feedback::default());
+                let items = scene::layout(&node, Rect::new(0, 0, TILE_CELL, TILE_CELL), &fonts);
+                let (rect, style) = items
+                    .iter()
+                    .find_map(|i| match i {
+                        Item::Rect {
+                            rect,
+                            style,
+                            tag: Some(Target::DashQuick(k)),
+                        } if *k == kind => Some((*rect, *style)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{kind:?} face"));
+                assert_eq!(rect, Rect::new(4, 4, TILE, TILE), "{kind:?}");
+                assert_eq!(style.bg, Some(want_bg), "{kind:?} {state:?} fill");
+                let ink = items
+                    .iter()
+                    .find_map(|i| match i {
+                        Item::Text { text, color, .. } if text == quick_glyph(kind) => {
+                            Some(*color)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{kind:?} glyph"));
+                assert_eq!(ink, want_ink, "{kind:?} {state:?} icon");
+                // No focus ring on an unfocused tile.
+                assert!(!items.iter().any(|i| matches!(
+                    i,
+                    Item::Rect { style, .. } if style.border.is_some()
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn tile_feedback_keeps_contrast_and_unavailable_ignores_it() {
+        let fonts = fonts();
+        let pressed = Feedback(crate::ui::theme::Layer::PRESSED);
+        for (state, t) in [(QuickState::On, 1.0), (QuickState::Off, 0.0)] {
+            let node = quick_tile(QuickKind::Airplane, state, t, false, pressed);
+            let items = scene::layout(&node, Rect::new(0, 0, TILE_CELL, TILE_CELL), &fonts);
+            let bg = items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Rect {
+                        style,
+                        tag: Some(Target::DashQuick(QuickKind::Airplane)),
+                        ..
+                    } => style.bg,
+                    _ => None,
+                })
+                .unwrap();
+            let ink = items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Text { text, color, .. } if text == glyph::AIRPLANE => Some(*color),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                theme::contrast(ink, bg) >= 4.5,
+                "{state:?} with pressed feedback: {}",
+                theme::contrast(ink, bg)
+            );
+        }
+        // A greyed tile ignores hover/press.
+        let plain = quick_tile(QuickKind::Night, QuickState::Unavailable, 0.0, false, Feedback::default());
+        let hot = quick_tile(QuickKind::Night, QuickState::Unavailable, 0.0, false, pressed);
+        let a = scene::layout(&plain, Rect::new(0, 0, TILE_CELL, TILE_CELL), &fonts);
+        let b = scene::layout(&hot, Rect::new(0, 0, TILE_CELL, TILE_CELL), &fonts);
+        assert_eq!(a, b, "unavailable tiles do not react to the pointer");
+    }
+
+    #[test]
+    fn a_focused_tile_gets_the_primary_focus_ring() {
+        let fonts = fonts();
+        let tk = theme::t();
+        let focused = quick_tile(QuickKind::Dark, QuickState::Off, 0.0, true, Feedback::default());
+        let items = scene::layout(&focused, Rect::new(0, 0, TILE_CELL, TILE_CELL), &fonts);
+        let ring = items.iter().find_map(|i| match i {
+            Item::Rect { rect, style, .. }
+                if *rect == Rect::new(0, 0, TILE_CELL, TILE_CELL) =>
+            {
+                style.border
+            }
+            _ => None,
+        });
+        assert_eq!(ring, Some((2.0, tk.primary)));
     }
 
     #[test]
