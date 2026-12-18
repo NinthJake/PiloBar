@@ -17,9 +17,12 @@
 //! - Night light: Hyprland's `hyprctl hyprsunset` blue-light filter socket
 //!   (`hyprctl getoption`/`eval` has no night-light option on 0.57.2; when no
 //!   hyprsunset daemon socket exists the tile is unavailable).
-//! - Screenshot: Hyprland 0.57.2's hyprctl has no screenshot command, so
-//!   `grim -g "$(slurp)"` when both tools exist, saved under
-//!   `~/Pictures/Screenshots`, then a toast with the path.
+//! - Screenshot: runs the user's `snip-capture area` (the SUPER+P bind's
+//!   command: slurp, grim into `$XDG_RUNTIME_DIR/snip`, then snip, which opens
+//!   the capture and copies it to the clipboard itself). With no snip-capture
+//!   installed it falls back to `grim -g "$(slurp)"`, saved under
+//!   `~/Pictures/Screenshots` with a toast (Hyprland 0.57.2's hyprctl has no
+//!   screenshot command).
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -216,17 +219,43 @@ pub fn path_candidates(name: &str, path_var: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn is_executable(p: &Path) -> bool {
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
 pub fn tool_in_path(name: &str, path_var: &str) -> Option<PathBuf> {
-    path_candidates(name, path_var).into_iter().find(|p| {
-        std::fs::metadata(p)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    })
+    path_candidates(name, path_var)
+        .into_iter()
+        .find(|p| is_executable(p))
 }
 
 fn has_tool(name: &str) -> bool {
     let path = std::env::var("PATH").unwrap_or_default();
     tool_in_path(name, &path).is_some()
+}
+
+/// Where `snip-capture` may live: PATH first (so a shim overrides), then the
+/// user's `~/.local/bin/snip-capture`, which is where the Hyprland shortcut
+/// runs it from (Hyprland's exec PATH has no `~/.local/bin`).
+pub fn snip_capture_candidates(path_var: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = path_candidates("snip-capture", path_var);
+    if let Some(home) = home {
+        let p = home.join(".local").join("bin").join("snip-capture");
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn snip_capture_tool() -> Option<PathBuf> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    snip_capture_candidates(&path, home.as_deref())
+        .into_iter()
+        .find(|p| is_executable(p))
 }
 
 /// Parse `iwctl adapter list`: the first adapter name.
@@ -879,6 +908,7 @@ fn read_snapshot(g: &Global) {
     let has_rfkill = has_tool("rfkill");
     let has_grim = has_tool("grim");
     let has_slurp = has_tool("slurp");
+    let has_snip_capture = snip_capture_tool().is_some();
     let has_inhibit = has_tool("systemd-inhibit");
 
     let phy = if has_iwctl {
@@ -1025,7 +1055,7 @@ fn read_snapshot(g: &Global) {
         )
     };
 
-    let shot_tile = if has_grim && has_slurp {
+    let shot_tile = if has_snip_capture || (has_grim && has_slurp) {
         QuickTile::new(QuickKind::Shot, QuickState::Off, "region screenshot")
     } else {
         let why = match (has_grim, has_slurp) {
@@ -1133,6 +1163,20 @@ fn spawn_inhibitor() -> Option<Inhibitor> {
 }
 
 fn capture_screenshot(g: &'static Global) {
+    // Hand the region to the user's snip-capture (what SUPER+P runs). It
+    // slurps, captures to $XDG_RUNTIME_DIR/snip and execs snip, which opens
+    // the capture and copies it to the clipboard itself. It saves nothing
+    // under ~/Pictures/Screenshots and a cancelled selection exits quietly,
+    // so there is no file to copy and no toast to show.
+    if let Some(tool) = snip_capture_tool() {
+        let _ = Command::new(tool)
+            .arg("area")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return;
+    }
     let Ok(out) = Command::new("slurp")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1371,6 +1415,33 @@ mod tests {
         // /bin/sh exists and is executable on this system.
         assert!(tool_in_path("sh", "/bin").is_some());
         assert!(tool_in_path("definitely-not-a-tool-xyz", "/bin").is_none());
+    }
+
+    #[test]
+    fn snip_capture_is_looked_up_on_path_then_in_local_bin() {
+        let home = Path::new("/home/u");
+        let c = snip_capture_candidates("/usr/bin:/bin", Some(home));
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("/usr/bin/snip-capture"),
+                PathBuf::from("/bin/snip-capture"),
+                PathBuf::from("/home/u/.local/bin/snip-capture"),
+            ]
+        );
+        // No duplicate when ~/.local/bin is already on PATH.
+        let c = snip_capture_candidates("/home/u/.local/bin:/usr/bin", Some(home));
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("/home/u/.local/bin/snip-capture"),
+                PathBuf::from("/usr/bin/snip-capture"),
+            ]
+        );
+        assert_eq!(
+            snip_capture_candidates("", None),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]
