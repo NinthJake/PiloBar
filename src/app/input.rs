@@ -699,7 +699,13 @@ impl AppState {
     /// sidebar must be painted again.
     pub(super) fn dash_step(&mut self, dt: f32) -> bool {
         let d = &mut self.model.dashboard;
-        let moved = d.page_t.step(dt);
+        // A tween that lands changes its value on the frame it settles, and
+        // `step` reports false there: that frame must still be painted, or
+        // the surface keeps the one before, with the page a sliver off its
+        // seat.
+        let before = d.page_t.value();
+        let mut moved = d.page_t.step(dt);
+        moved |= d.page_t.value() != before;
         if !d.page_t.is_active() && d.pages.page.is_none() && d.pages.leaving.is_some() {
             // Back on the root: the page that was leaving is gone.
             d.pages.settled();
