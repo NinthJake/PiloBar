@@ -39,14 +39,14 @@ use crate::ui::scene::{
 };
 use crate::ui::theme::{self, Feedback};
 
-const PAD: u32 = 6;
-const GAP: u32 = 6;
+pub(crate) const PAD: u32 = 6;
+pub(crate) const GAP: u32 = 6;
 /// A split row, the header and the footer.
 const ROW_H: u32 = 48;
 /// A group header and every dashboard list row: M3's minimum touch target.
-const GROUP_HEAD_H: u32 = 48;
+pub(crate) const GROUP_HEAD_H: u32 = 48;
 /// The expanded body's horizontal inset.
-const BODY_PAD: u32 = 12;
+pub(crate) const BODY_PAD: u32 = 12;
 /// One notification row (an M3 list item).
 const NOTIF_ROW_H: u32 = 48;
 const NOTIF_GAP: u32 = 4;
@@ -291,7 +291,53 @@ pub fn level_x(level: u32, slide: i32, w: u32) -> i32 {
     (level * w) as i32 - slide
 }
 
+/// The card's corners. Joined to a flush bar only the corners away from the
+/// bar are rounded and the fill is the bar's own, so the join has no seam; a
+/// floating card (centred/islands bar) is rounded all round.
+pub(crate) fn card_corners(edge: Edge) -> Corners {
+    let r = theme::SHAPE_LG;
+    if crate::app::sidebar_floating() {
+        return Corners {
+            tl: r,
+            tr: r,
+            bl: r,
+            br: r,
+        };
+    }
+    let (tl, bl) = match edge {
+        Edge::Top => (0.0, r),
+        Edge::Bottom => (r, 0.0),
+    };
+    Corners {
+        tl,
+        bl,
+        tr: 0.0,
+        br: 0.0,
+    }
+}
+
+/// Slide the content in from the right edge while the surface keeps its
+/// width (so no buffer reallocation and no Configure per frame). A floating
+/// card also travels its gap to the screen edge and fades, so no edge of it
+/// is ever cut. Returns the x offset the content is shifted by.
+pub(crate) fn slide_in(app: &AppState, w: u32, items: &mut Vec<Item>) -> u32 {
+    let t = app.panel_t.value().clamp(0.0, 1.0);
+    let floating = crate::app::sidebar_floating();
+    let travel = w + if floating { config::SIDEBAR_GAP } else { 0 };
+    let x_off = ((1.0 - t) * travel as f32).round() as u32;
+    if x_off > 0 {
+        scene::translate_items(items, x_off, 0);
+    }
+    if floating && config::motion_on() {
+        scene::fade_items(items, t);
+    }
+    x_off
+}
+
 pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
+    if app.model.dashboard.mode == crate::model::DashMode::Settings {
+        return crate::panels::settings_side::build(app, out_idx);
+    }
     let out = app.outs.get(out_idx)?;
     let (w, h) = out.dashboard.conf?;
     if w == 0 || h == 0 {
@@ -309,18 +355,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
 
     // Joined to the bar: only the corners away from the bar are rounded, and
     // the fill is the bar's own so the join has no seam.
-    let (tl, bl) = match edge {
-        Edge::Top => (0.0, theme::SHAPE_LG),
-        Edge::Bottom => (theme::SHAPE_LG, 0.0),
-    };
     let card: Node = Frame::new(Node::Spacer)
         .size(w, h)
-        .corners(Corners {
-            tl,
-            bl,
-            tr: 0.0,
-            br: 0.0,
-        })
+        .corners(card_corners(edge))
         .bg(config::alpha(
             tk.surface_container_base(),
             crate::settings::opacity().clamp(0.0, 1.0),
@@ -507,11 +544,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
 
     // Slide: content enters from the right edge while the surface keeps its
     // width (so no buffer reallocation and no Configure per frame).
-    let t = app.panel_t.value().clamp(0.0, 1.0);
-    let x_off = ((1.0 - t) * w as f32).round() as u32;
-    if x_off > 0 {
-        scene::translate_items(&mut items, x_off, 0);
-    }
+    let x_off = slide_in(app, w, &mut items);
 
     let mut hits = Vec::new();
     for (idx, it) in items.iter().enumerate() {
@@ -829,6 +862,54 @@ fn root_sections(app: &AppState, inner: u32) -> Node {
         ));
     }
     sections.into()
+}
+
+/// The pointer targets of a sidebar scene. The scrolling column
+/// (`items[1..fixed_end]`) is in content coordinates and is clipped to
+/// `viewport`.
+pub(crate) fn hits_for(
+    items: &[Item],
+    scrolled: bool,
+    fixed_end: usize,
+    scroll: u32,
+    viewport: Rect,
+) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for (idx, it) in items.iter().enumerate() {
+        let Some((rect, target)) = hit_of(it) else {
+            continue;
+        };
+        if scrolled && idx >= 1 && idx < fixed_end {
+            // Content coordinates -> the viewport, clipped to it.
+            let top_src = rect.y.max(scroll);
+            let bottom_src = rect.bottom().min(scroll + viewport.h);
+            if bottom_src <= top_src {
+                continue;
+            }
+            let r = Rect::intersect(
+                Rect::new(
+                    rect.x,
+                    viewport.y + (top_src - scroll),
+                    rect.w,
+                    bottom_src - top_src,
+                ),
+                viewport,
+            );
+            if r.w == 0 || r.h == 0 {
+                continue;
+            }
+            hits.push(Hit {
+                rect: r,
+                target: target.clone(),
+            });
+        } else {
+            hits.push(Hit {
+                rect,
+                target: target.clone(),
+            });
+        }
+    }
+    hits
 }
 
 /// The six quick tiles between the split rows and the slider pills.
@@ -1271,6 +1352,7 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
             glyph: if muted { muted_glyph } else { glyph },
             label,
             percent,
+            text: None,
             frac: app.dash_slider[i].value(),
             muted,
             focused: app.model.dashboard.focus == Some(DashFocus::Slider(i)),
@@ -1412,7 +1494,7 @@ fn hint(text: &str) -> Node {
 }
 
 /// Wrap a header row and an optional body in the M3 group surface.
-fn group(inner: u32, head: Node, body: Option<Node>) -> Node {
+pub(crate) fn group(inner: u32, head: Node, body: Option<Node>) -> Node {
     let mut col = Column::new().align(Align::Stretch).child(head);
     if let Some(body) = body {
         col = col.child(Pad::new(body).insets(Insets {

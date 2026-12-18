@@ -186,6 +186,27 @@ pub struct Backend {
     pub state: Arc<Mutex<CompState>>,
     pub fd: OwnedFd,
     stop: Arc<AtomicBool>,
+    /// A second handle on the wake pipe's write end, for `refresh_soon`.
+    wake: OwnedFd,
+}
+
+impl Backend {
+    /// Re-read the compositor off the UI thread shortly from now and wake the
+    /// loop. A monitor move sends no event line of its own, so without this
+    /// the state would stay stale until some other event arrived.
+    pub fn refresh_soon(&self) {
+        let Ok(wake) = self.wake.try_clone() else {
+            return;
+        };
+        let state = self.state.clone();
+        let _ = std::thread::Builder::new()
+            .name("hyprland-refresh".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                query(&state);
+                let _ = unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr() as *const _, 1) };
+            });
+    }
 }
 
 impl Drop for Backend {
@@ -229,6 +250,7 @@ pub fn detect() -> Option<Backend> {
     let (read, write) = wake_pipe();
     let stop = Arc::new(AtomicBool::new(false));
 
+    let wake_for_refresh = write.try_clone().ok()?;
     let st = state.clone();
     let sp = stop.clone();
     // Prime the state before the first frame.
@@ -242,6 +264,7 @@ pub fn detect() -> Option<Backend> {
         state,
         fd: read,
         stop,
+        wake: wake_for_refresh,
     })
 }
 

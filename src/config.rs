@@ -440,6 +440,11 @@ pub const PANEL_RADIUS: f32 = 8.0;
 pub const PANEL_W: u32 = 340;
 /// The control dashboard's width in layout pixels.
 pub const DASH_W: u32 = 404;
+/// The settings sidebar is wider than the control dashboard.
+pub const SETTINGS_W: u32 = 480;
+/// A floating sidebar card keeps this gap from the screen edge and from the
+/// bar, so none of its edges is ever cut.
+pub const SIDEBAR_GAP: u32 = 8;
 
 /// The type scale, in device pixels at 1x. Six steps about 8-12% apart:
 /// badges and units (micro), secondary labels (caption), list subtitles

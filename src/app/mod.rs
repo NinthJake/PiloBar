@@ -1,5 +1,6 @@
 //! Orchestration: surface set-up, the frame loop, panel state, IPC.
 
+pub mod arrange_panel;
 pub mod control;
 pub mod input;
 pub mod outs;
@@ -131,6 +132,9 @@ pub struct AppState {
     /// The apply sequence (T30): the chosen card growing to the output, the
     /// layer landing under it, the bar, then the monitor going back.
     pub picker_fill: Option<PickerFill>,
+    /// The monitor being dragged on the arrange canvas, and its last result.
+    pub arrange_drag: Option<crate::arrange::DisplayDrag>,
+    pub arrange_notice: String,
     /// A picker prefetch the worker is decoding, so it is asked for once:
     /// (output, picture, width, height).
     pub wall_preview_asked: Option<(usize, PathBuf, u32, u32)>,
@@ -202,6 +206,8 @@ impl AppState {
             wall_cards: crate::panels::wallpaper::Carousel::default(),
             picker_screen: Takeover::default(),
             picker_fill: None,
+            arrange_drag: None,
+            arrange_notice: String::new(),
             wall_preview_asked: None,
             quick_rev: 0,
             dash_off: Vec::new(),
@@ -359,6 +365,12 @@ impl AppState {
         self.model.bt = snap.bt;
         self.model.audio = snap.audio;
         self.model.brightness = snap.brightness;
+        // The power profile arrives from its own thread: repaint on a change.
+        let power = self.services.power.lock().map(|p| p.clone()).unwrap_or_default();
+        if power != self.model.dashboard.set_power {
+            self.model.dashboard.set_power = power;
+            self.dirty_all();
+        }
         self.sync_comp();
     }
 
@@ -866,6 +878,7 @@ impl AppState {
             || self.flare.is_active()
             || self.panel_t.is_active()
             || self.picker_fill.is_some()
+            || self.arrange_drag.is_some()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
             || self.outs.iter().any(|o| o.picker_away.is_active())
@@ -946,6 +959,7 @@ impl AppState {
         if self.picker_fill.is_none() {
             self.panel_t.step(dt);
         }
+        self.arrange_step();
         self.step_wallpaper_anim(dt);
         // The picker's apply sequence (T30) rides the same clock: it reads the
         // wallpaper layer's state, so it steps after the fades.
@@ -1191,9 +1205,14 @@ impl AppState {
     pub fn apply_dashboard_zone(&mut self) {
         let open = self.model.panel == Some(Panel::Dashboard);
         let t = self.panel_t.value().clamp(0.0, 1.0);
+        // The compositor adds the anchored edge's margin (a floating card's
+        // gap to the screen) to the exclusive zone itself, so the zone is the
+        // width alone: the windows then sit exactly as far from the card as
+        // they do from a flush sidebar.
+        let full = self.sidebar_w();
         for (i, out) in self.outs.iter_mut().enumerate() {
             let zone = if open && self.model.panel_out == i {
-                (t * config::DASH_W as f32).round() as i32
+                (t * full as f32).round() as i32
             } else {
                 0
             };
@@ -1313,6 +1332,17 @@ impl AppState {
     // ---------------------------------------------------------- panels --
 
     pub fn toggle_panel(&mut self, panel: Panel, out_idx: usize, anchor: Option<(f32, f32, f32)>) {
+        if panel == Panel::Dashboard
+            && self.model.panel == Some(Panel::Dashboard)
+            && !self.panel_closing
+            && !self.model.dashboard.want_settings
+            && self.model.dashboard.mode == crate::model::DashMode::Settings
+        {
+            // The control dashboard asked for while the settings face shows:
+            // switch faces instead of closing.
+            self.switch_dash_mode(crate::model::DashMode::Control);
+            return;
+        }
         if self.model.panel == Some(panel) && !self.panel_closing {
             self.close_panel();
             return;
@@ -1370,7 +1400,7 @@ impl AppState {
         }
         // The launcher gets immediate keyboard focus; other panels take it on
         // demand (clicking a text field).
-        let kb = if matches!(panel, Panel::Launcher | Panel::Wallpaper) {
+        let kb = if matches!(panel, Panel::Launcher | Panel::Wallpaper | Panel::Arrange) {
             KeyboardInteractivity::Exclusive
         } else {
             KeyboardInteractivity::OnDemand
@@ -1413,6 +1443,18 @@ impl AppState {
                 .into_iter()
                 .map(|g| g.key)
                 .collect();
+        }
+        if panel == Panel::Dashboard {
+            let settings = std::mem::take(&mut self.model.dashboard.want_settings);
+            self.model.dashboard.mode = if settings {
+                crate::model::DashMode::Settings
+            } else {
+                crate::model::DashMode::Control
+            };
+            if settings {
+                self.reset_settings_side();
+            }
+            self.apply_dashboard_edge();
         }
         if panel == Panel::Dashboard {
             // Start the history at the newest entry and read the brightness
@@ -1648,7 +1690,7 @@ impl AppState {
     }
 
     /// Open the Settings window on a page (the dashboard's brightness row).
-    pub fn open_settings_page(&mut self, page: usize) {
+    pub fn open_settings_page(&mut self, page: crate::settings_groups::Page) {
         let (Some(qh), Some(comp), Some(xdg)) =
             (self.qh.clone(), self.comp.clone(), self.xdg.clone())
         else {
@@ -1661,6 +1703,15 @@ impl AppState {
         }
         if let Some(w) = self.settings_win.as_mut() {
             w.show_page(page);
+        }
+        self.dirty_all();
+    }
+
+    /// Open the window on its reset confirmation.
+    pub fn open_settings_reset(&mut self) {
+        self.open_settings_page(crate::settings_groups::Page::Files);
+        if let Some(w) = self.settings_win.as_mut() {
+            w.confirm_reset = true;
         }
         self.dirty_all();
     }
@@ -1685,8 +1736,9 @@ impl AppState {
         }
         if edge_changed {
             self.recreate_bars(qh);
-            self.apply_dashboard_edge();
         }
+        // The edge or the chrome decides how the sidebar sits against the bar.
+        self.apply_dashboard_edge();
         self.apply_zones();
         self.apply_motion();
         self.dirty_all();
@@ -1702,11 +1754,32 @@ impl AppState {
         }
     }
 
-    /// Re-seat the dashboard against the bar after the edge changes.
+    /// The open sidebar's width: the settings face is wider than the
+    /// dashboard, and neither may exceed the narrowest screen.
+    pub fn sidebar_w(&self) -> u32 {
+        let want = if self.model.dashboard.mode == crate::model::DashMode::Settings {
+            config::SETTINGS_W
+        } else {
+            config::DASH_W
+        };
+        let narrow = self
+            .outs
+            .iter()
+            .filter(|o| o.connected && o.screen_w > 0)
+            .map(|o| o.screen_w)
+            .min()
+            .unwrap_or(want);
+        want.min(narrow.saturating_sub(2 * config::SIDEBAR_GAP).max(240))
+    }
+
+    /// Re-seat the sidebar against the bar: width, margins (after an edge,
+    /// chrome or face change).
     pub fn apply_dashboard_edge(&mut self) {
         let m = dashboard_margins(self.bar_zone());
+        let w = self.sidebar_w();
         for out in &mut self.outs {
             if let Some(layer) = &out.dashboard.layer {
+                layer.set_size(w, 0);
                 layer.set_margin(m.0, m.1, m.2, m.3);
             }
             if let Some(s) = &out.dashboard.surface {
@@ -1834,20 +1907,31 @@ fn out_zone(picker: Option<&str>, out: &str, bar_zone: i32) -> i32 {
     }
 }
 
-/// The dashboard hangs from the bar's edge: its surface starts exactly at
-/// `BAR_H` (top edge) or ends there (bottom edge), with no gap and no overlap
-/// (T27 drops the bar's flush rule across the sidebar width).
-///
-/// The compositor already offsets a top/bottom-anchored layer surface by the
-/// bar's exclusive zone, so the margin only makes up the difference when the
-/// bar reserves nothing (`over_windows`, or the bar auto-hidden). Margins are
-/// surface-local (logical) pixels; the zone is logical too.
+/// The sidebar's margins (top, right, bottom, left). Joined to a flush bar it
+/// starts exactly at `BAR_H` (top edge) or ends there (bottom edge), with no
+/// gap and no overlap. The compositor already offsets a top/bottom-anchored
+/// layer surface by the bar's exclusive zone, so the margin only makes up the
+/// difference when the bar reserves nothing (`over_windows`, auto-hidden).
+/// Next to a floating bar (centred or islands chrome) it is a card with a
+/// gap from the screen edge and from the bar. Margins are surface-local
+/// (logical) pixels; the zone is logical too.
 fn dashboard_margins(zone: i32) -> (i32, i32, i32, i32) {
     let m = (config::BAR_H as i32 - zone.max(0)).max(0);
+    let g = if sidebar_floating() {
+        config::SIDEBAR_GAP as i32
+    } else {
+        0
+    };
     match crate::settings::edge() {
-        Edge::Top => (m, 0, 0, 0),
-        Edge::Bottom => (0, 0, m, 0),
+        Edge::Top => (m + g, g, g, 0),
+        Edge::Bottom => (g, g, m + g, 0),
     }
+}
+
+/// Whether the sidebar is a separate floating card: any bar that is not the
+/// flush full-width block.
+pub fn sidebar_floating() -> bool {
+    crate::settings::chrome() != config::Chrome::Flush
 }
 
 #[allow(clippy::too_many_arguments)]

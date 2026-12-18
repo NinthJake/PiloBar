@@ -5,6 +5,49 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Which choice row a settings-sidebar chip belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipGroup {
+    Chrome,
+    Shape,
+    Edge,
+    Motion,
+    Theme,
+    ClockShow,
+    WeekStart,
+    LauncherSort,
+    Power,
+}
+
+/// One control of the settings sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ctl {
+    /// A group header (index into `settings_groups::Group::ALL`).
+    Section(usize),
+    Toggle(crate::settings_window::ToggleKey),
+    Slider(crate::settings_window::SliderKey),
+    Chip(ChipGroup, usize),
+    /// Enable or disable monitor `i`.
+    DisplayToggle(usize),
+    /// Open the full-screen arrange overlay.
+    Arrange,
+    Search,
+    SearchClear,
+    AllSettings,
+    /// Open the full editor window on a sub-page.
+    OpenPage(crate::settings_groups::Page),
+    /// Open the window on its reset confirmation.
+    OpenReset,
+}
+
+/// What the right-edge sidebar shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DashMode {
+    #[default]
+    Control,
+    Settings,
+}
+
 /// What a pointer hit refers to. Indices point into the model vectors that
 /// produced the current frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +89,8 @@ pub enum Target {
     DashBt,
     DashBright,
     DashHistory,
+    /// A monitor card on the arrange canvas (index into `comp.monitors`).
+    ArrangeMon(usize),
     /// Hover of one history row (absolute index into the dashboard history).
     DashHistoryRow(usize),
     DashClearAll,
@@ -80,6 +125,8 @@ pub enum Target {
     DashPower,
     /// The header's name field while it is being edited.
     DashNameField,
+    /// A control of the settings sidebar (`panels::settings_side`).
+    Set(Ctl),
 
     WinFocus(usize),
     WinClose(usize),
@@ -358,6 +405,25 @@ pub struct DashboardState {
     pub power_menu: bool,
     /// The header's name field is being edited; this is the typed text.
     pub name_edit: Option<String>,
+    pub mode: DashMode,
+    /// The next open of the sidebar is the settings one (set by the gear,
+    /// consumed by `toggle_panel`).
+    pub want_settings: bool,
+    /// The one settings section expanded.
+    pub set_open: Option<usize>,
+    pub set_query: String,
+    pub set_search_focus: bool,
+    /// Keyboard focus: index into the rows the sidebar currently shows.
+    pub set_focus: Option<usize>,
+    pub set_notice: String,
+    /// The power profile as last read (copied from the service thread's value).
+    pub set_power: String,
+    /// How many focusable rows the last layout had (Tab wraps at it).
+    pub set_rows: std::cell::Cell<usize>,
+    /// Scroll the focused row into view on the next layout.
+    pub set_follow: std::cell::Cell<bool>,
+    pub wifi_open: bool,
+    pub bt_open: bool,
     pub history: Vec<NotifHistory>,
     /// Index of the newest entry shown at the top of the list.
     pub history_scroll: usize,
@@ -570,6 +636,8 @@ pub enum Panel {
     Wallpaper,
     Workspaces,
     Dashboard,
+    /// The full-screen monitor arrangement canvas.
+    Arrange,
 }
 
 impl Panel {
@@ -583,6 +651,7 @@ impl Panel {
             Panel::Wallpaper => "wallpaper",
             Panel::Workspaces => "workspaces",
             Panel::Dashboard => "dashboard",
+            Panel::Arrange => "arrange",
         }
     }
 
@@ -596,6 +665,7 @@ impl Panel {
             "wallpaper" | "wallpapers" => Panel::Wallpaper,
             "workspaces" | "workspace" => Panel::Workspaces,
             "dashboard" | "control" | "controlcenter" => Panel::Dashboard,
+            "arrange" | "arrangement" => Panel::Arrange,
             _ => return None,
         })
     }
