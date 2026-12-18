@@ -244,8 +244,13 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   Unavailable without systemd-inhibit), night light (`hyprctl hyprsunset`'s
   warm-filter socket; Unavailable when no hyprsunset daemon runs, and this
   Hyprland has no night-light option in `getoption`), region screenshot
-  (`grim -g "$(slurp)"` under `~/Pictures/Screenshots` plus a local toast;
-  this Hyprland's hyprctl has no screenshot command) and the power profile
+  (runs the user's `snip-capture area` — the SUPER+P bind's tool: slurp, grim
+  into `$XDG_RUNTIME_DIR/snip`, then snip, which opens the capture and copies
+  it to the clipboard itself, so nothing is saved under `~/Pictures/Screenshots`
+  and there is no toast; `snip-capture` is looked up on PATH then
+  `~/.local/bin/snip-capture`. With no snip-capture installed the tile falls
+  back to `grim -g "$(slurp)"` under `~/Pictures/Screenshots` plus a local
+  toast; this Hyprland's hyprctl has no screenshot command) and the power profile
   (`powerprofilesctl get/list/set`, also used by the settings window's System
   page). Reads are cached: the frame loop only reads `quick::snapshot()`,
   `quick::power_state()`, `quick::revision()` and `quick::take_toast()`;
