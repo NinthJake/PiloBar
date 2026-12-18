@@ -43,7 +43,7 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100) and a footer with
   today's date and a greyed `Tasks: 0`. Between the split rows and the slider
   pills is a centred row of six 48 px quick tiles (airplane, do not disturb,
-  dark theme, keep awake, night light, screenshot; 12 px gaps,
+  dark theme, keep awake, night light, screenshot; 6 px gaps,
   `panels::dashboard::tile_cells`) reading `quick::snapshot()` every frame: On
   is the primary circle with `on_primary` ink, Off the tonal secondary
   container, Unavailable greyed and ignoring presses. Each tile eases between
