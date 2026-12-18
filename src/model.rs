@@ -70,8 +70,9 @@ pub enum Target {
     /// The Energy row's chevron.
     DashEnergy,
     /// One power profile choice on the Energy page.
-    /// One power profile choice on the Energy page.
     DashProfile(crate::services::quick::PowerProfile),
+    /// One of the dashboard's six quick tiles.
+    DashQuick(crate::services::quick::QuickKind),
     /// The sidebar header: rename, Settings, lock, power.
     DashName,
     DashSettings,
@@ -297,6 +298,54 @@ pub struct NotifHistory {
     pub at: u64,
 }
 
+/// A keyboard focus stop on the control center's root page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashFocus {
+    /// One of the six quick tiles.
+    Tile(crate::services::quick::QuickKind),
+    /// One of the slider pills (0 brightness, 1 volume, 2 microphone).
+    Slider(usize),
+}
+
+/// The control center's Tab order on the root: the six tiles in tile order
+/// (after the split rows), then the slider pills that exist.
+pub fn dash_focus_order(sliders: [bool; 3]) -> Vec<DashFocus> {
+    let mut order: Vec<DashFocus> = crate::services::quick::QuickKind::ALL
+        .iter()
+        .map(|k| DashFocus::Tile(*k))
+        .collect();
+    for (i, ok) in sliders.iter().enumerate() {
+        if *ok {
+            order.push(DashFocus::Slider(i));
+        }
+    }
+    order
+}
+
+/// The next focus stop from `cur` in `order`: Tab moves forward, BackTab
+/// backward; after the last stop the focus leaves the group (`None`).
+pub fn dash_focus_next(
+    order: &[DashFocus],
+    cur: Option<DashFocus>,
+    forward: bool,
+) -> Option<DashFocus> {
+    if order.is_empty() {
+        return None;
+    }
+    match cur.and_then(|c| order.iter().position(|o| *o == c)) {
+        None => {
+            if forward {
+                Some(order[0])
+            } else {
+                order.last().copied()
+            }
+        }
+        Some(pos) if forward => order.get(pos + 1).copied(),
+        Some(0) => None,
+        Some(pos) => order.get(pos - 1).copied(),
+    }
+}
+
 /// Dashboard open state that is not a service: which page is up and where
 /// the page slide is, and where the notification history is scrolled.
 #[derive(Clone, Debug, Default)]
@@ -321,9 +370,13 @@ pub struct DashboardState {
     /// the history keeps its own pinned viewport.
     pub fixed_scroll: std::cell::Cell<u32>,
     pub fixed_scroll_max: std::cell::Cell<u32>,
-    /// Keyboard focus on the sidebar's slider pills (0 brightness,
-    /// 1 volume, 2 microphone), set by Tab or a click.
-    pub slider_focus: Option<usize>,
+    /// Keyboard focus on the sidebar: one of the six quick tiles or one of
+    /// the slider pills (0 brightness, 1 volume, 2 microphone), set by Tab
+    /// or a click.
+    pub focus: Option<DashFocus>,
+    /// The quick tiles' eased on/off fill (0 = tonal/off, 1 = primary/on),
+    /// in `QuickKind::ALL` order.
+    pub quick_t: [crate::ui::anim::Anim; 6],
     /// The header's default name: the account's real name, else the user
     /// name. Read once at start.
     pub default_name: String,
@@ -932,6 +985,47 @@ mod tests {
 
         // Success is represented by the live connected state.
         assert_eq!(TaskState::succeed(), TaskState::default());
+    }
+
+    #[test]
+    fn dashboard_tab_order_puts_tiles_before_sliders_and_wraps() {
+        use crate::services::quick::QuickKind;
+        let order = dash_focus_order([true, false, true]);
+        let mut want: Vec<DashFocus> = QuickKind::ALL
+            .iter()
+            .map(|k| DashFocus::Tile(*k))
+            .collect();
+        want.push(DashFocus::Slider(0));
+        want.push(DashFocus::Slider(2));
+        assert_eq!(order, want);
+
+        let mut cur = None;
+        for step in 0..8 {
+            cur = dash_focus_next(&order, cur, true);
+            assert_eq!(cur, Some(order[step]), "forward step {step}");
+        }
+        assert_eq!(dash_focus_next(&order, cur, true), None, "leaves after the last pill");
+        let mut back = dash_focus_next(&order, None, false);
+        assert_eq!(back, Some(DashFocus::Slider(2)), "BackTab from none starts at the last pill");
+        back = dash_focus_next(&order, back, false);
+        assert_eq!(back, Some(DashFocus::Slider(0)));
+        for _ in 0..6 {
+            back = dash_focus_next(&order, back, false);
+        }
+        assert_eq!(
+            back,
+            Some(DashFocus::Tile(QuickKind::Airplane)),
+            "the tiles are the first stops after the rows"
+        );
+        assert_eq!(dash_focus_next(&order, back, false), None);
+
+        // No sliders available: the tiles are the whole order.
+        let only_tiles = dash_focus_order([false, false, false]);
+        assert_eq!(only_tiles.len(), 6);
+        assert_eq!(
+            dash_focus_next(&only_tiles, Some(DashFocus::Tile(QuickKind::Shot)), true),
+            None
+        );
     }
 
     #[test]

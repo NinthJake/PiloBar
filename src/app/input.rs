@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::app::surface::{unsid, Hit, Kind};
 use crate::app::AppState;
-use crate::model::{DashPage, Panel, Target};
+use crate::model::{DashFocus, DashPage, Panel, Target};
 use crate::services;
 use crate::services::compositor;
 use crate::ui::render::fb::Rect;
@@ -15,6 +15,7 @@ pub enum Key {
     Text(String),
     Enter,
     Escape,
+    Space,
     Backspace,
     Delete,
     Left,
@@ -376,13 +377,25 @@ impl AppState {
             return;
         }
         if let Some(hit) = self.active_hit() {
-            if let Some(i) = Self::slider_focus_index(&hit.target).filter(|_| {
-                self.model.panel != Some(Panel::Dashboard)
-                    || self.model.dashboard.pages.page.is_none()
-            }) {
-                if self.model.dashboard.slider_focus != Some(i) {
-                    self.model.dashboard.slider_focus = Some(i);
-                    self.dirty_all();
+            if self.model.panel != Some(Panel::Dashboard)
+                || self.model.dashboard.pages.page.is_none()
+            {
+                let next = if let Some(i) = Self::slider_focus_index(&hit.target) {
+                    Some(DashFocus::Slider(i))
+                } else if let Some(kind) = Self::quick_focus_kind(&hit.target) {
+                    // An unavailable tile is greyed out and does nothing.
+                    crate::services::quick::snapshot()
+                        .tile(kind)
+                        .available()
+                        .then_some(DashFocus::Tile(kind))
+                } else {
+                    None
+                };
+                if let Some(next) = next {
+                    if self.model.dashboard.focus != Some(next) {
+                        self.model.dashboard.focus = Some(next);
+                        self.dirty_all();
+                    }
                 }
             }
             self.input.pressed = Some((hit.target.clone(), hit.rect, button, self.input.pos));
@@ -647,6 +660,14 @@ impl AppState {
         }
     }
 
+    /// The quick tile a dashboard target belongs to.
+    fn quick_focus_kind(t: &Target) -> Option<crate::services::quick::QuickKind> {
+        match t {
+            Target::DashQuick(kind) => Some(*kind),
+            _ => None,
+        }
+    }
+
     /// A history entry that is still on screen as a toast is closed through the
     /// normal path, so the sending app gets its `CloseNotification`. A toast
     /// that already expired is simply not there: no second close.
@@ -668,7 +689,7 @@ impl AppState {
         let d = &mut self.model.dashboard;
         d.pages.push(page);
         d.fixed_scroll.set(0);
-        d.slider_focus = None;
+        d.focus = None;
         d.power_menu = false;
         self.model.power_confirm = None;
         if page == DashPage::Bluetooth {
@@ -689,14 +710,14 @@ impl AppState {
             services::bt_scan_stop(&self.services);
         }
         d.fixed_scroll.set(0);
-        d.slider_focus = None;
+        d.focus = None;
         self.dash_slide_to(0.0);
         self.dirty_all();
         true
     }
 
-    /// One step of the page slide on the frame clock. Returns whether the
-    /// sidebar must be painted again.
+    /// One step of the page slide and the quick tiles' state easing on the
+    /// frame clock. Returns whether the sidebar must be painted again.
     pub(super) fn dash_step(&mut self, dt: f32) -> bool {
         let d = &mut self.model.dashboard;
         // A tween that lands changes its value on the frame it settles, and
@@ -709,7 +730,22 @@ impl AppState {
         if !d.page_t.is_active() && d.pages.page.is_none() && d.pages.leaving.is_some() {
             // Back on the root: the page that was leaving is gone.
             d.pages.settled();
-            return true;
+            moved = true;
+        }
+        // The six quick tiles ease between tonal/off and primary/on with the
+        // dashboard's brief state change; while the sidebar is closed they
+        // are simply settled so nothing keeps the loop awake.
+        if self.model.panel == Some(Panel::Dashboard) {
+            let snap = crate::services::quick::snapshot();
+            let scale = crate::config::motion_scale();
+            for (i, kind) in crate::services::quick::QuickKind::ALL.iter().enumerate() {
+                let target = if snap.tile(*kind).on() { 1.0 } else { 0.0 };
+                moved |= d.quick_t[i].follow(target, dt, scale);
+            }
+        } else {
+            for a in &mut d.quick_t {
+                a.set(a.value());
+            }
         }
         moved
     }
@@ -725,12 +761,19 @@ impl AppState {
     /// The sidebar opens on its root, with nothing left over from the last
     /// time (the page, the power menu and the name field).
     pub(crate) fn dash_reset(&mut self) {
+        let snap = crate::services::quick::snapshot();
         let d = &mut self.model.dashboard;
         d.pages = Default::default();
         d.page_t.set(0.0);
         d.power_menu = false;
         d.name_edit = None;
-        d.slider_focus = None;
+        d.focus = None;
+        // Opening the sidebar must not animate stale tile states: start at
+        // the current snapshot and ease only later changes.
+        for (i, kind) in crate::services::quick::QuickKind::ALL.iter().enumerate() {
+            d.quick_t[i] = crate::ui::theme::spring(crate::ui::theme::Motion::Fast);
+            d.quick_t[i].set(if snap.tile(*kind).on() { 1.0 } else { 0.0 });
+        }
     }
 
     /// Escape on the control center: put the power menu away, or go back
@@ -952,6 +995,12 @@ impl AppState {
             // The quick-controls service sets it off the frame thread and
             // the sidebar repaints when its state comes back.
             Target::DashProfile(p) => services::quick::request_power_set(p),
+            // A greyed-out tile answers nothing; the rest toggle their control.
+            Target::DashQuick(kind) => {
+                if crate::services::quick::snapshot().tile(kind).available() {
+                    services::quick::toggle(kind);
+                }
+            }
             // The pencil opens the name field; while it is open it saves.
             Target::DashName => {
                 if self.model.dashboard.name_edit.is_some() {
@@ -1277,9 +1326,9 @@ impl AppState {
                 return;
             }
             if self.model.panel == Some(Panel::Dashboard)
-                && self.model.dashboard.slider_focus.is_some()
+                && self.model.dashboard.focus.is_some()
             {
-                self.model.dashboard.slider_focus = None;
+                self.model.dashboard.focus = None;
                 self.dirty_all();
                 return;
             }
@@ -1331,15 +1380,17 @@ impl AppState {
             }
             return;
         }
-        // The slider pills take keyboard focus while the root page is the
-        // one shown; a page above it has no tab order of its own.
+        // The quick tiles and the slider pills take keyboard focus while the
+        // root page is the one shown; a page above it has no tab order of its
+        // own.
         if !self.model.dashboard.pages.page.is_none() {
             return;
         }
         let shift = self.keyboard.shift();
         match key {
-            Key::Tab => self.slider_focus_step(true),
-            Key::BackTab => self.slider_focus_step(false),
+            Key::Tab => self.dash_focus_step(true),
+            Key::BackTab => self.dash_focus_step(false),
+            Key::Space => self.dash_activate_focus(),
             Key::Left | Key::Down => self.slider_nudge(-1.0, shift),
             Key::Right | Key::Up => self.slider_nudge(1.0, shift),
             Key::PageUp => self.slider_nudge(1.0, true),
@@ -1360,36 +1411,37 @@ impl AppState {
         }
     }
 
-    /// Tab/Shift-Tab through the available pills, leaving the group after the
-    /// last one.
-    fn slider_focus_step(&mut self, forward: bool) {
-        let order: Vec<usize> = (0..3).filter(|i| self.slider_can_focus(*i)).collect();
-        if order.is_empty() {
-            return;
-        }
-        let cur = self.model.dashboard.slider_focus;
-        let next = match cur.and_then(|c| order.iter().position(|i| *i == c)) {
-            None => {
-                if forward {
-                    Some(order[0])
-                } else {
-                    order.last().copied()
-                }
-            }
-            Some(pos) if forward => order.get(pos + 1).copied(),
-            Some(0) => None,
-            Some(pos) => order.get(pos - 1).copied(),
-        };
+    /// Tab/Shift-Tab through the six quick tiles and then the available
+    /// slider pills, leaving the group after the last stop.
+    fn dash_focus_step(&mut self, forward: bool) {
+        let order = crate::model::dash_focus_order([
+            self.slider_can_focus(0),
+            self.slider_can_focus(1),
+            self.slider_can_focus(2),
+        ]);
+        let cur = self.model.dashboard.focus;
+        let next = crate::model::dash_focus_next(&order, cur, forward);
         if next != cur {
-            self.model.dashboard.slider_focus = next;
+            self.model.dashboard.focus = next;
             self.dirty_all();
+        }
+    }
+
+    /// Space on a focused quick tile toggles its control; a greyed-out tile
+    /// answers nothing.
+    fn dash_activate_focus(&mut self) {
+        let Some(DashFocus::Tile(kind)) = self.model.dashboard.focus else {
+            return;
+        };
+        if crate::services::quick::snapshot().tile(kind).available() {
+            services::quick::toggle(kind);
         }
     }
 
     /// Arrow/Page nudges of the focused pill: one step, or 10 % with
     /// Shift/PageUp/PageDown.
     fn slider_nudge(&mut self, dir: f32, big: bool) {
-        let Some(i) = self.model.dashboard.slider_focus else {
+        let Some(DashFocus::Slider(i)) = self.model.dashboard.focus else {
             return;
         };
         if !self.slider_can_focus(i) {
@@ -1404,7 +1456,7 @@ impl AppState {
 
     /// Home/End.
     fn slider_edge(&mut self, max: bool) {
-        let Some(i) = self.model.dashboard.slider_focus else {
+        let Some(DashFocus::Slider(i)) = self.model.dashboard.focus else {
             return;
         };
         if !self.slider_can_focus(i) {

@@ -872,6 +872,7 @@ impl AppState {
             || (self.model.panel == Some(Panel::Wallpaper) && self.wall_cards.is_active())
             || self.model.dashboard.page_t.is_active()
             || self.dash_slider.iter().any(|a| a.is_active())
+            || self.model.dashboard.quick_t.iter().any(|a| a.is_active())
             || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
     }
 

@@ -146,6 +146,7 @@ impl Keyboard {
         Some(match sym {
             ks::KEY_Return | ks::KEY_KP_Enter => Key::Enter,
             ks::KEY_Escape => Key::Escape,
+            ks::KEY_space => Key::Space,
             ks::KEY_BackSpace if ctrl => Key::BackWord,
             ks::KEY_BackSpace => Key::Backspace,
             ks::KEY_Delete | ks::KEY_KP_Delete => Key::Delete,

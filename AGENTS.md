@@ -41,7 +41,16 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   (`components::slider_pill`: fill clipped to the pill, handle tick, quarter
   ticks, percentage, and a trailing `>`), the notification history
   (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100) and a footer with
-  today's date and a greyed `Tasks: 0`. No tile row yet (T52 adds it).
+  today's date and a greyed `Tasks: 0`. Between the split rows and the slider
+  pills is a centred row of six 48 px quick tiles (airplane, do not disturb,
+  dark theme, keep awake, night light, screenshot; 12 px gaps,
+  `panels::dashboard::tile_cells`) reading `quick::snapshot()` every frame: On
+  is the primary circle with `on_primary` ink, Off the tonal secondary
+  container, Unavailable greyed and ignoring presses. Each tile eases between
+  states on the frame clock (`DashboardState::quick_t`, fast spring) and the
+  focused tile gets a 2 px primary ring; a click or Space on the focused tile
+  calls `quick::toggle(kind)` and pointer feedback goes through
+  `panel_feedback` with the pressed-contrast rule.
   - The pencil turns the name into a field; Enter or the pencil again saves it
     in `settings.json` as `dash_name` (empty means the account's name again),
     Escape discards it. The gear closes the sidebar and opens Settings, as the
@@ -64,7 +73,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     what is gone, clips what straddles x = 0 and keeps text's true origin in
     `Item::Text::dx`. Escape leaves the name field, the passphrase field, the
     power menu and then a page before it closes the sidebar; Tab and the
-    arrows only work on the root page.
+    arrows only work on the root page, where Tab/Shift-Tab walk the six quick
+    tiles and then the available slider pills (`model::dash_focus_order`,
+    `DashFocus::Tile`/`Slider`), Space toggles a focused tile and the arrows
+    nudge a focused slider.
   - Energy reads the quick-controls service: the row shows the current
     profile (`quick::power_state()`, "Unavailable" without powerprofilesctl)
     and its page one choice per offered profile, the current one selected;
@@ -78,10 +90,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     in and its exclusive zone steps with the tween so Hyprland pushes tiled
     windows as it opens. Only one dashboard exists at a time (`model.panel` +
     `panel_out`), like other panels. The layer takes on-demand keyboard while
-    open: Tab/Shift-Tab move focus through the available slider pills,
-    arrows/PageUp/PageDown/Home/End change the focused value, Escape releases
-    the focus first and closes on a second press. The network/sound panels
-    stay reachable over IPC.
+    open: Tab/Shift-Tab move focus through the quick tiles and the available
+    slider pills, Space toggles a focused tile, arrows/PageUp/PageDown/Home/End
+    change the focused slider value, Escape releases the focus first and
+    closes on a second press. The network/sound panels stay reachable over IPC.
 - Wallpapers are drawn by Pilo itself: `src/services/wallpaper.rs` lists and
   decodes images on a worker, `src/app/wallpaper.rs` owns one background
   layer per output, the crossfade, per-monitor pictures and the shared
