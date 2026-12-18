@@ -1065,10 +1065,9 @@ impl AppState {
                 }
             }
             Target::DashNameField => {}
-            // The header's gear opens the Settings window.
+            // The header's gear switches the open sidebar to its Settings face.
             Target::DashSettings => {
-                self.close_panel();
-                self.open_settings();
+                self.switch_dash_mode(crate::model::DashMode::Settings);
             }
             Target::DashLock => compositor::lock_session(),
             Target::DashPower => {
