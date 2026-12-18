@@ -152,6 +152,28 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `BlendInFlight`), so a change requested while it is in flight keeps
   `shown`/`shown_px` on the picture that landed and the next change still
   fades.
+- Quick controls live in `src/services/quick.rs`: airplane mode (iwd adapter
+  power plus rfkill/bluetoothctl), do not disturb (`settings.dnd`: new
+  notifications still enter the history but no toast), dark theme (switches
+  between paired `config::THEMES` schemes via `Scheme::pair`, else `THEME` /
+  `THEME_LIGHT`), keep awake (`systemd-inhibit --what=idle:sleep:handle-lid-switch
+  … cat`, the stdin pipe held by pilo so a crash releases it; the tile is
+  Unavailable without systemd-inhibit), night light (`hyprctl hyprsunset`'s
+  warm-filter socket; Unavailable when no hyprsunset daemon runs, and this
+  Hyprland has no night-light option in `getoption`), region screenshot
+  (`grim -g "$(slurp)"` under `~/Pictures/Screenshots` plus a local toast;
+  this Hyprland's hyprctl has no screenshot command) and the power profile
+  (`powerprofilesctl get/list/set`, also used by the settings window's System
+  page). Reads are cached: the frame loop only reads `quick::snapshot()`,
+  `quick::power_state()`, `quick::revision()` and `quick::take_toast()`;
+  `quick::refresh()`, `quick::toggle(kind)`, `quick::request_power_refresh()`
+  and `quick::request_power_set(profile)` queue work on the `quick` thread and
+  wake the loop through the services pipe, while the settings window calls
+  the blocking `quick::refresh_power()` / `quick::set_power(profile)`. Call
+  `quick::refresh()` when the dashboard opens; `quick::shutdown()` at exit
+  releases the inhibitor. `Scheme::dark` picks the surface-ramp direction in
+  `theme::of` (light themes darken raised containers and send lowest/bright
+  toward white).
 - Settings are live now: `~/.local/state/pilo/settings.json`, edited by the
   native window. `config.rs` is only the defaults; a missing file is imported
   once from the QML `quickshell/by-shell/*/settings.json`.

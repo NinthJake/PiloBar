@@ -96,6 +96,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let qh = evq.handle();
 
     let worker = services::start();
+    services::quick::refresh();
     let mut app = AppState::new(fonts, worker);
     app.qh = Some(qh.clone());
     for g in globals.contents().clone_list() {
@@ -264,6 +265,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         app.render(&qh);
     }
 
+    services::quick::shutdown();
     Ok(())
 }
 

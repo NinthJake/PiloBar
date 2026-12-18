@@ -136,6 +136,8 @@ pub struct AppState {
     /// A picker prefetch the worker is decoding, so it is asked for once:
     /// (output, picture, width, height).
     pub wall_preview_asked: Option<(usize, PathBuf, u32, u32)>,
+    /// Last quick-controls revision seen, to repaint when a tile changes.
+    pub quick_rev: u64,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
 }
@@ -204,6 +206,7 @@ impl AppState {
             picker_screen: Takeover::default(),
             picker_fill: None,
             wall_preview_asked: None,
+            quick_rev: 0,
             dash_off: Vec::new(),
         };
         // A previous pilo may have been killed while the picker owned a
@@ -271,6 +274,10 @@ impl AppState {
             crate::history::save(&self.model.dashboard.history);
             // Rasterize the history icon now, off the first dashboard frame.
             let _ = self.icons.get(&icon, 26);
+            // Do not disturb: history keeps the entry, no toast is shown.
+            if crate::settings::dnd() {
+                continue;
+            }
             let toast = crate::model::Toast {
                 id: r.id,
                 app: r.app,
@@ -407,6 +414,39 @@ impl AppState {
         let mut b = [0u8; 64];
         let _ = unsafe { libc::read(self.service_fd(), b.as_mut_ptr() as *mut _, b.len()) };
         self.poll_services();
+        self.poll_quick();
+    }
+
+    /// Repaint when a quick control changed, and show the screenshot toast.
+    fn poll_quick(&mut self) {
+        let rev = crate::services::quick::revision();
+        let mut changed = rev != self.quick_rev;
+        if changed {
+            self.quick_rev = rev;
+        }
+        while let Some(t) = crate::services::quick::take_toast() {
+            let toast = crate::model::Toast {
+                id: t.id,
+                app: "pilo".into(),
+                summary: t.summary,
+                body: t.body,
+                icon: String::new(),
+                actions: Vec::new(),
+                urgency: 1,
+                at: Instant::now(),
+                timeout: std::time::Duration::from_millis(6000),
+                hovered: false,
+            };
+            self.model.toasts.insert(0, toast);
+            self.model.toasts.truncate(4);
+            changed = true;
+        }
+        if changed {
+            self.dirty_all();
+            if let Some(w) = self.settings_win.as_mut() {
+                w.surf.change = Change::Full;
+            }
+        }
     }
 
     pub fn dirty_all(&mut self) {
