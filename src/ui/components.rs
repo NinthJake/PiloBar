@@ -103,6 +103,31 @@ pub fn icon_button_colored(
     base: Rgba,
     size: u32,
 ) -> Node {
+    icon_button_colored_with(feedback, glyph, target, selected, base, size, false)
+}
+
+/// Like [`icon_button_colored`], but the glyph is centred by its drawn ink in
+/// the round button (the control center's header buttons).
+pub fn icon_button_centered(
+    feedback: Feedback,
+    glyph: &str,
+    target: Target,
+    selected: bool,
+    base: Rgba,
+    size: u32,
+) -> Node {
+    icon_button_colored_with(feedback, glyph, target, selected, base, size, true)
+}
+
+fn icon_button_colored_with(
+    feedback: Feedback,
+    glyph: &str,
+    target: Target,
+    selected: bool,
+    base: Rgba,
+    size: u32,
+    ink_center: bool,
+) -> Node {
     let t = theme::t();
     let ink = if selected {
         t.on_secondary_container
@@ -123,14 +148,19 @@ pub fn icon_button_colored(
                 .bg(bg),
         );
     }
-    stack
-        .child(
-            TextNode::new(glyph)
-                .size(config::ICON_SIZE)
-                .family(Family::Mono)
-                .color(ink),
-        )
-        .into()
+    let glyph_node = TextNode::new(glyph)
+        .size(config::ICON_SIZE)
+        .family(Family::Mono)
+        .color(ink);
+    if ink_center {
+        // The frame gives the glyph the whole button rect, so centring its
+        // ink lands exactly on the circle's centre (the Stack centres the
+        // frame itself, whose measure is the full button size).
+        stack = stack.child(Frame::new(glyph_node.center_ink()).size(size, size));
+    } else {
+        stack = stack.child(glyph_node);
+    }
+    stack.into()
 }
 
 /// A 52×32 switch; `handle` is the animated 0..1 position (0 = off).
@@ -351,7 +381,7 @@ pub fn split_row(fonts: &crate::ui::render::font::FontSet, r: SplitRow) -> Node 
                     .size(config::FONT_SIZE)
                     .family(Family::Mono)
                     .color(circle_ink)
-                    .halign(HAlign::Center),
+                    .center_ink(),
             )
             .size(SPLIT_CIRCLE, SPLIT_CIRCLE)
             .radius(theme::SHAPE_FULL)

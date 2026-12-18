@@ -70,6 +70,7 @@ pub fn item_bounds(item: &Item, fonts: &FontSet) -> Rect {
             halign: _,
             valign,
             clip,
+            ink_center: _,
             ..
         } => {
             if *clip {
@@ -162,6 +163,7 @@ impl<'a> CpuRenderer<'a> {
                     valign,
                     clip,
                     dx,
+                    ink_center,
                     ..
                 } => {
                     let clip = clip.then_some(*rect);
@@ -177,6 +179,7 @@ impl<'a> CpuRenderer<'a> {
                         *valign,
                         clip,
                         *dx,
+                        *ink_center,
                     )
                 }
                 Item::Icon {
@@ -262,7 +265,28 @@ impl<'a> CpuRenderer<'a> {
         valign: VAlign,
         clip: Option<Rect>,
         dx: i32,
+        ink_center: bool,
     ) {
+        if ink_center && !text.contains('\n') {
+            let mut chars = text.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if let Some((left, top, right, bottom)) =
+                    self.fonts.ink_box(family, ch, size)
+                {
+                    // The ink box is relative to the pen origin and baseline;
+                    // put its centre on the rect's centre (rounding to the
+                    // pixel grid leaves at most half a pixel).
+                    let cx = r.x as f32 + r.w as f32 / 2.0;
+                    let cy = r.y as f32 + r.h as f32 / 2.0;
+                    let x = (cx - (left + right) / 2.0).round() as i32 + dx;
+                    let baseline = (cy - (top + bottom) / 2.0).round() as i32;
+                    self.fonts.text(
+                        b, family, x, baseline, text, color, size, tracking, clip,
+                    );
+                    return;
+                }
+            }
+        }
         let (ascent, line) = self.fonts.metrics(family, size);
         let lines: Vec<&str> = text.split('\n').collect();
         let total = line * lines.len().max(1) as u32;
