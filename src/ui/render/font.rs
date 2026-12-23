@@ -21,6 +21,10 @@ use super::fb::{premul, Buf, Rect};
 pub enum Family {
     Mono,
     Sans,
+    /// The sans face with every digit on one advance, so a number that changes
+    /// never shifts what is around it. The face's `tnum` table is not applied
+    /// by `ab_glyph`, so the digits are centred in the widest digit's cell.
+    SansTabular,
 }
 
 struct Glyph {
@@ -261,12 +265,31 @@ impl Painter {
         PxScale::from(size * self.em_to_scale)
     }
 
+    /// The widest digit's advance.
+    fn digit_cell(&self, size: f32) -> f32 {
+        ('0'..='9').fold(0.0, |w, c| w.max(self.glyph(c, size).adv))
+    }
+
+    /// How far the pen moves past `g`, and how far into that room `g` is drawn.
+    fn place(&self, ch: char, g: &Glyph, size: f32, tabular: bool) -> (f32, f32) {
+        if tabular && ch.is_ascii_digit() {
+            let cell = self.digit_cell(size);
+            (cell, (cell - g.adv) / 2.0)
+        } else {
+            (g.adv, 0.0)
+        }
+    }
+
     /// Advance width of `s` in px, plus `tracking` added between glyphs.
     pub fn measure(&self, s: &str, size: f32, tracking: f32) -> u32 {
+        self.measure_with(s, size, tracking, false)
+    }
+
+    fn measure_with(&self, s: &str, size: f32, tracking: f32, tabular: bool) -> u32 {
         let mut pen = 0.0f32;
         let n = s.chars().count();
         for ch in s.chars() {
-            pen += self.glyph(ch, size).adv + tracking;
+            pen += self.place(ch, &self.glyph(ch, size), size, tabular).0 + tracking;
         }
         if n > 0 {
             pen -= tracking; // no trailing tracking
@@ -311,6 +334,22 @@ impl Painter {
         tracking: f32,
         clip: Option<Rect>,
     ) {
+        self.text_with(b, x, baseline, s, rgba, size, tracking, clip, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_with(
+        &self,
+        b: &mut Buf,
+        x: i32,
+        baseline: i32,
+        s: &str,
+        rgba: [u8; 4],
+        size: f32,
+        tracking: f32,
+        clip: Option<Rect>,
+        tabular: bool,
+    ) {
         let src = premul(rgba);
         let (cx0, cy0, cx1, cy1) = match clip {
             Some(r) => (r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32),
@@ -319,11 +358,12 @@ impl Painter {
         let mut pen = x as f32;
         for ch in s.chars() {
             let g = self.glyph(ch, size);
-            let gx = pen.round() as i32 + g.xmin;
+            let (adv, inset) = self.place(ch, &g, size, tabular);
+            let gx = (pen + inset).round() as i32 + g.xmin;
             let gy = baseline - g.top;
             if let Some(col) = &g.color {
                 draw_color(b, gx, gy, &g, col, rgba[3], (cx0, cy0, cx1, cy1));
-                pen += g.adv + tracking;
+                pen += adv + tracking;
                 continue;
             }
             for j in 0..g.h {
@@ -353,7 +393,7 @@ impl Painter {
                     }
                 }
             }
-            pen += g.adv + tracking;
+            pen += adv + tracking;
         }
     }
 }
@@ -406,11 +446,12 @@ impl FontSet {
     fn pick(&self, f: Family) -> &Painter {
         match f {
             Family::Mono => &self.mono,
-            Family::Sans => &self.sans,
+            Family::Sans | Family::SansTabular => &self.sans,
         }
     }
     pub fn measure(&self, f: Family, s: &str, size: f32, tracking: f32) -> u32 {
-        self.pick(f).measure(s, size, tracking)
+        self.pick(f)
+            .measure_with(s, size, tracking, f == Family::SansTabular)
     }
     pub fn metrics(&self, f: Family, size: f32) -> (i32, u32) {
         self.pick(f).metrics(size)
@@ -462,8 +503,17 @@ impl FontSet {
         tracking: f32,
         clip: Option<Rect>,
     ) {
-        self.pick(f)
-            .text(b, x, baseline, s, rgba, size, tracking, clip)
+        self.pick(f).text_with(
+            b,
+            x,
+            baseline,
+            s,
+            rgba,
+            size,
+            tracking,
+            clip,
+            f == Family::SansTabular,
+        )
     }
 }
 

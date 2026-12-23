@@ -3,6 +3,7 @@
 use crate::app::AppState;
 use crate::config::{self, glyph, Widget, BAR_H};
 use crate::model::{weekday_string, Panel, Target};
+use crate::ui::anim::Tween;
 use crate::ui::components;
 use crate::ui::render::font::Family;
 use crate::ui::scene::{Frame, ImageNode, Node, Place, RectNode, Row, Stack, TextNode};
@@ -14,7 +15,7 @@ fn bar_icon(app: &AppState, idx: usize, glyph: &str, target: Target, selected: b
         glyph,
         target,
         selected,
-        theme::t().on_surface_variant,
+        theme::t().on_surface,
         BAR_H,
     )
 }
@@ -50,14 +51,7 @@ fn taskbar(app: &AppState, idx: usize) -> Node {
             .or_else(|| app.icons.get(&label, 20));
         let mut cell = Stack::new().child(RectNode::new().size(30, BAR_H).tag(Target::Taskbar(g)));
         let feedback = app.bar_feedback(idx, &Target::Taskbar(g));
-        if active {
-            cell = cell.child(
-                RectNode::new()
-                    .size(28, 28)
-                    .radius(theme::SHAPE_FULL)
-                    .bg(feedback.over(t.secondary_container, t.on_secondary_container)),
-            );
-        } else if let Some(bg) = feedback.veil(t.on_surface) {
+        if let Some(bg) = feedback.veil(t.on_surface) {
             cell = cell.child(
                 RectNode::new()
                     .size(28, 28)
@@ -76,43 +70,30 @@ fn taskbar(app: &AppState, idx: usize) -> Node {
                     .unwrap_or('?')
                     .to_uppercase()
                     .to_string();
-                let (ink, bg) = if active {
-                    (t.on_secondary_container, None)
-                } else {
-                    (t.on_surface, Some(t.surface_container_high))
-                };
-                let mut chip = Frame::new(
+                let chip = Frame::new(
                     TextNode::new(letter)
-                        .size(theme::TYPE_BODY_SMALL)
-                        .tracking(theme::TRACK_BODY)
-                        .family(Family::Mono)
-                        .color(ink)
+                        .size(BAR_TEXT)
+                        .family(BAR_FACE)
+                        .color(t.on_surface)
                         .halign(crate::ui::scene::HAlign::Center),
                 )
                 .size(18, 18)
-                .radius(theme::SHAPE_SM);
-                if let Some(c) = bg {
-                    chip = chip.bg(c);
-                }
+                .radius(theme::SHAPE_SM)
+                .bg(t.surface_container_high);
                 cell = cell.child(chip);
             }
         }
         if active {
-            // A shape cue on the indicator pill: in low-contrast themes the
-            // selected fill alone barely separates from the bar, and icons are
-            // not tinted.
-            cell = cell.child(
-                Frame::new(
-                    Place::new(
-                        RectNode::new()
-                            .size(4, 3)
-                            .radius(theme::SHAPE_FULL)
-                            .bg(t.on_secondary_container),
-                    )
-                    .at(13, 27),
-                )
-                .size(30, BAR_H),
-            );
+            // The focused app's only resting mark: a short accent line.
+            cell = cell.child(at(
+                RectNode::new()
+                    .size(12, 3)
+                    .radius(theme::SHAPE_FULL)
+                    .bg(t.primary),
+                9,
+                27,
+                30,
+            ));
         }
         row = row.child(cell);
     }
@@ -134,8 +115,8 @@ fn taskbar(app: &AppState, idx: usize) -> Node {
         row = row.child(
             cell.child(
                 TextNode::new(format!("+{extra}"))
-                    .size(theme::TYPE_BODY_MEDIUM)
-                    .family(Family::Mono)
+                    .size(BAR_TEXT)
+                    .family(BAR_FACE)
                     .color(t.on_surface),
             ),
         );
@@ -143,17 +124,91 @@ fn taskbar(app: &AppState, idx: usize) -> Node {
     row.into()
 }
 
-/// Workspace cell width: two 18 px mono digits advance 21.6 px and the
-/// active cell's pill has to hold them, so the cell is that and no more; the
-/// row's 1 px gap is what keeps neighbouring cells off each other. Ten cells
-/// take 229 px.
-const WS_CELL_W: u32 = 22;
-/// Gap between workspace cells: enough to read as separate pills, tight
-/// enough that the numerals sit close together.
-const WS_GAP: u32 = 1;
+/// Bar text: the clock's face and size, with digits that all take one advance.
+const BAR_TEXT: f32 = theme::TYPE_TITLE_MEDIUM;
+const BAR_FACE: Family = Family::SansTabular;
 
-fn workspaces(app: &AppState, out_idx: usize) -> Node {
-    let t = theme::t();
+/// An inactive workspace's click cell; the active one is `WS_PILL_EXTRA` wider.
+const WS_CELL_W: u32 = 22;
+const WS_PILL_EXTRA: u32 = 10;
+const WS_GAP: u32 = 1;
+/// The active pill: its cell less a pixel a side.
+const WS_PILL_W: u32 = WS_CELL_W + WS_PILL_EXTRA - 2;
+const WS_PILL_H: u32 = 22;
+/// Dot sizes, and how faint an empty workspace's dot is.
+const WS_DOT_OCCUPIED: u32 = 8;
+const WS_DOT_EMPTY: u32 = 6;
+const WS_EMPTY_ALPHA: f32 = 0.35;
+
+/// Where one output's active pill is, in cells: 2.5 is half way between the
+/// third and fourth dot.
+pub struct WsPill {
+    ids: Vec<i32>,
+    active: i32,
+    pos: Tween,
+}
+
+impl Default for WsPill {
+    fn default() -> Self {
+        Self {
+            ids: Vec::new(),
+            active: 0,
+            pos: Tween::out_cubic(0.0, 0.0),
+        }
+    }
+}
+
+impl WsPill {
+    /// Follow the row to `ids` and `active`. Only a switch slides (`dur` 0 is
+    /// motion off); the first sight of a row, or a row that changes around the
+    /// same workspace, puts the pill in place at once.
+    pub fn sync(&mut self, ids: &[i32], active: i32, dur: f32) {
+        if self.ids == ids && self.active == active {
+            return;
+        }
+        let Some(to) = ids.iter().position(|id| *id == active) else {
+            // No pill (a named workspace): the next one appears in place.
+            self.ids.clear();
+            self.active = active;
+            return;
+        };
+        let known = !self.ids.is_empty();
+        if known && self.active != active {
+            // The workspace left may be gone from the row (an empty one, with
+            // only occupied ones shown): slide from between its neighbours.
+            let from = match ids.iter().position(|id| *id == self.active) {
+                Some(i) => i as f32,
+                None => ids.iter().filter(|id| **id < self.active).count() as f32 - 0.5,
+            };
+            let from = if self.pos.is_active() && self.ids == ids {
+                self.pos.value()
+            } else {
+                from.clamp(0.0, (ids.len() - 1) as f32)
+            };
+            self.pos.set(from);
+            self.pos.set_duration(dur);
+            self.pos.to(to as f32);
+        } else {
+            self.pos.set(to as f32);
+        }
+        self.ids = ids.to_vec();
+        self.active = active;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.pos.is_active()
+    }
+
+    /// Advance the slide; true when the pill moved, the landing frame included.
+    pub fn step(&mut self, dt: f32) -> bool {
+        let before = self.pos.value();
+        self.pos.step(dt);
+        self.pos.value() != before
+    }
+}
+
+/// The workspaces `out_idx`'s row shows, and the one active on it.
+pub fn workspace_row(app: &AppState, out_idx: usize) -> (Vec<i32>, i32) {
     let name = &app.outs[out_idx].name;
     let active = app.model.comp.workspace_on(name).unwrap_or(-1);
     let mut ids: Vec<i32> = if crate::settings::occupied_workspaces() {
@@ -174,53 +229,117 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         (1..=10).collect()
     };
     ids.dedup();
-    let mut row = Row::new().gap(WS_GAP);
-    for id in ids {
-        let is_active = id == active;
+    (ids, active)
+}
+
+/// The cells' left edges (one more than the cells, the last closing the row's
+/// trailing gap) with the pill at `pos`: the cells under it share its extra
+/// width, so the row never changes size while it slides.
+fn ws_edges(n: usize, pos: Option<f32>) -> Vec<u32> {
+    let mut x = 0.0f32;
+    let mut edges = vec![0];
+    for i in 0..n {
+        let weight = pos.map_or(0.0, |p| (1.0 - (i as f32 - p).abs()).max(0.0));
+        x += (WS_CELL_W + WS_GAP) as f32 + WS_PILL_EXTRA as f32 * weight;
+        edges.push(x.round() as u32);
+    }
+    edges
+}
+
+/// `node` at (`x`, `y`) on a `w`-wide bar-high canvas.
+fn at(node: impl Into<Node>, x: u32, y: u32, w: u32) -> Node {
+    Frame::new(Place::new(node).at(x as i32, y as i32))
+        .size(w, BAR_H)
+        .into()
+}
+
+fn workspaces(app: &AppState, out_idx: usize) -> Node {
+    let t = theme::t();
+    let (ids, active) = workspace_row(app, out_idx);
+    let here = ids.iter().position(|id| *id == active);
+    let pill = &app.outs[out_idx].ws_pill;
+    let pos = here.map(|i| {
+        if pill.ids == ids && pill.active == active {
+            pill.pos.value()
+        } else {
+            i as f32
+        }
+    });
+    let edges = ws_edges(ids.len(), pos);
+    let width = edges[ids.len()].saturating_sub(WS_GAP);
+    let mut row = Stack::new().child(RectNode::new().size(width, BAR_H));
+    for (i, id) in ids.iter().copied().enumerate() {
+        let x = edges[i];
+        let cell_w = edges[i + 1] - x - WS_GAP;
         let ws = app.model.comp.workspaces.iter().find(|w| w.id == id);
-        let occupied = ws.is_some_and(|w| w.windows > 0);
-        let feedback = app.bar_feedback(out_idx, &Target::Workspace(id));
-        let color = if is_active {
-            t.on_secondary_container
-        } else if ws.is_some_and(|w| w.urgent) {
-            t.error
-        } else if occupied {
-            t.on_surface
-        } else {
-            t.on_surface_variant
-        };
-        let size = if is_active {
-            theme::TYPE_HEADLINE_SMALL
-        } else {
-            theme::TYPE_BODY_MEDIUM
-        };
-        let mut cell = Stack::new().child(
+        row = row.child(at(
             RectNode::new()
-                .size(WS_CELL_W, BAR_H)
+                .size(cell_w, BAR_H)
                 .tag(Target::Workspace(id)),
-        );
-        let bg = if is_active {
-            Some(feedback.over(t.secondary_container, t.on_secondary_container))
-        } else {
-            feedback.veil(t.on_surface)
-        };
-        if let Some(bg) = bg {
-            // M3 navigation-bar idiom: the indicator pill carries the active
-            // cell, replacing the old 2 px teal underline.
-            cell = cell.child(
+            x,
+            0,
+            width,
+        ));
+        let feedback = app.bar_feedback(out_idx, &Target::Workspace(id));
+        if let Some(bg) = feedback.veil(t.on_surface).filter(|_| id != active) {
+            row = row.child(at(
                 RectNode::new()
-                    .size(WS_CELL_W, 28)
+                    .size(cell_w, WS_PILL_H)
                     .radius(theme::SHAPE_FULL)
                     .bg(bg),
-            );
+                x,
+                (BAR_H - WS_PILL_H) / 2,
+                width,
+            ));
         }
-        cell = cell.child(
-            TextNode::new(id.to_string())
-                .size(size)
-                .family(Family::Mono)
-                .color(color),
-        );
-        row = row.child(cell);
+        // A dot fades out as the pill comes over it.
+        let cover = pos.map_or(0.0, |p| (1.0 - (i as f32 - p).abs()).max(0.0));
+        let (size, color) = if ws.is_some_and(|w| w.urgent) {
+            (WS_DOT_OCCUPIED, t.error)
+        } else if ws.is_some_and(|w| w.windows > 0) {
+            (WS_DOT_OCCUPIED, t.on_surface)
+        } else {
+            (WS_DOT_EMPTY, config::alpha(t.on_surface, WS_EMPTY_ALPHA))
+        };
+        if cover < 1.0 {
+            row = row.child(at(
+                RectNode::new()
+                    .size(size, size)
+                    .radius(theme::SHAPE_FULL)
+                    .bg(config::alpha(color, color[3] as f32 / 255.0 * (1.0 - cover))),
+                x + (cell_w - size) / 2,
+                (BAR_H - size) / 2,
+                width,
+            ));
+        }
+    }
+    if let Some(p) = pos {
+        let feedback = app.bar_feedback(out_idx, &Target::Workspace(active));
+        let x = (p * (WS_CELL_W + WS_GAP) as f32).round() as u32 + 1;
+        let y = (BAR_H - WS_PILL_H) / 2;
+        row = row
+            .child(at(
+                RectNode::new()
+                    .size(WS_PILL_W, WS_PILL_H)
+                    .radius(theme::SHAPE_FULL)
+                    .bg(feedback.over(t.secondary_container, t.on_secondary_container)),
+                x,
+                y,
+                width,
+            ))
+            .child(at(
+                Frame::new(
+                    TextNode::new(active.to_string())
+                        .size(BAR_TEXT)
+                        .family(BAR_FACE)
+                        .color(t.on_secondary_container)
+                        .halign(crate::ui::scene::HAlign::Center),
+                )
+                .size(WS_PILL_W, WS_PILL_H),
+                x,
+                y,
+                width,
+            ));
     }
     row.into()
 }
@@ -248,9 +367,9 @@ fn clock(app: &AppState, idx: usize) -> Node {
     let t = theme::t();
     let text = clock_text(app);
     let w = app.fonts.measure(
-        Family::Sans,
+        BAR_FACE,
         &text,
-        theme::TYPE_TITLE_MEDIUM,
+        BAR_TEXT,
         theme::TRACK_TITLE,
     ) + 2 * theme::SPACE_MD;
     let mut stack = Stack::new().child(RectNode::new().size(w, BAR_H).tag(Target::Clock));
@@ -265,9 +384,9 @@ fn clock(app: &AppState, idx: usize) -> Node {
     stack
         .child(
             TextNode::new(text)
-                .size(theme::TYPE_TITLE_MEDIUM)
+                .size(BAR_TEXT)
                 .tracking(theme::TRACK_TITLE)
-                .family(Family::Sans)
+                .family(BAR_FACE)
                 .color(t.on_surface),
         )
         .into()
@@ -370,23 +489,47 @@ mod tests {
     }
 
     #[test]
-    fn the_workspace_row_is_tight_and_the_active_pill_holds_its_number() {
+    fn the_pill_holds_its_number_and_the_row_keeps_its_width() {
         let fonts = FontSet::new(painter(), painter());
-        // The widest numeral the row shows is the active "10" at the
-        // headline size; the pill is only as wide as the cell, so it must
-        // hold that advance.
-        let wide = fonts.measure(Family::Mono, "10", theme::TYPE_HEADLINE_SMALL, 0.0);
-        assert!(
-            wide <= WS_CELL_W,
-            "the active pill holds \"10\": {wide} > {WS_CELL_W}"
-        );
-        // The row tightened from the old 26 + 2 pitch, and ten cells still
-        // fit the band the bar gives the widget.
-        assert!(WS_CELL_W + WS_GAP < 28, "the pitch came down from 28 px");
-        assert!(
-            10 * WS_CELL_W + 9 * WS_GAP <= 240,
-            "ten cells fit in 240 px: {}",
-            10 * WS_CELL_W + 9 * WS_GAP
-        );
+        let wide = fonts.measure(BAR_FACE, "10", BAR_TEXT, 0.0);
+        assert!(wide <= WS_PILL_W, "the pill holds \"10\": {wide}");
+        let width = |pos| ws_edges(10, pos)[10] - WS_GAP;
+        assert!(width(Some(0.0)) <= 240, "ten cells fit: {}", width(Some(0.0)));
+        for p in [0.3, 2.5, 4.51, 9.0] {
+            assert_eq!(width(Some(p)), width(Some(0.0)), "at {p}");
+        }
+    }
+
+    #[test]
+    fn digits_share_one_advance() {
+        let fonts = FontSet::new(painter(), painter());
+        let w = |s| fonts.measure(Family::SansTabular, s, BAR_TEXT, 0.0);
+        assert_eq!(w("11:11"), w("00:48"));
+    }
+
+    #[test]
+    fn a_switch_slides_and_motion_off_does_not() {
+        let ids = [1, 2, 3, 4];
+        let mut pill = WsPill::default();
+        pill.sync(&ids, 1, 0.2);
+        assert!(!pill.is_active(), "the first sight is in place");
+        pill.sync(&ids, 4, 0.2);
+        assert_eq!(pill.pos.value(), 0.0);
+        assert!(pill.step(0.05) && pill.pos.value() > 0.0);
+        while pill.is_active() {
+            assert!(pill.step(0.05), "the landing frame counts too");
+        }
+        assert_eq!(pill.pos.value(), 3.0);
+        pill.sync(&ids, 2, 0.0);
+        assert_eq!((pill.pos.value(), pill.is_active()), (1.0, false));
+    }
+
+    #[test]
+    fn leaving_a_workspace_that_drops_out_slides_from_between_its_neighbours() {
+        let mut pill = WsPill::default();
+        pill.sync(&[1, 2, 5], 2, 0.2);
+        pill.sync(&[1, 5], 5, 0.2);
+        assert_eq!(pill.pos.value(), 0.5);
+        assert_eq!(pill.pos.target(), 1.0);
     }
 }

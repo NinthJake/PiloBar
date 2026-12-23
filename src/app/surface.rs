@@ -503,6 +503,8 @@ pub struct Out {
     /// 1 = away). The picker takes only its own monitor's bar, so it cannot
     /// use the global auto-hide slide.
     pub picker_away: Tween,
+    /// The bar's active-workspace pill on this output, for its slide.
+    pub ws_pill: crate::bar::widgets::WsPill,
     /// The dashboard's exclusive zone last sent (0 = closed).
     pub dashboard_zone: i32,
     /// Pointer targets from the last frame, in surface coordinates.
@@ -538,6 +540,7 @@ impl Out {
             wall_state: Default::default(),
             bar_zone: -1,
             picker_away: Tween::out_cubic(0.0, crate::config::DUR_SLIDE),
+            ws_pill: Default::default(),
             dashboard_zone: 0,
             bar_hits: Vec::new(),
             overlay_hits: Vec::new(),
@@ -626,6 +629,7 @@ impl Out {
         // it: an output that comes back into it must not return with its bar
         // still away.
         self.picker_away.set(0.0);
+        self.ws_pill = Default::default();
         self.dashboard_zone = 0;
         self.bar_hits.clear();
         self.overlay_hits.clear();

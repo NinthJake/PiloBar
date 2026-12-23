@@ -62,6 +62,7 @@ impl AppState {
             self.dirty_all();
         }
         self.sync_comp();
+        self.sync_ws_pills();
         self.apply_zones();
 
         let Some(shm) = self.shm.clone() else { return };
