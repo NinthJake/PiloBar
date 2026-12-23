@@ -3,7 +3,8 @@
 //! Pilo owns `org.freedesktop.Notifications`; toasts are drawn by the shell.
 //! The worker thread owns the bus connection; the UI gets new notifications
 //! through a queue + wake pipe and asks for Close/Action through a second
-//! queue (checked on each 100 ms D-Bus process tick).
+//! queue with a wake pipe of its own; the thread sleeps until the bus or that
+//! pipe has something for it.
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use dbus::blocking::Connection;
-use dbus::channel::{MatchingReceiver, Sender};
+use dbus::channel::{BusType, Channel, MatchingReceiver, Sender};
 use dbus::message::MatchRule;
 use dbus::Message;
 
@@ -42,10 +43,29 @@ pub struct Shared {
     /// Notifications the sender withdrew: the UI drops them too.
     pub closed: Mutex<Vec<u32>>,
     pub commands: Mutex<Vec<Cmd>>,
+    /// Write end of the pipe that says `commands` or `stop` changed.
+    wake_daemon: Mutex<Option<OwnedFd>>,
     pub next_id: Mutex<u32>,
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+impl Shared {
+    fn wake_daemon(&self) {
+        if let Ok(fd) = self.wake_daemon.lock() {
+            if let Some(fd) = fd.as_ref() {
+                let _ = unsafe { libc::write(fd.as_raw_fd(), [1u8].as_ptr() as *const _, 1) };
+            }
+        }
+    }
+
+    fn push(&self, cmd: Cmd) {
+        if let Ok(mut q) = self.commands.lock() {
+            q.push(cmd);
+        }
+        self.wake_daemon();
+    }
+}
 
 pub struct Daemon {
     pub fd: OwnedFd,
@@ -56,6 +76,7 @@ pub struct Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.shared.wake_daemon();
     }
 }
 
@@ -71,12 +92,16 @@ pub fn start() -> Option<Daemon> {
     let shared = SHARED.get_or_init(|| Arc::new(Shared::default())).clone();
     let (read, write) = wake_pipe();
     let stop = Arc::new(AtomicBool::new(false));
+    let (woken, wake_daemon) = wake_pipe();
+    if let Ok(mut w) = shared.wake_daemon.lock() {
+        *w = Some(wake_daemon);
+    }
     let sh = shared.clone();
     let sp = stop.clone();
     std::thread::Builder::new()
         .name("notifications".into())
         .spawn(move || {
-            if let Err(e) = run(sh, write, sp) {
+            if let Err(e) = run(sh, write, woken, sp) {
                 eprintln!("pilo: notification daemon: {e}");
             }
         })
@@ -91,9 +116,12 @@ pub fn start() -> Option<Daemon> {
 fn run(
     shared: Arc<Shared>,
     mut wake: OwnedFd,
+    woken: OwnedFd,
     stop: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let conn = Connection::new_session()?;
+    let mut channel = Channel::get_private(BusType::Session)?;
+    channel.set_watch_enabled(true);
+    let conn = Connection::from(channel);
     let reply = conn.request_name("org.freedesktop.Notifications", false, false, false)?;
     if reply as u32 == 2 {
         eprintln!("pilo: another notification daemon owns org.freedesktop.Notifications");
@@ -112,10 +140,36 @@ fn run(
     );
 
     while !stop.load(Ordering::Relaxed) {
-        conn.process(Duration::from_millis(80))?;
-        drain_commands(&shared, &conn)?;
+        // Empty both queues before sleeping: a call's handler can queue a
+        // command, and flushing a reply can read more calls off the socket,
+        // which then no longer shows on it.
+        loop {
+            while conn.process(Duration::ZERO)? {}
+            drain_commands(&shared, &conn)?;
+            if !conn.channel().has_messages_to_send() {
+                break;
+            }
+            conn.channel().flush();
+        }
+        wait_for_work(conn.channel().watch().fd, woken.as_raw_fd());
+        if !conn.channel().is_connected() {
+            return Err("lost the session bus".into());
+        }
     }
     Ok(())
+}
+
+/// Block until the bus or the wake pipe is readable, and empty the pipe.
+fn wait_for_work(bus: i32, woken: i32) {
+    let mut fds = [bus, woken].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // An interrupted poll just goes round the loop again.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+    let mut buf = [0u8; 64];
+    while unsafe { libc::read(woken, buf.as_mut_ptr() as *mut _, buf.len()) } > 0 {}
 }
 
 fn drain_commands(
@@ -281,25 +335,19 @@ fn handle(
 
 pub fn expire(id: u32) {
     if let Some(sh) = SHARED.get() {
-        if let Ok(mut q) = sh.commands.lock() {
-            q.push(Cmd::Expire(id));
-        }
+        sh.push(Cmd::Expire(id));
     }
 }
 
 pub fn close(id: u32) {
     if let Some(sh) = SHARED.get() {
-        if let Ok(mut q) = sh.commands.lock() {
-            q.push(Cmd::Close(id));
-        }
+        sh.push(Cmd::Close(id));
     }
 }
 
 pub fn invoke(id: u32, key: &str) {
     if let Some(sh) = SHARED.get() {
-        if let Ok(mut q) = sh.commands.lock() {
-            q.push(Cmd::Invoke(id, key.to_string()));
-        }
+        sh.push(Cmd::Invoke(id, key.to_string()));
     }
 }
 
