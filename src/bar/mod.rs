@@ -28,6 +28,9 @@ pub struct BarScene {
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
     pub input: Vec<[i32; 4]>,
+    /// Where the bar itself is drawn: the strip, the capsule or the islands.
+    /// The sidebar's backdrop leaves exactly this out.
+    pub solid: Vec<[i32; 4]>,
 }
 
 impl BarScene {
@@ -36,6 +39,7 @@ impl BarScene {
             items: Vec::new(),
             hits: Vec::new(),
             input: Vec::new(),
+            solid: Vec::new(),
         }
     }
 }
@@ -457,12 +461,98 @@ pub fn build(app: &AppState, idx: usize) -> BarScene {
         vec![[0, 0, w as i32, h as i32]]
     };
 
-    BarScene { items, hits, input }
+    let span = |x: u32, gw: u32| [x as i32, 0, gw as i32, h as i32];
+    let solid = match chrome {
+        Chrome::Flush => vec![span(0, w)],
+        Chrome::Centered => vec![span(left_x, (right_x + right_gw).saturating_sub(left_x))],
+        Chrome::Islands => vec![
+            span(left_x, left_gw),
+            span(center_x, center_gw),
+            span(right_x, right_gw),
+        ],
+    };
+
+    BarScene {
+        items,
+        hits,
+        input,
+        solid,
+    }
+}
+
+/// The input region of a full-screen backdrop that leaves the bar clickable:
+/// everything but `solid`, the bar's drawn parts (left to right, x and width
+/// in the bar strip). The empty stretches of the strip belong to the backdrop.
+pub fn around_bar(solid: &[[i32; 4]], sw: i32, sh: i32, on_top: bool) -> Vec<[i32; 4]> {
+    let bar = BAR_H as i32;
+    let y = if on_top { 0 } else { sh - bar };
+    let body = if on_top { bar } else { 0 };
+    let mut out = vec![[0, body, sw, (sh - bar).max(0)]];
+    let mut x = 0;
+    for &[from, _, w, _] in solid {
+        if from > x {
+            out.push([x, y, from - x, bar]);
+        }
+        x = x.max(from + w);
+    }
+    if sw > x {
+        out.push([x, y, sw - x, bar]);
+    }
+    out
+}
+
+/// Whether a point of a full-screen surface `sh` high lies on `solid`, the
+/// bar's drawn parts, which are given in the bar strip.
+pub fn on_bar(solid: &[[i32; 4]], sh: i32, on_top: bool, x: i32, y: i32) -> bool {
+    let y = if on_top { y } else { y - (sh - BAR_H as i32) };
+    solid
+        .iter()
+        .any(|&[l, t, w, h]| x >= l && x < l + w && y >= t && y < t + h)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bar_away, flush_rule_width};
+    use super::{around_bar, bar_away, flush_rule_width, on_bar};
+    use crate::config::BAR_H;
+
+    #[test]
+    fn the_backdrop_takes_the_bar_strip_around_the_bar_only() {
+        let bar = BAR_H as i32;
+        // A full strip leaves the backdrop only the screen below it.
+        assert_eq!(
+            around_bar(&[[0, 0, 800, bar]], 800, 600, true),
+            [[0, bar, 800, 600 - bar]]
+        );
+        // Islands: the gaps between them close the sidebar.
+        let islands = [[0, 0, 100, bar], [350, 0, 100, bar], [700, 0, 100, bar]];
+        assert_eq!(
+            around_bar(&islands, 800, 600, true)[1..],
+            [[100, 0, 250, bar], [450, 0, 250, bar]]
+        );
+        // A centred capsule on a bottom bar: both empty sides.
+        assert_eq!(
+            around_bar(&[[300, 0, 200, bar]], 800, 600, false),
+            [
+                [0, 0, 800, 600 - bar],
+                [0, 600 - bar, 300, bar],
+                [500, 600 - bar, 300, bar]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_point_is_on_the_bar_at_the_bars_own_edge() {
+        let bar = BAR_H as i32;
+        let solid = [[300, 0, 200, bar]];
+        assert!(on_bar(&solid, 600, true, 300, 0));
+        assert!(!on_bar(&solid, 600, true, 299, 0));
+        assert!(!on_bar(&solid, 600, true, 400, 599));
+        assert!(on_bar(&solid, 600, false, 400, 600 - bar));
+        assert!(on_bar(&solid, 600, false, 400, 599));
+        assert!(!on_bar(&solid, 600, false, 400, 599 - bar));
+        assert!(!on_bar(&solid, 600, false, 400, 0));
+    }
+
     use crate::config::DASH_W;
 
     #[test]

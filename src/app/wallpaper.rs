@@ -430,6 +430,14 @@ impl AppState {
         }
     }
 
+    /// The picker's overlay is only rebuilt when marked, so anything its header
+    /// shows that changes under it must call this.
+    fn dirty_picker(&mut self) {
+        if self.model.panel == Some(Panel::Wallpaper) {
+            self.dirty_ui(self.model.panel_out);
+        }
+    }
+
     /// Set the wallpaper on one monitor (per-monitor mode) or everywhere, and
     /// remember it. Does not touch the rotation timer.
     fn apply_wallpaper(&mut self, path: PathBuf, out: Option<usize>) {
@@ -452,12 +460,9 @@ impl AppState {
             }
             self.request_wall(i);
         }
-        // The picker's header names the monitor's current picture, and its
-        // overlay is only rebuilt when marked: a rotation or an IPC change
-        // would otherwise leave it stale. The selection stays where it is.
-        if self.model.panel == Some(Panel::Wallpaper) {
-            self.dirty_ui(self.model.panel_out);
-        }
+        // The header names the monitor's current picture, which a rotation or
+        // an IPC change can move under the picker. The selection stays put.
+        self.dirty_picker();
     }
 
     /// `pilo wallpaper set`, the bar/picker: remember it and restart the
@@ -1410,6 +1415,7 @@ impl AppState {
                 self.picker_fill_from_cmd(focused);
             }
             "auto" => {
+                let was = self.wall.auto;
                 match args.get(1).copied() {
                     Some("on") => self.wall.auto = true,
                     Some("off") => self.wall.auto = false,
@@ -1417,6 +1423,9 @@ impl AppState {
                     Some(other) => return Err(format!("error: auto on|off, not {other}")),
                 }
                 self.restart_wall_timer();
+                if self.wall.auto != was {
+                    self.dirty_picker();
+                }
             }
             "interval" => {
                 let Some(minutes) = args.get(1).and_then(|m| m.parse::<u32>().ok()) else {
@@ -1425,8 +1434,12 @@ impl AppState {
                 if !INTERVALS.contains(&minutes) {
                     return Err("error: wallpaper interval <1|3|5|15|30>".into());
                 }
+                let changed = self.wall.minutes != minutes;
                 self.wall.minutes = minutes;
                 self.restart_wall_timer();
+                if changed {
+                    self.dirty_picker();
+                }
             }
             "dir" => {
                 if args.len() < 2 {

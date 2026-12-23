@@ -721,8 +721,6 @@ mod scale_tests {
         assert_eq!(s.change, Change::Full, "the reopened layer draws");
     }
 
-    /// The invariant the 2x bug broke: a Configure is logical, the buffer is
-    /// logical x output scale, so the compositor maps it back one-to-one.
     /// The loop blocks unless a surface is pending, so a mark on a surface
     /// that cannot draw (never mapped, or unmapped again) must not count.
     #[test]
@@ -743,6 +741,8 @@ mod scale_tests {
         assert!(!s.pending());
     }
 
+    /// The invariant the 2x bug broke: a Configure is logical, the buffer is
+    /// logical x output scale, so the compositor maps it back one-to-one.
     #[test]
     fn the_buffer_is_the_logical_size_times_the_output_scale() {
         for s in [1.0f32, 2.0] {

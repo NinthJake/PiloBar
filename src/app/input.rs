@@ -274,6 +274,8 @@ impl AppState {
                 if !self.picker_screen.hides_bar() {
                     self.reveal();
                 }
+                // The visit takes over from `bar open`: leaving hides again.
+                self.bar_held = false;
                 self.hide_at = None;
             }
             Kind::Overlay => {

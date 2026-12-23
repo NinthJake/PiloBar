@@ -100,6 +100,11 @@ impl AppState {
                         || surf.change == Change::Full
                         || surf.prev_items.is_empty()
                     {
+                        // The bar's shape may have changed, and the sidebar's
+                        // backdrop is cut around it.
+                        if self.model.panel == Some(crate::model::Panel::Dashboard) {
+                            self.outs[i].overlay.change = Change::Full;
+                        }
                         jobs.push(Job {
                             idx: i,
                             kind: Kind::Bar,
@@ -141,7 +146,26 @@ impl AppState {
                                 == Some(crate::model::Panel::Wallpaper)
                                 && (self.wall_scroll.is_active()
                                     || self.wall_cards.is_active());
-                            if prev_empty || changed.is_some() || spring_active {
+                            // The sidebar's backdrop leaves the bar clickable,
+                            // so its icons can switch faces instead of just
+                            // dismissing; empty stretches of the strip dismiss.
+                            let (sw, sh) = (
+                                self.outs[i].screen_w as i32,
+                                self.outs[i].screen_h as i32,
+                            );
+                            let input = if self.model.panel == Some(crate::model::Panel::Dashboard)
+                            {
+                                crate::bar::around_bar(
+                                    &crate::bar::build(self, i).solid,
+                                    sw,
+                                    sh,
+                                    crate::settings::edge() == config::Edge::Top,
+                                )
+                            } else {
+                                vec![[0, 0, sw, sh]]
+                            };
+                            let reshaped = self.outs[i].overlay.input.as_ref() != Some(&input);
+                            if prev_empty || changed.is_some() || spring_active || reshaped {
                                 let changed = if changed.is_none() && !prev_empty {
                                     Some(Rect::new(0, 0, 0, 0))
                                 } else {
@@ -152,22 +176,7 @@ impl AppState {
                                     kind: Kind::Overlay,
                                     items: scene.items,
                                     hits: scene.hits,
-                                    input: {
-                                        let (sw, sh) =
-                                            (self.outs[i].screen_w as i32, self.outs[i].screen_h as i32);
-                                        if self.model.panel == Some(crate::model::Panel::Dashboard) {
-                                            // The sidebar's backdrop leaves the bar
-                                            // clickable, so its icons can switch
-                                            // faces instead of just dismissing.
-                                            let bar = config::BAR_H as i32;
-                                            match crate::settings::edge() {
-                                                config::Edge::Top => vec![[0, bar, sw, (sh - bar).max(0)]],
-                                                config::Edge::Bottom => vec![[0, 0, sw, (sh - bar).max(0)]],
-                                            }
-                                        } else {
-                                            vec![[0, 0, sw, sh]]
-                                        }
-                                    },
+                                    input,
                                     changed,
                                     scroll: None,
                                 });
