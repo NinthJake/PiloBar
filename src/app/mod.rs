@@ -114,6 +114,8 @@ pub struct AppState {
     pub launcher: crate::bar::launcher_data::LauncherData,
     pub notif: Option<crate::notifications::Daemon>,
     pub file_search: crate::file_search::FileSearch,
+    /// A window to focus once the launcher has let go of the keyboard.
+    pub pending_focus: Option<String>,
     pub wall: wallpaper::WallSettings,
     pub wall_loader: Option<crate::services::wallpaper::Loader>,
     /// The fade painter: blends run there, the frame loop only commits.
@@ -198,6 +200,7 @@ impl AppState {
             launcher,
             notif: None,
             file_search: crate::file_search::FileSearch::new(),
+            pending_focus: None,
             wall: wallpaper::WallSettings::load(),
             wall_loader: crate::services::wallpaper::Loader::spawn(),
             wall_blend: crate::services::wallpaper::Blender::spawn(),
@@ -344,7 +347,7 @@ impl AppState {
                 if let Some(app) = self.model.apps.get(hit.app).cloned() {
                     match self.model.app_windows().remove(&hit.app).filter(|_| !new) {
                         Some(window) => {
-                            crate::services::compositor::focus_window(&window);
+                            self.pending_focus = Some(window);
                             crate::settings::record_use(&app.id);
                         }
                         None => {

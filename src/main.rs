@@ -283,6 +283,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         last = now;
         app.step(dt);
         app.render(&qh);
+        // A window the launcher switches to can only take the focus once the
+        // compositor has seen the launcher give the keyboard up.
+        if let Some(window) = app.pending_focus.take() {
+            let _ = evq.roundtrip(&mut app);
+            services::compositor::focus_window(&window);
+        }
     }
 
     services::quick::shutdown();
