@@ -408,6 +408,28 @@ pub fn reselect(items: &[LauncherItem], chosen: Option<&LauncherItem>) -> usize 
         .unwrap_or(0)
 }
 
+/// Up or Down in Home's grids: the tile in the same column of the next row,
+/// or the row's last one. Each section starts its own row, and the ends wrap.
+pub fn grid_step(sections: &[LauncherSection], sel: usize, down: bool, columns: usize) -> usize {
+    let rows: Vec<(usize, usize)> = sections
+        .iter()
+        .flat_map(|s| {
+            (0..s.len)
+                .step_by(columns.max(1))
+                .map(move |at| (s.start + at, columns.max(1).min(s.len - at)))
+        })
+        .collect();
+    let Some(row) = rows
+        .iter()
+        .position(|&(start, len)| (start..start + len).contains(&sel))
+    else {
+        return 0;
+    };
+    let step = if down { 1 } else { rows.len() - 1 };
+    let (start, len) = rows[(row + step) % rows.len()];
+    start + (sel - rows[row].0).min(len - 1)
+}
+
 fn split_exec(exec: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -686,6 +708,28 @@ mod tests {
         assert_eq!(reselect(&items, Some(&file)), 2);
         assert_eq!(reselect(&items, Some(&app_at(9, false))), 0);
         assert_eq!(reselect(&items, None), 0);
+    }
+
+    #[test]
+    fn up_and_down_move_by_grid_rows_across_sections() {
+        // Six pinned (rows of 4 and 2), three recent, then "All apps".
+        let section = |kind, start, len| LauncherSection { kind, start, len };
+        let s = [
+            section(SectionKind::Pinned, 0, 6),
+            section(SectionKind::Recent, 6, 3),
+            section(SectionKind::All, 9, 1),
+        ];
+        let down = |sel| grid_step(&s, sel, true, 4);
+        let up = |sel| grid_step(&s, sel, false, 4);
+        assert_eq!(down(1), 5);
+        assert_eq!(down(3), 5);
+        assert_eq!(down(5), 7);
+        assert_eq!(down(8), 9);
+        assert_eq!(down(9), 0);
+        assert_eq!(up(0), 9);
+        assert_eq!(up(7), 5);
+        assert_eq!(up(5), 1);
+        assert_eq!(grid_step(&[], 3, true, 4), 0);
     }
 
     #[test]

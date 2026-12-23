@@ -361,6 +361,23 @@ impl AppState {
         self.close_panel();
     }
 
+    /// Run a Desktop Entry action of the app at `item` in the launcher's list.
+    pub fn launch_item_action(&mut self, item: usize, action: usize) {
+        let Some(crate::model::LauncherItem::App(hit)) = self.model.launcher_results.get(item)
+        else {
+            return;
+        };
+        let Some(app) = self.model.apps.get(hit.app) else {
+            return;
+        };
+        let Some(action) = app.actions.get(action) else {
+            return;
+        };
+        crate::bar::launcher_data::launch_action(app, action);
+        crate::settings::record_launch(&app.id);
+        self.close_panel();
+    }
+
     pub fn service_fd(&self) -> i32 {
         use std::os::fd::AsRawFd;
         self.worker.fd.as_raw_fd()

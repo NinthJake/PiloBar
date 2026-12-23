@@ -599,17 +599,7 @@ impl AppState {
             _ if self.model.panel == Some(Panel::Calendar) => {
                 self.shift_month(if up { -1 } else { 1 });
             }
-            _ if self.model.panel == Some(Panel::Launcher) => {
-                let n = self.model.launcher_results.len();
-                if n > 0 {
-                    self.model.launcher_sel = if up {
-                        (self.model.launcher_sel + n - 1) % n
-                    } else {
-                        (self.model.launcher_sel + 1) % n
-                    };
-                    self.dirty_all();
-                }
-            }
+            _ if self.model.panel == Some(Panel::Launcher) => self.launcher_step(!up),
             _ => {}
         }
     }
@@ -1298,7 +1288,8 @@ impl AppState {
             Target::LaunchAll => {
                 self.launch_hit(crate::model::LauncherItem::AllApps);
             }
-            Target::LaunchAction(..) | Target::LaunchPin(_) => {}
+            Target::LaunchAction(i, action) => self.launch_item_action(i, action),
+            Target::LaunchPin(_) => {}
             Target::WallPick(i, index, _) => {
                 if i < self.model.wallpapers.len() {
                     if i == self.model.wall_sel {
@@ -1393,6 +1384,12 @@ impl AppState {
                 return;
             }
             if self.arrange_cancel() {
+                return;
+            }
+            // In the launcher it leaves the action chips, then "All apps".
+            if self.model.panel == Some(Panel::Launcher) && self.model.launcher_action.is_some() {
+                self.model.launcher_action = None;
+                self.dirty_all();
                 return;
             }
             if self.model.panel == Some(Panel::Launcher) && self.launcher_home() {
@@ -1620,39 +1617,79 @@ impl AppState {
         true
     }
 
+    fn launcher_select(&mut self, sel: usize) {
+        self.model.launcher_sel = sel;
+        self.model.launcher_action = None;
+        self.dirty_all();
+    }
+
+    /// One entry on or back in the flat list, wrapping at both ends.
+    fn launcher_step(&mut self, forward: bool) {
+        let n = self.model.launcher_results.len();
+        if n > 0 {
+            let step = if forward { 1 } else { n - 1 };
+            self.launcher_select((self.model.launcher_sel + step) % n);
+        }
+    }
+
+    /// Up or Down: a row of Home's grids, else one entry of the list.
+    fn launcher_vertical(&mut self, down: bool) {
+        if self.model.launcher_view == crate::model::LauncherView::Home {
+            let sel = crate::bar::launcher_data::grid_step(
+                &self.model.launcher_sections,
+                self.model.launcher_sel,
+                down,
+                crate::model::LAUNCHER_COLUMNS,
+            );
+            self.launcher_select(sel);
+        } else {
+            self.launcher_step(down);
+        }
+    }
+
+    /// Left or Right: a tile of Home's grid, else into and out of the
+    /// selected app's action chips.
+    fn launcher_horizontal(&mut self, right: bool) {
+        if self.model.launcher_view == crate::model::LauncherView::Home {
+            self.launcher_step(right);
+            return;
+        }
+        let chips = match self.model.launcher_results.get(self.model.launcher_sel) {
+            Some(crate::model::LauncherItem::App(hit)) => self
+                .model
+                .apps
+                .get(hit.app)
+                .map_or(0, |a| a.actions.len()),
+            _ => 0,
+        };
+        self.model.launcher_action = match (self.model.launcher_action, right) {
+            (None, true) => (chips > 0).then_some(0),
+            (Some(a), true) => Some((a + 1).min(chips.saturating_sub(1))),
+            (Some(a), false) => a.checked_sub(1),
+            (None, false) => None,
+        };
+        self.dirty_all();
+    }
+
     fn launcher_key(&mut self, key: Key) {
         match key {
             Key::Enter => {
-                if let Some(hit) = self
-                    .model
-                    .launcher_results
-                    .get(self.model.launcher_sel)
-                    .cloned()
-                {
+                let sel = self.model.launcher_sel;
+                if let Some(action) = self.model.launcher_action {
+                    self.launch_item_action(sel, action);
+                } else if let Some(hit) = self.model.launcher_results.get(sel).cloned() {
                     self.launch_hit(hit);
                 }
             }
-            Key::Down | Key::Tab => {
-                let n = self.model.launcher_results.len();
-                if n > 0 {
-                    self.model.launcher_sel = (self.model.launcher_sel + 1) % n;
-                    self.dirty_all();
-                }
-            }
-            Key::Up | Key::BackTab => {
-                let n = self.model.launcher_results.len();
-                if n > 0 {
-                    self.model.launcher_sel = (self.model.launcher_sel + n - 1) % n;
-                    self.dirty_all();
-                }
-            }
-            Key::Home => {
-                self.model.launcher_sel = 0;
-                self.dirty_all();
-            }
+            Key::Down => self.launcher_vertical(true),
+            Key::Up => self.launcher_vertical(false),
+            Key::Right => self.launcher_horizontal(true),
+            Key::Left => self.launcher_horizontal(false),
+            Key::Tab => self.launcher_step(true),
+            Key::BackTab => self.launcher_step(false),
+            Key::Home => self.launcher_select(0),
             Key::End => {
-                self.model.launcher_sel = self.model.launcher_results.len().saturating_sub(1);
-                self.dirty_all();
+                self.launcher_select(self.model.launcher_results.len().saturating_sub(1))
             }
             k => {
                 if Self::edit_text(&mut self.model.launcher_query, &k) {
