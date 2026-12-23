@@ -514,6 +514,9 @@ pub struct DesktopApp {
     pub exec: String,
     pub icon: String,
     pub comment: String,
+    pub generic_name: String,
+    /// `Keywords=`, still `;`-separated.
+    pub keywords: String,
     pub terminal: bool,
     /// Flatpak application id (`X-Flatpak=…`), when this entry is a Flatpak.
     pub flatpak: Option<String>,

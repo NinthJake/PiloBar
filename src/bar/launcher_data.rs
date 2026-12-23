@@ -54,6 +54,8 @@ fn parse_desktop(path: &std::path::Path) -> Option<DesktopApp> {
     let mut exec = String::new();
     let mut icon = String::new();
     let mut comment = String::new();
+    let mut generic_name = String::new();
+    let mut keywords = String::new();
     let mut terminal = false;
     let mut flatpak = None;
     let mut skip = false;
@@ -76,6 +78,8 @@ fn parse_desktop(path: &std::path::Path) -> Option<DesktopApp> {
                 "Exec" => exec = v.to_string(),
                 "Icon" => icon = v.to_string(),
                 "Comment" if comment.is_empty() => comment = v.to_string(),
+                "GenericName" => generic_name = v.to_string(),
+                "Keywords" => keywords = v.to_string(),
                 "Terminal" => terminal = v == "true",
                 "X-Flatpak" => flatpak = Some(v.to_string()),
                 "NoDisplay" | "Hidden" => skip = skip || v == "true",
@@ -127,111 +131,150 @@ fn parse_desktop(path: &std::path::Path) -> Option<DesktopApp> {
         exec,
         icon: if icon.is_empty() { id } else { icon },
         comment,
+        generic_name,
+        keywords,
         terminal,
         flatpak,
         actions,
     })
 }
 
-/// Fuzzy subsequence score: 0..=1, higher is better. Rewards a prefix,
-/// word-boundary hits and consecutive runs.
-fn score(query: &str, name: &str) -> Option<f32> {
-    if query.is_empty() {
-        return Some(0.5);
-    }
-    let q: Vec<char> = query
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let n: Vec<char> = name.to_lowercase().chars().collect();
-    if q.is_empty() {
-        return Some(0.5);
-    }
-    let mut qi = 0usize;
-    let mut first = None;
-    let mut last: Option<usize> = None;
-    let mut hits = 0usize;
-    let mut consecutive = 0usize;
-    let mut best_consecutive = 0usize;
-    for (i, c) in n.iter().enumerate() {
-        if qi < q.len() && *c == q[qi] {
-            if first.is_none() {
-                first = Some(i);
-            }
-            if last == Some(i.saturating_sub(1)) {
-                consecutive += 1;
-                best_consecutive = best_consecutive.max(consecutive);
-            } else {
-                consecutive = 1;
-            }
-            last = Some(i);
-            hits += 1;
-            qi += 1;
-        }
-    }
-    if qi < q.len() {
-        return None;
-    }
-    let start = first.unwrap_or(0) as f32;
-    let span = (last.unwrap_or(0) as f32 - start + 1.0).max(1.0);
-    let density = hits as f32 / span;
-    let prefix = if start == 0.0 { 0.2 } else { 0.0 };
-    let exact = if name.to_lowercase().starts_with(&query.to_lowercase()) {
-        0.15
-    } else {
-        0.0
-    };
-    let boundary = if start == 0.0
-        || n.get(start as usize - 1)
-            .is_some_and(|c| *c == ' ' || *c == '-' || *c == '_')
-    {
-        0.1
-    } else {
-        0.0
-    };
-    let run = best_consecutive as f32 / q.len() as f32 * 0.1;
-    let length = (1.0 - (n.len() as f32 - q.len() as f32) / 60.0).clamp(0.0, 1.0) * 0.05;
-    Some((density * 0.6 + prefix + exact + boundary + run + length).min(1.0))
+/// One char per char, so positions in the result index the original's
+/// `chars()`.
+fn fold(s: &str) -> Vec<char> {
+    s.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
 }
 
+fn word_start(text: &[char], i: usize) -> bool {
+    i == 0 || !text[i - 1].is_alphanumeric()
+}
+
+/// Where `needle` sits in `hay` as one run, preferring a word start.
+fn find_run(hay: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    let mut at = (0..=hay.len() - needle.len()).filter(|&i| hay[i..].starts_with(needle));
+    let first = at.next()?;
+    if word_start(hay, first) {
+        return Some(first);
+    }
+    Some(at.find(|&i| word_start(hay, i)).unwrap_or(first))
+}
+
+/// Fuzzy name match: the score (0..=1, higher is better) and the matched
+/// `chars()` positions. The query as one run wins over scattered letters;
+/// a prefix, word-boundary hits and consecutive runs score higher.
+fn score_name(query: &str, name: &str) -> Option<(f32, Vec<usize>)> {
+    let whole = fold(query.trim());
+    let q: Vec<char> = whole.iter().copied().filter(|c| !c.is_whitespace()).collect();
+    if q.is_empty() {
+        return Some((0.5, Vec::new()));
+    }
+    let n = fold(name);
+    let run_at = |needle: &[char]| find_run(&n, needle).map(|i| i..i + needle.len());
+    let positions: Vec<usize> = match run_at(&whole).or_else(|| run_at(&q)) {
+        Some(run) => run.filter(|&i| !n[i].is_whitespace()).collect(),
+        None => {
+            let mut found = Vec::with_capacity(q.len());
+            for (i, c) in n.iter().enumerate() {
+                if found.len() < q.len() && *c == q[found.len()] {
+                    found.push(i);
+                }
+            }
+            if found.len() < q.len() {
+                return None;
+            }
+            found
+        }
+    };
+    let start = positions[0];
+    let span = (positions[positions.len() - 1] - start + 1) as f32;
+    let density = (positions.len() as f32 / span).min(1.0);
+    let (mut run, mut best_run) = (1usize, 1usize);
+    for w in positions.windows(2) {
+        run = if w[1] == w[0] + 1 { run + 1 } else { 1 };
+        best_run = best_run.max(run);
+    }
+    let prefix = if start == 0 { 0.2 } else { 0.0 };
+    let exact = if n.starts_with(&whole) { 0.15 } else { 0.0 };
+    let boundary = if word_start(&n, start) { 0.1 } else { 0.0 };
+    let run = best_run as f32 / q.len() as f32 * 0.1;
+    let length = (1.0 - (n.len() as f32 - q.len() as f32) / 60.0).clamp(0.0, 1.0) * 0.05;
+    let score = (density * 0.6 + prefix + exact + boundary + run + length).min(1.0);
+    Some((score, positions))
+}
+
+/// The other fields (generic name, keywords, comment) match only whole
+/// substrings, so a long description cannot collect scattered letters: every
+/// word of the query has to appear. 1 when each starts a word, else 0.5.
+fn score_text(query: &str, text: &str) -> Option<f32> {
+    let hay = fold(text);
+    let mut words = 0;
+    let mut starts = 0;
+    for word in query.split_whitespace() {
+        let at = find_run(&hay, &fold(word))?;
+        words += 1;
+        starts += usize::from(word_start(&hay, at));
+    }
+    (words > 0).then_some(if starts == words { 1.0 } else { 0.5 })
+}
+
+/// An app that matched a query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub app: usize,
+    /// Matched `chars()` positions in the name; empty when another field
+    /// matched.
+    pub matched: Vec<usize>,
+}
+
+/// The apps matching `query` (all of them for an empty one), best first. A
+/// name match beats a generic-name match, which beats a keyword match, which
+/// beats a comment match; the sort setting breaks ties.
 pub fn search(
     apps: &[DesktopApp],
     query: &str,
     sort: LaunchSort,
     usage: &BTreeMap<String, Usage>,
-) -> Vec<usize> {
-    let key = |id: &str| id.trim_end_matches(".desktop").to_string();
-    let stat = |id: &str| usage.get(&key(id)).cloned().unwrap_or_default();
-    let mut hits: Vec<(usize, f32)> = Vec::new();
-    for (i, a) in apps.iter().enumerate() {
-        if let Some(s) = score(query, &a.name) {
-            hits.push((i, s));
-        } else if !query.is_empty() {
-            if let Some(s) = score(query, &a.comment) {
-                hits.push((i, s * 0.6));
-            }
+) -> Vec<Match> {
+    let stat = |id: &str| usage.get(app_key(id)).cloned().unwrap_or_default();
+    let mut hits: Vec<(Match, u8, f32)> = Vec::new();
+    for (app, a) in apps.iter().enumerate() {
+        let hit = if let Some((s, matched)) = score_name(query, &a.name) {
+            Some((matched, 3, s))
+        } else {
+            [&a.generic_name, &a.keywords, &a.comment]
+                .into_iter()
+                .zip([2u8, 1, 0])
+                .find_map(|(text, tier)| Some((Vec::new(), tier, score_text(query, text)?)))
+        };
+        if let Some((matched, tier, s)) = hit {
+            hits.push((Match { app, matched }, tier, s));
         }
     }
     hits.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let (x, y) = (&apps[a.0.app], &apps[b.0.app]);
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
             .then_with(|| match sort {
                 LaunchSort::Name => std::cmp::Ordering::Equal,
-                LaunchSort::Recent => stat(&apps[b.0].id).last.cmp(&stat(&apps[a.0].id).last),
-                LaunchSort::Frequent => stat(&apps[b.0].id)
+                LaunchSort::Recent => stat(&y.id).last.cmp(&stat(&x.id).last),
+                LaunchSort::Frequent => stat(&y.id)
                     .count
-                    .cmp(&stat(&apps[a.0].id).count)
-                    .then_with(|| stat(&apps[b.0].id).last.cmp(&stat(&apps[a.0].id).last)),
+                    .cmp(&stat(&x.id).count)
+                    .then_with(|| stat(&y.id).last.cmp(&stat(&x.id).last)),
             })
-            .then_with(|| {
-                apps[a.0]
-                    .name
-                    .to_lowercase()
-                    .cmp(&apps[b.0].name.to_lowercase())
-            })
+            .then_with(|| x.name.to_lowercase().cmp(&y.name.to_lowercase()))
     });
-    hits.into_iter().take(64).map(|(i, _)| i).collect()
+    hits.into_iter().map(|h| h.0).collect()
+}
+
+/// An app's key in the usage and pin lists.
+pub fn app_key(id: &str) -> &str {
+    id.trim_end_matches(".desktop")
 }
 
 fn split_exec(exec: &str) -> Vec<String> {
@@ -327,11 +370,70 @@ fn launch_exec(app: &DesktopApp, exec: &str, terminal: bool) {
 mod tests {
     use super::*;
 
+    fn app(name: &str, generic: &str, keywords: &str, comment: &str) -> DesktopApp {
+        DesktopApp {
+            id: format!("{name}.desktop"),
+            name: name.into(),
+            exec: "true".into(),
+            icon: String::new(),
+            comment: comment.into(),
+            generic_name: generic.into(),
+            keywords: keywords.into(),
+            terminal: false,
+            flatpak: None,
+            actions: Vec::new(),
+        }
+    }
+
+    fn found(apps: &[DesktopApp], query: &str) -> Vec<usize> {
+        search(apps, query, LaunchSort::Name, &BTreeMap::new())
+            .into_iter()
+            .map(|m| m.app)
+            .collect()
+    }
+
     #[test]
     fn fuzzy_finds_subsequence_and_rejects_nonmatch() {
-        assert!(score("ffx", "Firefox").is_some());
-        assert!(score("zzz", "Firefox").is_none());
-        assert!(score("fire", "Firefox").unwrap() > score("fox", "Firefox").unwrap());
+        let score = |q| score_name(q, "Firefox").map(|s| s.0);
+        assert!(score("ffx").is_some());
+        assert!(score("zzz").is_none());
+        assert!(score("fire") > score("fox"));
+    }
+
+    #[test]
+    fn matched_positions_are_char_indices_in_the_name() {
+        let at = |q, name| score_name(q, name).unwrap().1;
+        assert_eq!(at("fox", "Firefox"), [4, 5, 6]);
+        assert_eq!(at("ffx", "Firefox"), [0, 4, 6]);
+        assert_eq!(at("web br", "Web Browser"), [0, 1, 2, 4, 5]);
+        // A word start wins over an earlier run inside a word.
+        assert_eq!(at("er", "Server Error"), [7, 8]);
+        // Multi-byte letters count as one, whatever their case.
+        assert_eq!(at("öv", "Åke Översikt"), [4, 5]);
+        assert_eq!(at("ÅKE", "Åke Översikt"), [0, 1, 2]);
+        assert_eq!(at("i", "İz"), [0]);
+    }
+
+    #[test]
+    fn name_beats_generic_name_beats_keywords_beats_comment() {
+        let apps = [
+            app("Alpha", "", "", "a web thing"),
+            app("Beta", "", "internet;web;", ""),
+            app("Gamma", "Web Browser", "", ""),
+            app("Webby", "", "", ""),
+        ];
+        assert_eq!(found(&apps, "web"), [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn a_browser_is_found_by_keyword_and_text_fields_need_whole_words() {
+        let apps = [
+            app("Falkon", "", "WWW;Browser;", ""),
+            app("Notes", "", "", "Bring rows of words, search every record"),
+        ];
+        assert_eq!(found(&apps, "browser"), [0]);
+        assert_eq!(found(&apps, "rows"), [0, 1]);
+        assert_eq!(found(&apps, "brws"), Vec::<usize>::new());
     }
 
     #[test]

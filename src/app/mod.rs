@@ -1692,9 +1692,10 @@ impl AppState {
         };
         let mut results: Vec<LauncherItem> = apps
             .into_iter()
-            .map(|app| {
+            .map(|m| {
                 LauncherItem::App(AppHit {
-                    app,
+                    app: m.app,
+                    matched: m.matched,
                     ..AppHit::default()
                 })
             })
