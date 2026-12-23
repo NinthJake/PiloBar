@@ -253,11 +253,44 @@ fn chip_widths(app: &AppState, item: usize) -> Vec<u32> {
         .collect()
 }
 
-/// Height of the chips of `item` wrapped into `max_w`, 0 with none.
-fn chips_height(app: &AppState, item: usize, max_w: u32) -> u32 {
+/// How many lines the chips of `item` take wrapped into `max_w`.
+fn chip_lines(app: &AppState, item: usize, max_w: u32) -> u32 {
     chip_places(&chip_widths(app, item), max_w)
         .last()
-        .map_or(0, |&(line, _)| (line + 1) * (CHIP_H + GAP) - GAP)
+        .map_or(0, |&(line, _)| line + 1)
+}
+
+fn lines_h(lines: u32) -> u32 {
+    (lines * (CHIP_H + GAP)).saturating_sub(GAP)
+}
+
+/// The chip lines that go into `h`; never less than one.
+fn lines_in(h: u32) -> u32 {
+    ((h + GAP) / (CHIP_H + GAP)).max(1)
+}
+
+/// The first chip line drawn when `max` fit: the focused chip's stays in.
+fn first_line(focused: Option<u32>, max: u32) -> u32 {
+    focused.map_or(0, |line| (line + 1).saturating_sub(max))
+}
+
+/// What the hero takes around its chips: padding, name and description.
+const HERO_FIXED: u32 = 2 * theme::SPACE_MD + 24 + 18 + GAP;
+
+/// The hero with `lines` of chips, cut to what `room` holds.
+fn hero_h(lines: u32, room: u32) -> u32 {
+    if lines == 0 {
+        return HERO_ICON.max(24 + 18) + 2 * theme::SPACE_MD;
+    }
+    HERO_FIXED + lines_h(lines.min(lines_in(room.saturating_sub(HERO_FIXED))))
+}
+
+/// A list row opened on `lines` of chips, cut the same way.
+fn row_h(lines: u32, room: u32) -> u32 {
+    if lines == 0 {
+        return ROW_H;
+    }
+    ROW_H + GAP + lines_h(lines.min(lines_in(room.saturating_sub(ROW_H + GAP))))
 }
 
 /// Width the hero's text and chips have, right of its icon.
@@ -273,6 +306,8 @@ fn blocks(app: &AppState, geo: &Geometry) -> Vec<Block> {
     let model = &app.model;
     let view = model.launcher_view;
     let inner = geo.inner();
+    // No block may be taller than this: the window cannot cut one.
+    let room = geo.room(view == LauncherView::Home);
     let mut out: Vec<Block> = Vec::new();
     let mut push = |kind, h| out.push(Block { kind, h });
     for s in &model.launcher_sections {
@@ -280,12 +315,8 @@ fn blocks(app: &AppState, geo: &Geometry) -> Vec<Block> {
         match s.kind {
             SectionKind::All => push(BlockKind::All(s.start), ROW_H),
             SectionKind::TopHit => {
-                let chips = chips_height(app, s.start, hero_text_w(inner));
-                let text = 24 + 18 + if chips > 0 { GAP + chips } else { 0 };
-                push(
-                    BlockKind::Hero(s.start),
-                    text.max(HERO_ICON) + 2 * theme::SPACE_MD,
-                );
+                let lines = chip_lines(app, s.start, hero_text_w(inner));
+                push(BlockKind::Hero(s.start), hero_h(lines, room));
             }
             kind => {
                 let title = match kind {
@@ -305,14 +336,13 @@ fn blocks(app: &AppState, geo: &Geometry) -> Vec<Block> {
                     for i in range {
                         // The row whose chips have the keyboard opens up to
                         // show them.
-                        let mut h = ROW_H;
-                        if i == model.launcher_sel && model.launcher_action.is_some() {
-                            let chips = chips_height(app, i, row_chip_w(inner));
-                            if chips > 0 {
-                                h += chips + GAP;
-                            }
-                        }
-                        push(BlockKind::Row(i), h);
+                        let open = i == model.launcher_sel && model.launcher_action.is_some();
+                        let lines = if open {
+                            chip_lines(app, i, row_chip_w(inner))
+                        } else {
+                            0
+                        };
+                        push(BlockKind::Row(i), row_h(lines, room));
                     }
                 }
             }
@@ -630,7 +660,9 @@ pub fn scene(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     };
     // What the card has not grown to yet is left out: the scene has no clip.
     let visible = if geo.bottom {
-        (card.y + PAD)..geo.field_y
+        // Not the card's top: on Home the strip is up there while it grows.
+        let grown = look.content.value().max(0.0).round() as u32;
+        geo.field_y.saturating_sub(GAP + grown)..geo.field_y
     } else {
         content_top..card.bottom().saturating_sub(PAD + FOOT_H - GAP)
     };
@@ -1018,8 +1050,10 @@ fn tile(app: &AppState, i: usize, at: Rect, under: &mut Vec<Item>, over: &mut Ve
     }
 }
 
-/// Action chips of `item`, wrapped from (`x`, `y`) into `max_w`.
-fn chips(app: &AppState, item: usize, x: u32, y: u32, max_w: u32, out: &mut Vec<Item>) {
+/// Action chips of `item`, wrapped into `area`; the lines that do not fit are
+/// left out, scrolled so that the focused chip shows.
+fn chips(app: &AppState, item: usize, area: Rect, out: &mut Vec<Item>) {
+    let Rect { x, y, w: max_w, h } = area;
     let Some(LauncherItem::App(hit)) = app.model.launcher_results.get(item) else {
         return;
     };
@@ -1028,13 +1062,14 @@ fn chips(app: &AppState, item: usize, x: u32, y: u32, max_w: u32, out: &mut Vec<
     };
     let widths = chip_widths(app, item);
     let selected = item == app.model.launcher_sel;
-    for (n, ((action, &w), (line, dx))) in a
-        .actions
-        .iter()
-        .zip(&widths)
-        .zip(chip_places(&widths, max_w))
-        .enumerate()
-    {
+    let places = chip_places(&widths, max_w);
+    let max = lines_in(h);
+    let focus = app.model.launcher_action.filter(|_| selected);
+    let first = first_line(focus.and_then(|n| places.get(n)).map(|p| p.0), max);
+    for (n, ((action, &w), (line, dx))) in a.actions.iter().zip(&widths).zip(places).enumerate() {
+        if !(first..first + max).contains(&line) {
+            continue;
+        }
         let target = Target::LaunchAction(item, n);
         let focused = selected && app.model.launcher_action == Some(n);
         let label = crate::panels::elide_tracked(
@@ -1051,7 +1086,12 @@ fn chips(app: &AppState, item: usize, x: u32, y: u32, max_w: u32, out: &mut Vec<
             out,
             &app.fonts,
             chip,
-            Rect::new(x + dx, y + line * (CHIP_H + GAP), w.min(max_w), CHIP_H),
+            Rect::new(
+                x + dx,
+                y + (line - first) * (CHIP_H + GAP),
+                w.min(max_w),
+                CHIP_H,
+            ),
         );
     }
 }
@@ -1133,7 +1173,9 @@ fn hero(app: &AppState, i: usize, at: Rect, under: &mut Vec<Item>, over: &mut Ve
         .color(quiet(selected)),
         Rect::new(tx, top + 24, text_w, 18),
     );
-    chips(app, i, tx, top + 24 + 18 + GAP, text_w, over);
+    let y = top + 24 + 18 + GAP;
+    let h = at.bottom().saturating_sub(theme::SPACE_MD + y);
+    chips(app, i, Rect::new(tx, y, text_w, h), over);
     if let Some(pinned) = pin {
         node(
             over,
@@ -1217,7 +1259,13 @@ fn list_row(app: &AppState, i: usize, at: Rect, under: &mut Vec<Item>, over: &mu
         );
     }
     if at.h > ROW_H {
-        chips(app, i, tx, at.y + ROW_H, row_chip_w(at.w), over);
+        let h = at.h - ROW_H - GAP;
+        chips(
+            app,
+            i,
+            Rect::new(tx, at.y + ROW_H, row_chip_w(at.w), h),
+            over,
+        );
     }
 }
 
@@ -1408,6 +1456,32 @@ mod tests {
         assert_eq!(second.y, HEADING_H + 96 + 2 * BLOCK_GAP);
         assert_eq!(selection(&blocks, 12, 648).unwrap().w, 648);
         assert!(selection(&blocks, 13, 648).is_none());
+    }
+
+    #[test]
+    fn a_block_with_many_chip_lines_is_cut_to_the_room() {
+        for anchor in [None, Some(20.0)] {
+            for bottom in [false, true] {
+                let g = Geometry::new(640, 360, anchor, bottom);
+                let room = g.room(false);
+                for lines in 0..12 {
+                    for h in [hero_h(lines, room), row_h(lines, room)] {
+                        assert!(h <= room, "{anchor:?} {bottom} {lines}: {h} > {room}");
+                        let blocks = [block(BlockKind::Hero(0), h)];
+                        let shown = window(&blocks, 0, room);
+                        let card = g.card(0.0, height(&blocks[shown]) as f32);
+                        assert!(card.bottom() <= 360, "{card:?}");
+                    }
+                }
+            }
+        }
+        // The line with the focused chip is one of those drawn.
+        for max in 1..4 {
+            for line in 0..9 {
+                let first = first_line(Some(line), max);
+                assert!((first..first + max).contains(&line));
+            }
+        }
     }
 
     #[test]

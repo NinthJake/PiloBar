@@ -50,6 +50,8 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     `Geometry::new` fixes its `y` per screen and `Geometry::card` grows the
     card around it (upward from it on a bottom-edge anchored bar). When the
     blocks do not fit, `window` draws the run holding the selection.
+    No block is taller than `Geometry::room`: the chips of the hero and of an
+    opened row are cut to the lines that fit, scrolled to the focused one.
   - The wallpaper strip shows on Home only, and is left out under
     `STRIP_MIN_H`. Its pixels are the monitor's `WallOut::shown_px` scaled on
     the wallpaper worker (`Job::Strip`), keyed by that buffer and the size;
