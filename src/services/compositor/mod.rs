@@ -4,6 +4,7 @@
 //! state on `.socket.sock` (one query per drained batch, as xiq does). The
 //! worker wakes the UI through a pipe.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -127,9 +128,53 @@ pub struct CompState {
     pub monitors: Vec<Monitor>,
     pub active: Option<String>,
     pub focused_monitor: Option<String>,
+    /// Addresses of the windows that asked for attention and have not been
+    /// seen since. Hyprland only announces this (no `-j` listing carries it),
+    /// so it is built from the events and kept across queries.
+    pub urgent: HashSet<String>,
 }
 
 impl CompState {
+    /// One socket2 line, `name>>data`; the addresses there come without "0x".
+    fn urgency_event(&mut self, line: &str) {
+        let Some((name, data)) = line.trim_end().split_once(">>") else {
+            return;
+        };
+        let address = format!("0x{data}");
+        match name {
+            "urgent" => {
+                self.urgent.insert(address);
+            }
+            "activewindowv2" | "closewindow" => {
+                self.urgent.remove(&address);
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark the workspaces holding an urgent window. A window on a workspace
+    /// some monitor shows has been seen, so it stops being urgent: otherwise
+    /// it would turn red again on leaving.
+    fn settle_urgency(&mut self) {
+        let Self {
+            urgent,
+            clients,
+            monitors,
+            workspaces,
+            ..
+        } = self;
+        for c in clients.iter() {
+            if monitors.iter().any(|m| !m.disabled && c.shown_on(m)) {
+                urgent.remove(&c.address);
+            }
+        }
+        for w in workspaces {
+            w.urgent = clients
+                .iter()
+                .any(|c| urgent.contains(&c.address) && w.holds(c));
+        }
+    }
+
     /// A visible window covering `monitor` completely: a wallpaper change
     /// behind it is invisible, so it is worth holding until the window is
     /// gone. Only a window on the workspace the monitor shows counts: a
@@ -325,6 +370,9 @@ fn run(stream: UnixStream, state: Arc<Mutex<CompState>>, wake: OwnedFd) {
         match reader.read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(_) => {
+                if let Ok(mut s) = state.lock() {
+                    s.urgency_event(&String::from_utf8_lossy(&line));
+                }
                 line.clear();
                 pending.event(Instant::now());
             }
@@ -544,6 +592,9 @@ fn query(state: &Arc<Mutex<CompState>>) {
     }
 
     if let Ok(mut s) = state.lock() {
+        // Taken under the lock: events keep arriving during a query.
+        next.urgent = std::mem::take(&mut s.urgent);
+        next.settle_urgency();
         *s = next;
     }
 }
@@ -799,5 +850,70 @@ mod tests {
         assert_eq!(queries(30, 500), [150, 300, 450]);
         let ran = queries(1, 1000);
         assert_eq!(ran.len(), 6, "not once per event: {ran:?}");
+    }
+
+    /// Workspace 1 is shown on DP-1; "a" and "b" are on 2 and 3.
+    fn urgent_state() -> CompState {
+        let w = |id: i32| Workspace {
+            id,
+            name: id.to_string(),
+            ..Default::default()
+        };
+        let c = |address: &str, workspace: i32| Client {
+            address: address.into(),
+            workspace,
+            workspace_name: workspace.to_string(),
+            ..Default::default()
+        };
+        CompState {
+            workspaces: vec![w(1), w(2), w(3)],
+            clients: vec![c("0xa", 2), c("0xb", 3)],
+            monitors: state().monitors,
+            ..Default::default()
+        }
+    }
+
+    fn urgent_ids(s: &mut CompState) -> Vec<i32> {
+        s.settle_urgency();
+        s.workspaces
+            .iter()
+            .filter(|w| w.urgent)
+            .map(|w| w.id)
+            .collect()
+    }
+
+    #[test]
+    fn an_urgent_window_marks_its_workspace_until_focused_or_closed() {
+        for end in ["activewindowv2>>a\n", "closewindow>>a\n"] {
+            let mut s = urgent_state();
+            s.urgency_event("urgent>>a\n");
+            assert_eq!(urgent_ids(&mut s), [2]);
+            assert_eq!(urgent_ids(&mut s), [2], "and survives a re-query");
+            s.urgency_event("activewindowv2>>b\n");
+            assert_eq!(urgent_ids(&mut s), [2], "another window's focus");
+            s.urgency_event(end);
+            assert_eq!(urgent_ids(&mut s), [0; 0], "{end}");
+        }
+    }
+
+    #[test]
+    fn urgency_follows_a_moved_window() {
+        let mut s = urgent_state();
+        s.urgency_event("urgent>>a");
+        s.clients[0].workspace = 3;
+        s.clients[0].workspace_name = "3".into();
+        assert_eq!(urgent_ids(&mut s), [3]);
+    }
+
+    #[test]
+    fn a_window_on_a_shown_workspace_leaves_no_mark_behind() {
+        let mut s = urgent_state();
+        s.urgency_event("urgent>>a");
+        s.monitors[0].active_workspace = 2;
+        s.monitors[0].active_workspace_name = "2".into();
+        assert_eq!(urgent_ids(&mut s), [0; 0]);
+        s.monitors[0].active_workspace = 1;
+        s.monitors[0].active_workspace_name = "1".into();
+        assert_eq!(urgent_ids(&mut s), [0; 0], "leaving does not bring it back");
     }
 }
