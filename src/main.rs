@@ -270,7 +270,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         if app.keyboard.repeating() {
             for k in app.keyboard.due(Instant::now()) {
-                app.on_key(k);
+                // Holding Ctrl+P must not flip the pin over and over.
+                if !(k == app::input::Key::Pin && app.model.panel == Some(model::Panel::Launcher)) {
+                    app.on_key(k);
+                }
             }
         }
 

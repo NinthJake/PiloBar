@@ -85,6 +85,25 @@ fn same_target(a: &Target, b: &Target) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum LauncherEdit {
+    Changed,
+    Erase,
+    Ignored,
+}
+
+#[test]
+fn erasing_an_empty_launcher_query_is_not_an_edit() {
+    let mut q = String::from("a");
+    let back = Key::Backspace;
+    assert_eq!(AppState::launcher_edit(&mut q, &back), LauncherEdit::Changed);
+    assert_eq!(q, "");
+    for k in [Key::Backspace, Key::BackWord, Key::BackAll] {
+        assert_eq!(AppState::launcher_edit(&mut q, &k), LauncherEdit::Erase);
+    }
+    assert_eq!(AppState::launcher_edit(&mut q, &Key::Down), LauncherEdit::Ignored);
+}
+
 #[test]
 fn edit_text_accepts_a_typed_space() {
     let mut s = String::from("My Home");
@@ -1393,6 +1412,12 @@ impl AppState {
             if self.arrange_cancel() {
                 return;
             }
+            // The launcher's power confirm goes first: it covers the rest.
+            if self.model.panel == Some(Panel::Launcher) && self.model.power_confirm.take().is_some()
+            {
+                self.dirty_all();
+                return;
+            }
             // In the launcher it leaves the action chips, then "All apps".
             if self.model.panel == Some(Panel::Launcher) && self.model.launcher_action.is_some() {
                 self.model.launcher_action = None;
@@ -1614,6 +1639,19 @@ impl AppState {
         }
     }
 
+    /// What a key does to the launcher's query. Erasing an empty one edits
+    /// nothing, which is how Backspace leaves "All apps".
+    fn launcher_edit(query: &mut String, key: &Key) -> LauncherEdit {
+        let erase = matches!(key, Key::Backspace | Key::BackWord | Key::BackAll);
+        if erase && query.is_empty() {
+            LauncherEdit::Erase
+        } else if Self::edit_text(query, key) {
+            LauncherEdit::Changed
+        } else {
+            LauncherEdit::Ignored
+        }
+    }
+
     /// Leave "All apps" for Home; false when not on it.
     fn launcher_home(&mut self) -> bool {
         use crate::model::LauncherView;
@@ -1714,20 +1752,22 @@ impl AppState {
             Key::End => {
                 self.launcher_select(self.model.launcher_results.len().saturating_sub(1))
             }
-            k => {
-                if Self::edit_text(&mut self.model.launcher_query, &k) {
+            k => match Self::launcher_edit(&mut self.model.launcher_query, &k) {
+                LauncherEdit::Changed => {
                     // Another query: its files are unknown and it starts at
                     // the top.
                     self.model.launcher_files.clear();
                     self.request_file_search();
                     self.reset_launcher(self.model.launcher_view);
                     self.dirty_all();
-                } else if matches!(k, Key::Backspace | Key::BackWord | Key::BackAll)
-                    && self.launcher_home()
-                {
-                    self.dirty_all();
                 }
-            }
+                LauncherEdit::Erase => {
+                    if self.launcher_home() {
+                        self.dirty_all();
+                    }
+                }
+                LauncherEdit::Ignored => {}
+            },
         }
     }
 

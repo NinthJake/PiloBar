@@ -395,16 +395,21 @@ impl Listing<'_> {
     }
 }
 
+/// Whether two items are the same entry, however it looks now: an app stays
+/// itself when it is pinned or its window opens.
+pub fn same_entry(a: &LauncherItem, b: &LauncherItem) -> bool {
+    match (a, b) {
+        (LauncherItem::App(a), LauncherItem::App(b)) => a.app == b.app,
+        _ => a == b,
+    }
+}
+
 /// Where the selection goes after the list was rebuilt: the same entry if it
 /// is still listed, else the top. Late file results and a pin moving a tile
 /// keep what was chosen.
 pub fn reselect(items: &[LauncherItem], chosen: Option<&LauncherItem>) -> usize {
-    let same = |a: &LauncherItem, b: &LauncherItem| match (a, b) {
-        (LauncherItem::App(a), LauncherItem::App(b)) => a.app == b.app,
-        _ => a == b,
-    };
     chosen
-        .and_then(|c| items.iter().position(|i| same(i, c)))
+        .and_then(|c| items.iter().position(|i| same_entry(i, c)))
         .unwrap_or(0)
 }
 
@@ -714,6 +719,8 @@ mod tests {
         let items = [app_at(3, true), app_at(1, false), file.clone()];
         assert_eq!(reselect(&items, Some(&app_at(1, false))), 1);
         // Its flags changing does not lose it.
+        assert!(same_entry(&app_at(3, true), &app_at(3, false)));
+        assert!(!same_entry(&app_at(3, true), &app_at(1, true)));
         assert_eq!(reselect(&items, Some(&app_at(3, false))), 0);
         assert_eq!(reselect(&items, Some(&file)), 2);
         assert_eq!(reselect(&items, Some(&app_at(9, false))), 0);

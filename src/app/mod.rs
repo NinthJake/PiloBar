@@ -1738,7 +1738,11 @@ impl AppState {
         .build();
         let chosen = self.model.launcher_results.get(self.model.launcher_sel);
         let sel = crate::bar::launcher_data::reselect(&items, chosen);
-        if items.get(sel) != chosen {
+        let kept = items
+            .get(sel)
+            .zip(chosen)
+            .is_some_and(|(a, b)| crate::bar::launcher_data::same_entry(a, b));
+        if !kept {
             self.model.launcher_action = None;
         }
         self.model.launcher_sel = sel;
