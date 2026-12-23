@@ -1514,7 +1514,7 @@ const RIGHT_LINE: u32 = components::SPLIT_EDGE - 3;
 /// How far inside its 24 px box the ×'s ink ends; the age is padded to match.
 const CLOSE_BEARING: u32 = 8;
 /// The slot at the row's right: the age, replaced by the × while hovered.
-const TRAIL_W: u32 = 36;
+const TRAIL_W: u32 = 42;
 /// Room taken beside the text: insets, the 32 px chip and the row's three gaps
 /// (a spacer has one on each side). The chip's centre is on the icon line and
 /// the age and the × end on `RIGHT_LINE`.
