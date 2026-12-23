@@ -891,10 +891,10 @@ impl AppState {
             || self.settings_win.as_ref().is_some_and(|w| w.anim_active())
     }
 
-    /// A surface is waiting for a frame callback or has a pending change.
+    /// A surface has a change waiting to be drawn.
     pub fn frames_pending(&self) -> bool {
         if let Some(w) = &self.settings_win {
-            if w.open && (w.surf.change != Change::Nothing || w.surf.frame_cb.is_some()) {
+            if w.open && w.surf.pending() {
                 return true;
             }
         }
@@ -908,7 +908,7 @@ impl AppState {
                 &o.dashboard,
             ]
             .iter()
-            .any(|s| s.change != Change::Nothing || s.frame_cb.is_some())
+            .any(|s| s.pending())
         })
     }
 
@@ -916,8 +916,10 @@ impl AppState {
     pub fn next_deadline_ms(&self) -> Option<i32> {
         let now = Instant::now();
         let mut soon: Option<Instant> = None;
-        if let Some(at) = self.hide_at {
-            soon = Some(at);
+        // Only a hide that `step` would act on: one left waiting behind an
+        // open panel is in the past, and would never let the loop block.
+        if crate::settings::auto_hide() && !self.hidden && self.model.panel.is_none() {
+            soon = self.hide_at;
         }
         if let Some(at) = self.identify_until {
             soon = Some(soon.map_or(at, |s| s.min(at)));
