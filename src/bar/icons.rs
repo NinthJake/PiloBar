@@ -14,6 +14,8 @@ pub struct IconStore {
     theme_dirs: Vec<PathBuf>,
 }
 
+const BITMAP_SIZES: [u32; 10] = [16, 22, 24, 32, 48, 64, 96, 128, 256, 512];
+
 const ALIASES: &[(&str, &str)] = &[
     ("firefox", "org.mozilla.firefox"),
     ("org.mozilla.firefox", "firefox"),
@@ -28,26 +30,26 @@ const ALIASES: &[(&str, &str)] = &[
 
 impl IconStore {
     pub fn new() -> Self {
+        let mut bases: Vec<PathBuf> = vec!["/usr/share/icons".into(), "/usr/local/share/icons".into()];
+        // Flatpak apps install their icons only into the exports trees.
+        bases.push("/var/lib/flatpak/exports/share/icons".into());
+        if let Ok(home) = std::env::var("HOME") {
+            let home = PathBuf::from(home);
+            bases.push(home.join(".local/share/icons"));
+            bases.push(home.join(".icons"));
+            bases.push(home.join(".local/share/flatpak/exports/share/icons"));
+        }
+        Self::with_bases(&bases)
+    }
+
+    /// A store over the themes found in `bases` (each holds theme folders).
+    fn with_bases(bases: &[PathBuf]) -> Self {
         let mut theme_dirs = Vec::new();
-        for base in ["/usr/share/icons", "/usr/local/share/icons"] {
+        for base in bases {
             if let Ok(rd) = std::fs::read_dir(base) {
                 for e in rd.flatten() {
                     if e.path().is_dir() {
                         theme_dirs.push(e.path());
-                    }
-                }
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            for base in [
-                format!("{home}/.local/share/icons"),
-                format!("{home}/.icons"),
-            ] {
-                if let Ok(rd) = std::fs::read_dir(base) {
-                    for e in rd.flatten() {
-                        if e.path().is_dir() {
-                            theme_dirs.push(e.path());
-                        }
                     }
                 }
             }
@@ -79,32 +81,36 @@ impl IconStore {
         if name.is_empty() {
             return None;
         }
-        let clean = name
-            .strip_prefix("file://")
-            .unwrap_or(name)
-            .strip_suffix(".desktop")
-            .unwrap_or(name);
+        let path = name.strip_prefix("file://").unwrap_or(name);
 
         // An absolute path or a bundled asset wins.
-        if Path::new(clean).is_absolute() && Path::new(clean).is_file() {
-            return rasterize(Path::new(clean), size);
+        if Path::new(path).is_absolute() && Path::new(path).is_file() {
+            return rasterize(Path::new(path), size);
         }
-        // Icon files are lowercase; reverse-DNS app ids often are not.
-        let lower = clean.to_lowercase();
-        let clean = lower.as_str();
+        // Icon names are case-sensitive (`CMakeSetup`) but window classes and
+        // app ids often are not, so try the name as written, then lowercased.
+        // A name may really end in `.desktop` (`com.bitwarden.desktop`), so
+        // the unstripped form comes first.
+        let stem = path.strip_suffix(".desktop").unwrap_or(path);
+        let mut names: Vec<String> = Vec::new();
+        for n in [path, stem] {
+            for n in [n.to_string(), n.to_lowercase()] {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        let lower = stem.to_lowercase();
+
         for dir in bundled_dirs() {
             for ext in ["svg", "png"] {
-                for candidate in [
-                    clean.to_string(),
-                    format!("{clean}.{ext}"),
-                    format!("{clean}.desktop.{ext}"),
-                ] {
-                    let p = dir.join(format!("{candidate}"));
+                for n in &names {
+                    let p = dir.join(format!("{n}.{ext}"));
                     if p.is_file() {
                         return rasterize(&p, size);
                     }
                 }
-                if let Some(alias) = ALIASES.iter().find(|(k, _)| *k == clean).map(|(_, v)| *v) {
+                if let Some(alias) = ALIASES.iter().find(|(k, _)| *k == lower).map(|(_, v)| *v) {
                     let p = dir.join(format!("{alias}.{ext}"));
                     if p.is_file() {
                         return rasterize(&p, size);
@@ -112,18 +118,29 @@ impl IconStore {
                 }
             }
         }
-        for alias in aliases_for(clean) {
-            if let Some(p) = self.find_in_themes(alias) {
+        for alias in aliases_for(&lower) {
+            if let Some(p) = self.find_in_themes(alias, size) {
                 return rasterize(&p, size);
             }
         }
-        if let Some(p) = self.find_in_themes(clean) {
-            return rasterize(&p, size);
+        for n in &names {
+            if let Some(p) = self.find_in_themes(n, size) {
+                return rasterize(&p, size);
+            }
         }
         // Reverse-DNS wrappers: "org.mozilla.firefox" -> "firefox".
-        if let Some(last) = clean.rsplit('.').next() {
-            if last != clean {
-                if let Some(p) = self.find_in_themes(last) {
+        if let Some(last) = lower.rsplit('.').next() {
+            if last != lower {
+                if let Some(p) = self.find_in_themes(last, size) {
+                    return rasterize(&p, size);
+                }
+            }
+        }
+        // The pre-theme fallback, where a few packages still put their icon.
+        for n in &names {
+            for ext in ["svg", "png"] {
+                let p = Path::new("/usr/share/pixmaps").join(format!("{n}.{ext}"));
+                if p.is_file() {
                     return rasterize(&p, size);
                 }
             }
@@ -131,21 +148,23 @@ impl IconStore {
         None
     }
 
-    fn find_in_themes(&self, name: &str) -> Option<PathBuf> {
-        for dir in &self.theme_dirs {
-            for sub in [
-                "scalable/apps",
-                "48x48/apps",
-                "64x64/apps",
-                "32x32/apps",
-                "24x24/apps",
-                "symbolic/apps",
-                "apps",
-            ] {
-                for ext in ["svg", "png"] {
-                    let p = dir.join(sub).join(format!("{name}.{ext}"));
-                    if p.is_file() {
-                        return Some(p);
+    /// The best file for `name`: a scalable one, else the smallest bitmap at
+    /// least `size` wide, else the largest there is. Monochrome symbolic icons
+    /// only when no theme has anything else.
+    fn find_in_themes(&self, name: &str, size: u32) -> Option<PathBuf> {
+        let mut sizes = BITMAP_SIZES.to_vec();
+        sizes.sort_by_key(|&s| (s < size, if s < size { u32::MAX - s } else { s }));
+        let mut subs = vec!["scalable/apps".to_string()];
+        subs.extend(sizes.iter().map(|s| format!("{s}x{s}/apps")));
+        subs.push("apps".to_string());
+        for subs in [subs, vec!["symbolic/apps".to_string()]] {
+            for dir in &self.theme_dirs {
+                for sub in &subs {
+                    for ext in ["svg", "png"] {
+                        let p = dir.join(sub).join(format!("{name}.{ext}"));
+                        if p.is_file() {
+                            return Some(p);
+                        }
                     }
                 }
             }
@@ -239,24 +258,39 @@ fn decode_png(bytes: &[u8], size: u32) -> Option<IconPx> {
         png::ColorType::Grayscale => 1,
         png::ColorType::Indexed => return None,
     };
-    // Nearest-neighbour downscale into a square, transparent padded canvas.
+    // Each target pixel averages the source box it covers (premultiplied), so
+    // a 512 px icon shrunk to a tile keeps its edges; upscaling takes the
+    // nearest pixel.
     let mut px = vec![0u32; (size * size) as usize];
+    let span = |i: u32, len: u32| {
+        let a = (i as u64 * len as u64 / size as u64) as u32;
+        let b = ((i as u64 + 1) * len as u64 / size as u64) as u32;
+        (a.min(len - 1), b.max(a + 1).min(len))
+    };
     for y in 0..size {
+        let (y0, y1) = span(y, h);
         for x in 0..size {
-            let sy = ((y as f32 / size as f32) * h as f32) as u32;
-            let sx = ((x as f32 / size as f32) * w as f32) as u32;
-            let i = ((sy.min(h - 1) * w + sx.min(w - 1)) as usize) * channels;
-            let (r, g, b, a) = match channels {
-                4 => (buf[i], buf[i + 1], buf[i + 2], buf[i + 3]),
-                3 => (buf[i], buf[i + 1], buf[i + 2], 255),
-                2 => (buf[i], buf[i], buf[i], buf[i + 1]),
-                _ => (buf[i], buf[i], buf[i], 255),
-            };
-            let a = a as u32;
-            px[(y * size + x) as usize] = a << 24
-                | ((r as u32 * a / 255) << 16)
-                | ((g as u32 * a / 255) << 8)
-                | (b as u32 * a / 255);
+            let (x0, x1) = span(x, w);
+            let mut sum = [0u64; 4];
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * w + sx) as usize * channels;
+                    let (r, g, b, a) = match channels {
+                        4 => (buf[i], buf[i + 1], buf[i + 2], buf[i + 3]),
+                        3 => (buf[i], buf[i + 1], buf[i + 2], 255),
+                        2 => (buf[i], buf[i], buf[i], buf[i + 1]),
+                        _ => (buf[i], buf[i], buf[i], 255),
+                    };
+                    let a = a as u64;
+                    sum[0] += a;
+                    sum[1] += r as u64 * a / 255;
+                    sum[2] += g as u64 * a / 255;
+                    sum[3] += b as u64 * a / 255;
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)) as u64;
+            let [a, r, g, b] = sum.map(|v| (v / n) as u32);
+            px[(y * size + x) as usize] = a << 24 | r << 16 | g << 8 | b;
         }
     }
     Some(IconPx {
@@ -264,4 +298,46 @@ fn decode_png(bytes: &[u8], size: u32) -> Option<IconPx> {
         h: size,
         px: Arc::new(px),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_png(path: &Path, side: u32) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(file, side, side);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![255u8; (side * side * 4) as usize])
+            .unwrap();
+    }
+
+    #[test]
+    fn finds_flatpak_mixed_case_and_large_only_icons() {
+        let root = std::env::temp_dir().join(format!("pilo-icons-{}", std::process::id()));
+        let apps = root.join("base/hicolor");
+        write_png(&apps.join("128x128/apps/org.example.Vault.desktop.png"), 4);
+        write_png(&apps.join("128x128/apps/SampleSetup.png"), 4);
+        write_png(&apps.join("512x512/apps/bigonly.png"), 4);
+        write_png(&apps.join("32x32/apps/sized.png"), 4);
+        write_png(&apps.join("256x256/apps/sized.png"), 4);
+        let store = IconStore::with_bases(&[root.join("base")]);
+        for name in [
+            "org.example.Vault.desktop",
+            "SampleSetup",
+            "bigonly",
+        ] {
+            assert!(store.get(name, 26).is_some(), "{name}");
+        }
+        assert!(store.get("missing-icon", 26).is_none());
+        // The smallest bitmap that covers the size wins, else the largest.
+        let pick = |size| store.find_in_themes("sized", size).unwrap();
+        assert!(pick(26).ends_with("32x32/apps/sized.png"));
+        assert!(pick(96).ends_with("256x256/apps/sized.png"));
+        assert!(pick(512).ends_with("256x256/apps/sized.png"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
