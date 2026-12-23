@@ -316,6 +316,16 @@ pub struct AudioState {
     pub mic_volume: f32,
     pub mic_muted: bool,
     pub mic_available: bool,
+    /// The source has been looked for: `mic_available` false means none.
+    pub mic_known: bool,
+}
+
+impl AudioState {
+    /// Whether the control center gives the microphone a row: not once it is
+    /// known to be missing.
+    pub fn mic_shown(&self) -> bool {
+        !self.mic_known || self.mic_available
+    }
 }
 
 impl Default for AudioState {
@@ -329,6 +339,7 @@ impl Default for AudioState {
             mic_volume: 0.0,
             mic_muted: false,
             mic_available: false,
+            mic_known: false,
         }
     }
 }

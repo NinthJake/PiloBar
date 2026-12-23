@@ -32,7 +32,8 @@ pub struct Snapshot {
 
 /// A brightness read (on open/startup) or a slider write.
 pub enum BrightnessCmd {
-    Refresh(String),
+    /// The sidebar's connector, then every connected output's.
+    Refresh(String, Vec<String>),
     Set {
         percent: u32,
         force: bool,
@@ -315,7 +316,7 @@ fn brightness_loop(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
         std::thread::sleep(Duration::from_millis(30));
         let cmd = shared.pending_brightness.lock().ok().and_then(|mut p| {
             let ready = match p.as_ref() {
-                Some(BrightnessCmd::Refresh(_)) => true,
+                Some(BrightnessCmd::Refresh(..)) => true,
                 Some(BrightnessCmd::Set { force, at, .. }) => {
                     *force || at.elapsed() >= Duration::from_millis(150)
                 }
@@ -329,9 +330,10 @@ fn brightness_loop(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
         });
         let Some(cmd) = cmd else { continue };
         let changed = match cmd {
-            BrightnessCmd::Refresh(connector) => {
-                let next = read_brightness(&connector);
+            BrightnessCmd::Refresh(connector, outputs) => {
+                let (mut next, detect) = read_brightness(&connector);
                 if let Ok(mut s) = shared.state.lock() {
+                    next.learn(&s.brightness, detect.as_deref(), &outputs);
                     if s.brightness != next {
                         s.brightness = next;
                         true
@@ -437,6 +439,7 @@ fn read_audio(full: bool) -> AudioState {
     }
 
     // Default source (microphone), same backends.
+    st.mic_known = true;
     if let Some(v) = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"]) {
         st.mic_available = true;
         parse_wpctl_volume(&v, &mut st.mic_volume, &mut st.mic_muted);
@@ -639,7 +642,7 @@ pub fn toggle_mic_mute(shared: &Shared) {
 /// rest. A cached number would then read (and write) the wrong screen while
 /// `getvcp` still succeeds. The number in the state is only reused for slider
 /// writes during the same open, never to skip this detect.
-fn read_brightness(connector: &str) -> BrightnessState {
+fn read_brightness(connector: &str) -> (BrightnessState, Option<String>) {
     let mut st = BrightnessState {
         connector: connector.to_string(),
         ready: true,
@@ -647,11 +650,11 @@ fn read_brightness(connector: &str) -> BrightnessState {
     };
     let Some(detect) = run("ddcutil", &["detect"]) else {
         st.hint = "ddcutil is not available".into();
-        return st;
+        return (st, None);
     };
     let Some(display) = brightness::parse_detect(&detect, connector) else {
         st.hint = format!("no DDC/CI display for {connector}");
-        return st;
+        return (st, Some(detect));
     };
     st.display = display;
     let Some((raw, max)) = run(
@@ -660,13 +663,13 @@ fn read_brightness(connector: &str) -> BrightnessState {
     )
     .and_then(|out| brightness::parse_vcp(&out)) else {
         st.hint = "this display did not answer DDC/CI".into();
-        return st;
+        return (st, Some(detect));
     };
     st.available = true;
     st.raw = raw;
     st.max = max;
     st.percent = brightness::percent_from_raw(raw, max);
-    st
+    (st, Some(detect))
 }
 
 /// Send a slider value to the display. Returns true when the state changed.
@@ -691,7 +694,7 @@ fn write_brightness(shared: &Shared, percent: u32) -> bool {
 }
 
 /// Ask for a fresh read of the display under `connector` (startup and open).
-pub fn brightness_refresh(shared: &Shared, connector: &str) {
+pub fn brightness_refresh(shared: &Shared, connector: &str, outputs: Vec<String>) {
     if connector.is_empty() {
         return;
     }
@@ -701,7 +704,7 @@ pub fn brightness_refresh(shared: &Shared, connector: &str) {
         s.brightness.reading(connector);
     }
     if let Ok(mut p) = shared.pending_brightness.lock() {
-        *p = Some(BrightnessCmd::Refresh(connector.to_string()));
+        *p = Some(BrightnessCmd::Refresh(connector.to_string(), outputs));
     }
 }
 

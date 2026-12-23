@@ -1,7 +1,7 @@
 //! The control center: a right-edge sidebar laid out like a phone's quick
 //! settings. The root has a header (avatar, name, host, four buttons), four
-//! split rows in two columns (Wi-Fi, Bluetooth, VPN, Energy), three slider
-//! pills (brightness, volume, microphone), the notification history and a
+//! split rows in two columns (Wi-Fi, Bluetooth, VPN, Energy), six quick tiles,
+//! one card of sliders (brightness, volume, microphone), the notification history and a
 //! date footer. Each row's chevron pushes a second page (Wi-Fi, Bluetooth,
 //! Sound, Energy, VPN) that slides in from the right; its back arrow pops it.
 //!
@@ -35,7 +35,7 @@ use crate::ui::render::font::Family;
 use crate::ui::scene::node::Pad;
 use crate::ui::scene::style::Insets;
 use crate::ui::scene::{
-    self, Align, Column, Corners, Frame, ImageNode, Item, Node, RectNode, Row, Stack, TextNode,
+    self, Align, Column, Corners, Frame, ImageNode, Item, Node, Place, RectNode, Row, Stack, TextNode,
 };
 use crate::ui::theme::{self, Feedback};
 
@@ -65,25 +65,25 @@ const HEAD_BTN_GAP: u32 = 2;
 const HEAD_SIDE: u32 = AVATAR + 3 * GAP + 4 * HEAD_BTN + 3 * HEAD_BTN_GAP;
 /// The power button's menu.
 const POWER_W: u32 = 200;
-/// One quick tile's round face, its cell (2 px around the face, exactly the
-/// 2 px focus ring, so it stays inside the cell and clear of neighbours) and
-/// the gap between cells (52 + 2 puts 6 px between the faces).
+/// One quick tile's round face and its cell (2 px around the face, exactly
+/// the 2 px focus ring).
 pub const TILE: u32 = 48;
 const TILE_CELL: u32 = 52;
-const TILE_GAP: u32 = 2;
-/// The gap between two tile faces.
-pub const TILE_FACE_GAP: u32 = 6;
+/// A slider row in the sliders' card.
+const SLIDER_H: u32 = 44;
+/// A leading icon's centre from a slider row's left end, and its `>`'s from
+/// the right: with the card's padding, the sidebar's 24 px grid lines.
+pub(crate) const SLIDER_EDGE: u32 = 18;
+/// The history list's inset in its card: its chips sit on the icon line.
+const HIST_PAD: u32 = 4;
 
-/// The six tile faces in the row's own coordinates (the row is centred in
-/// `inner`): 48 px circles, 6 px apart, equal margins at both ends.
+/// The six tile faces in the row's own coordinates: 48 px circles spread
+/// evenly from the split rows' left edge to their right edge.
 pub fn tile_cells(inner: u32) -> [Rect; 6] {
-    let cell = TILE_CELL;
-    let row_w = cell * 6 + TILE_GAP * 5;
-    let x0 = inner.saturating_sub(row_w) / 2;
+    let span = inner.saturating_sub(TILE);
     std::array::from_fn(|i| {
-        let cx = x0 + i as u32 * (cell + TILE_GAP);
-        let pad = (cell - TILE) / 2;
-        Rect::new(cx + pad, pad, TILE, TILE)
+        let x = (span * i as u32 * 2 + 5) / 10;
+        Rect::new(x, (TILE_CELL - TILE) / 2, TILE, TILE)
     })
 }
 
@@ -429,14 +429,14 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
         // so the rows and their × come after it (T20's rule).
         let notif = notifications_group(app, inner, rows);
         let notif_h = notif.measure(&ctx).h;
-        let list_w = inner.saturating_sub(BODY_PAD * 2);
+        let list_w = inner.saturating_sub(HIST_PAD * 2);
         place(
             &mut pinned,
             &crate::ui::scene::RectNode::new()
                 .size(list_w, list_h)
                 .tag(Target::DashHistory)
                 .into(),
-            Rect::new(PAD + BODY_PAD, top + GROUP_HEAD_H, list_w, list_h),
+            Rect::new(PAD + HIST_PAD, top + GROUP_HEAD_H, list_w, list_h),
             root_x,
         );
         place(
@@ -830,37 +830,7 @@ fn root_sections(app: &AppState, inner: u32) -> Node {
     let mut sections = Column::new().gap(GAP).align(Align::Stretch);
     sections = sections.child(split_grid(app, inner));
     sections = sections.child(quick_tiles(app, inner));
-    if app.model.brightness.available {
-        sections = sections.child(slider_pill_row(app, inner, 0));
-    } else {
-        let b = &app.model.brightness;
-        let hint = if b.hint.is_empty() {
-            "Brightness control is not available"
-        } else {
-            b.hint.as_str()
-        };
-        sections = sections.child(unavailable_row(
-            app,
-            inner,
-            0,
-            glyph::MONITOR,
-            "Brightness",
-            hint,
-        ));
-    }
-    sections = sections.child(slider_pill_row(app, inner, 1));
-    if app.model.audio.mic_available {
-        sections = sections.child(slider_pill_row(app, inner, 2));
-    } else {
-        sections = sections.child(unavailable_row(
-            app,
-            inner,
-            2,
-            glyph::MIC,
-            "Microphone",
-            "No microphone (PipeWire/pactl)",
-        ));
-    }
+    sections = sections.child(slider_card(app, inner));
     sections.into()
 }
 
@@ -946,22 +916,23 @@ fn tile_row_node(
     feedback: &dyn Fn(&Target) -> Feedback,
     inner: u32,
 ) -> Node {
-    let row_w = TILE_CELL * 6 + TILE_GAP * 5;
-    let side = inner.saturating_sub(row_w) / 2;
-    let mut row = Row::new().gap(TILE_GAP).align(Align::Start);
+    let cells = tile_cells(inner);
+    let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
     for (i, kind) in QuickKind::ALL.iter().enumerate() {
         let tile = snapshot.tile(*kind);
         let target = Target::DashQuick(*kind);
         let focused = focus == Some(DashFocus::Tile(*kind));
-        row = row.child(quick_tile(
+        let node = quick_tile(
             *kind,
             tile.state,
             ticks.get(i).copied().unwrap_or(0.0),
             focused,
             feedback(&target),
-        ));
+        );
+        let ring = (TILE_CELL - TILE) / 2;
+        stack = stack.child(Place::new(node).at(cells[i].x as i32 - ring as i32, 0));
     }
-    Pad::new(row).insets(Insets::xh(side, 0)).into()
+    Frame::new(stack).size(inner, TILE_CELL).into()
 }
 
 /// One round tile: a 48 px face centred in its 52 px cell, with a 2 px
@@ -1310,8 +1281,42 @@ pub fn set_slider_value(app: &mut AppState, i: usize, v: f32) {
     }
 }
 
-/// One slider pill (`i` in `SLIDER_RANGES` order).
-fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
+/// Whether slider `i` has a row: a monitor or a microphone that is not there
+/// has none. While the first answer is still coming the row holds its place.
+pub fn slider_shown(app: &AppState, i: usize) -> bool {
+    match i {
+        0 => app.model.brightness.shown(),
+        2 => app.model.audio.mic_shown(),
+        _ => true,
+    }
+}
+
+/// Whether slider `i` has a device to write to.
+pub fn slider_live(app: &AppState, i: usize) -> bool {
+    match i {
+        0 => app.model.brightness.available,
+        2 => app.model.audio.mic_available,
+        _ => true,
+    }
+}
+
+/// Brightness, volume and microphone in one card.
+fn slider_card(app: &AppState, inner: u32) -> Node {
+    let w = inner.saturating_sub(GAP * 2);
+    let mut col = Column::new().gap(GAP).align(Align::Stretch);
+    for i in (0..SLIDER_RANGES.len()).filter(|&i| slider_shown(app, i)) {
+        col = col.child(slider_row(app, w, i));
+    }
+    Frame::new(col)
+        .pad(GAP)
+        .size(inner, 0)
+        .radius(theme::SHAPE_LG)
+        .bg(theme::t().surface_container_high)
+        .into()
+}
+
+/// One slider row (`i` in `SLIDER_RANGES` order).
+fn slider_row(app: &AppState, width: u32, i: usize) -> Node {
     let value = slider_value(app, i);
     let percent = (value * 100.0).round().clamp(0.0, 999.0) as u32;
     let (glyph, muted_glyph, label, icon_target, track, muted) = match i {
@@ -1340,6 +1345,11 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
             app.model.audio.mic_muted,
         ),
     };
+    // Still reading: the pill is inert, and shows no number it has not read.
+    let live = slider_live(app, i);
+    let unread = !live && (i != 0 || app.model.brightness.max == 0);
+    let track = if live { track } else { Target::PanelBody };
+    let icon_target = icon_target.filter(|_| live);
     let action = Target::DashSliderAction(i);
     let hover_icon = icon_target
         .as_ref()
@@ -1348,11 +1358,13 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
     components::slider_pill(
         &app.fonts,
         components::SliderPill {
-            width: inner,
+            width,
+            height: SLIDER_H,
+            edge: SLIDER_EDGE,
             glyph: if muted { muted_glyph } else { glyph },
             label,
             percent,
-            text: None,
+            text: unread.then_some("…"),
             frac: app.dash_slider[i].value(),
             muted,
             focused: app.model.dashboard.focus == Some(DashFocus::Slider(i)),
@@ -1364,56 +1376,6 @@ fn slider_pill_row(app: &AppState, inner: u32, i: usize) -> Node {
             hover_action,
         },
     )
-}
-
-/// A 32 px `>` button with its own hover layer.
-fn more_button(app: &AppState, target: Target) -> Node {
-    let tk = theme::t();
-    let feedback = app.panel_feedback(&target);
-    let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
-    stack = stack.child(crate::ui::scene::RectNode::new().size(32, 32).tag(target));
-    if let Some(bg) = feedback.veil(tk.on_surface_variant) {
-        stack = stack.child(
-            crate::ui::scene::RectNode::new()
-                .size(32, 32)
-                .radius(theme::SHAPE_FULL)
-                .bg(bg),
-        );
-    }
-    stack = stack.child(
-        TextNode::new(glyph::RIGHT)
-            .size(config::FONT_CAPTION)
-            .family(Family::Mono)
-            .color(theme::mix(
-                tk.on_surface_variant,
-                tk.on_surface,
-                feedback.0 / 0.08,
-            )),
-    );
-    stack.into()
-}
-
-/// An unavailable brightness/microphone keeps its row, without a pill but
-/// still with its `>` (the Settings Displays page, or the sound page).
-fn unavailable_row(
-    app: &AppState,
-    inner: u32,
-    i: usize,
-    icon: &str,
-    title: &str,
-    hint: &str,
-) -> Node {
-    let tk = theme::t();
-    let head = plain_head(
-        app,
-        inner,
-        icon,
-        tk.on_surface_variant,
-        title,
-        hint,
-        Some(more_button(app, Target::DashSliderAction(i))),
-    );
-    group(inner, head, None)
 }
 
 /// A dashboard list row at the dense height, with hover from the input.
@@ -1493,17 +1455,17 @@ fn hint(text: &str) -> Node {
         .into()
 }
 
-/// Wrap a header row and an optional body in the M3 group surface.
-pub(crate) fn group(inner: u32, head: Node, body: Option<Node>) -> Node {
-    let mut col = Column::new().align(Align::Stretch).child(head);
-    if let Some(body) = body {
-        col = col.child(Pad::new(body).insets(Insets {
-            l: BODY_PAD,
-            r: BODY_PAD,
+/// Wrap the history's header row and list in the M3 group surface.
+fn group(inner: u32, head: Node, body: Node) -> Node {
+    let col = Column::new()
+        .align(Align::Stretch)
+        .child(head)
+        .child(Pad::new(body).insets(Insets {
+            l: HIST_PAD,
+            r: HIST_PAD,
             t: 4,
             b: 10,
         }));
-    }
     Frame::new(col)
         .size(inner, 0)
         .radius(theme::SHAPE_LG)
@@ -1529,8 +1491,8 @@ fn notifications_group(app: &AppState, inner: u32, rows: usize) -> Node {
         supporting,
         clear,
     );
-    let list = history_list(app, inner.saturating_sub(BODY_PAD * 2), rows);
-    group(inner, head, Some(list))
+    let list = history_list(app, inner.saturating_sub(HIST_PAD * 2), rows);
+    group(inner, head, list)
 }
 
 /// A small text button; the history is a convenience copy, so clearing needs
@@ -1543,8 +1505,11 @@ fn clear_all_button(app: &AppState) -> Node {
 /// The slot at the row's right: the age, replaced by the × while hovered.
 const TRAIL_W: u32 = 36;
 /// Room taken beside the text: insets, the 32 px chip and the row's three gaps
-/// (a spacer has one on each side).
-const ROW_SIDE: u32 = 32 + 32 + 3 * 12;
+/// (a spacer has one on each side). The chip's centre is on the icon line and
+/// the trailing slot's on the chevrons'.
+const ROW_INSET_L: u32 = 4;
+const ROW_INSET_R: u32 = 2;
+const ROW_SIDE: u32 = ROW_INSET_L + ROW_INSET_R + 32 + 3 * theme::SPACE_SM;
 
 /// The open row's wrapped body and its height. The body is wrapped over the
 /// text column (a long word is elided) and cut to what the list can hold.
@@ -1717,10 +1682,15 @@ fn history_row(
             (Align::Center, NOTIF_ROW_H)
         }
     };
-    let mut row = Row::new().gap(theme::SPACE_MD).align(align);
+    let mut row = Row::new().gap(theme::SPACE_SM).align(align);
     row = row.child(leading).child(text).spacer().child(trail);
     let mut f = Frame::new(row)
-        .insets(Insets::xh(theme::SPACE_LG, if body.is_some() { 8 } else { 0 }))
+        .insets(Insets {
+            l: ROW_INSET_L,
+            r: ROW_INSET_R,
+            t: if body.is_some() { 8 } else { 0 },
+            b: if body.is_some() { 8 } else { 0 },
+        })
         .size(inner, height.max(NOTIF_ROW_H))
         .radius(theme::SHAPE_SM)
         .tag(Target::DashHistoryRow(index));
@@ -1895,26 +1865,26 @@ mod tests {
         let inner = config::DASH_W - 2 * PAD;
         let snap = snapshot_of([QuickState::Off; 6]);
         let node = tile_row_node(&snap, &[0.0; 6], None, &|_| Feedback::default(), inner);
-        let items = scene::layout(&node, Rect::new(0, 0, inner, TILE_CELL), &fonts);
+        // Laid out where the sidebar puts it (the end cells' rings reach into
+        // the padding), then read back in the row's coordinates.
+        let mut items = scene::layout(&node, Rect::new(PAD, 0, inner, TILE_CELL), &fonts);
+        shift_x(&mut items, -(PAD as i32));
         let cells = tile_cells(inner);
-        let mut prev_right: Option<u32> = None;
+        let mut gaps = Vec::new();
         for (i, kind) in QuickKind::ALL.iter().enumerate() {
             let r = tagged(&items, &Target::DashQuick(*kind))
                 .unwrap_or_else(|| panic!("{kind:?} has its tile"));
             assert_eq!(r, cells[i], "{kind:?}");
-            assert_eq!((r.w, r.h), (TILE, TILE));
-            assert!(r.x + r.w <= inner, "{r:?} stays inside the column");
-            assert_eq!((r.y, r.h), (2, TILE), "faces share one centred line");
-            if let Some(pr) = prev_right {
-                assert_eq!(r.x - pr, TILE_FACE_GAP, "even gap before {kind:?}");
-                assert!(r.x >= pr, "hit targets never overlap");
+            assert_eq!((r.y, r.w, r.h), (2, TILE, TILE), "faces share one line");
+            if i > 0 {
+                gaps.push(r.x - cells[i - 1].right());
             }
-            prev_right = Some(r.right());
         }
-        let first = cells[0];
-        let last = cells[5];
-        assert_eq!(first.x, inner - last.right(), "the row is centred");
-        assert_eq!(first.x - 0, inner - last.right());
+        // The row's ends are the split rows' ends, the gaps even to a pixel.
+        assert_eq!(cells[0].x, split_cells(inner)[0].x);
+        assert_eq!(cells[5].right(), split_cells(inner)[1].right());
+        assert!(gaps.iter().max().unwrap() - gaps.iter().min().unwrap() <= 1, "{gaps:?}");
+        assert!(*gaps.iter().min().unwrap() >= 4, "the two focus rings stay apart");
     }
 
     #[test]
@@ -2196,16 +2166,10 @@ mod tests {
             _ => None,
         });
         assert_eq!(ring, Some((2.0, tk.primary)));
-        // The ring fills the cell and sits 2 px outside the face; with the
-        // cells TILE_GAP apart it never reaches the neighbouring face.
+        // The ring fills the cell and sits 2 px outside the face.
         let face = tagged(&items, &Target::DashQuick(QuickKind::Dark)).expect("tile face");
         assert_eq!((face.x, face.y), (2, 2));
         assert_eq!(TILE_CELL - (face.x + face.w), 2, "ring is even around the face");
-        let inner = config::DASH_W - 2 * PAD;
-        let cells = tile_cells(inner);
-        assert_eq!(cells[1].x - cells[0].right(), TILE_FACE_GAP);
-        assert_eq!(TILE_FACE_GAP, 6, "faces stay clear for the two 2 px rings");
-        assert!(TILE_GAP >= 2, "neighbouring rings keep at least 2 px between them");
     }
 
     #[test]

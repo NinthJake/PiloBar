@@ -620,7 +620,8 @@ impl AppState {
         // frame loop (ddcutil takes ~650 ms per display).
         let i = self.focused_output();
         if let Some(name) = self.outs.get(i).map(|o| o.name.clone()) {
-            services::brightness_refresh(&self.services, &name);
+            let outputs = self.output_names();
+            services::brightness_refresh(&self.services, &name, outputs);
         }
         // Decode the visible history icons once, so the first dashboard open
         // does not stall on SVG/PNG rasterization.
@@ -1481,10 +1482,19 @@ impl AppState {
                 .get(out_idx)
                 .map(|o| o.name.clone())
                 .unwrap_or_default();
-            services::brightness_refresh(&self.services, &connector);
+            let outputs = self.output_names();
+            services::brightness_refresh(&self.services, &connector, outputs);
         }
         self.apply_dashboard_zone();
         self.dirty_all();
+    }
+
+    fn output_names(&self) -> Vec<String> {
+        self.outs
+            .iter()
+            .filter(|o| o.connected)
+            .map(|o| o.name.clone())
+            .collect()
     }
 
     pub fn close_panel(&mut self) {

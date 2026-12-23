@@ -37,14 +37,15 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   four split rows in two columns (`components::split_row`: a filled circle
   with the icon, two lines of text and a `>`; the leading part toggles the
   radio, the chevron opens the row's page) for Wi-Fi, Bluetooth, VPN (a greyed
-  placeholder that answers nothing) and Energy, three full-width slider pills
+  placeholder that answers nothing) and Energy, one card of slider pills
   (`components::slider_pill`: fill clipped to the pill, handle tick, quarter
   ticks, percentage, and a trailing `>` (brightness opens the Settings window
   on Displays; volume and microphone push the Sound page), the notification
   history (`$XDG_STATE_HOME/pilo/notifications.json`, cap 100) and a footer
   with today's date and a greyed `Tasks: 0`. Between the split rows and the
-  slider pills is a centred row of six 48 px quick tiles (airplane, do not
-  disturb, dark theme, keep awake, night light, screenshot; 6 px gaps,
+  slider card is a row of six 48 px quick tiles (airplane, do not
+  disturb, dark theme, keep awake, night light, screenshot), the outer faces
+  on the split rows' left and right edges and the gaps even to a pixel,
   `panels::dashboard::tile_cells`) reading `quick::snapshot()` every frame: On
   is the primary circle with `on_primary` ink, Off the tonal secondary
   container, Unavailable greyed and ignoring presses. Each tile eases between
@@ -55,6 +56,19 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   split-row circles, header buttons, default avatar) use
   `TextNode::center_ink()` so the drawn ink, not the advance/line box, is
   centred in the circle.
+  - One grid for both sidebar faces: leading icons centre 24 px
+    (`components::SPLIT_EDGE`) from the content's left edge and every `>` or
+    chevron 24 px from its right edge. The slider card (`slider_card`) pads by
+    `GAP` around 44 px pills, so it passes `edge: SLIDER_EDGE` (18) to
+    `slider_pill`; settings' slider pills use the same edge.
+  - A slider row without a device is left out of the card and the focus order
+    (`slider_shown`; the volume row always stays). A row not read yet keeps its
+    place, inert with "…", so nothing moves when the read lands
+    (`slider_live` says whether it takes input). Microphone presence is
+    `AudioState::mic_shown()`. A DDC read takes ~650 ms, so
+    `BrightnessState::shown()` remembers per connector what `ddcutil detect`
+    listed for every output (`learn`), starting with the startup read; while a
+    read is in flight the last answer decides.
   - The pencil turns the name into a field; Enter or the pencil again saves it
     in `settings.json` as `dash_name` (empty means the account's name again),
     Escape discards it. The gear switches the open sidebar to its Settings
@@ -117,6 +131,7 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   network/sound icons or `toggle dashboard` switch it back to Control),
   `pilo toggle settings-window` and the footer's "All settings…" open the
   window. The
+  seven groups are one card, a list with thin dividers. The
   structure is `src/settings_groups.rs`, shared with the window: seven
   `Group`s (Appearance, Bar, Clock & calendar, Launcher, Displays, System,
   Pilo), each with sub-`Page`s (the window's heading tabs), and one
