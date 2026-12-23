@@ -38,6 +38,8 @@ pub struct Client {
     pub w: i32,
     pub h: i32,
     pub pid: i32,
+    /// `focusHistoryID`: 0 is the window focused last, higher is longer ago.
+    pub focus_history: i32,
 }
 
 impl Client {
@@ -570,6 +572,7 @@ fn query(state: &Arc<Mutex<CompState>>) {
                 w: c["size"][0].as_i64().unwrap_or(0) as i32,
                 h: c["size"][1].as_i64().unwrap_or(0) as i32,
                 pid: c["pid"].as_i64().unwrap_or(0) as i32,
+                focus_history: c["focusHistoryID"].as_i64().unwrap_or(i64::from(i32::MAX)) as i32,
             });
         }
     }

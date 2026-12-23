@@ -335,13 +335,23 @@ impl AppState {
         }
     }
 
-    pub fn launch_hit(&mut self, hit: crate::model::LauncherItem) {
+    /// Act on a launcher entry: an open app is switched to unless `new` asks
+    /// for another instance.
+    pub fn launch_hit(&mut self, hit: crate::model::LauncherItem, new: bool) {
         use crate::model::LauncherItem;
         match hit {
             LauncherItem::App(hit) => {
                 if let Some(app) = self.model.apps.get(hit.app).cloned() {
-                    crate::bar::launcher_data::launch(&app);
-                    crate::settings::record_launch(&app.id);
+                    match self.model.app_windows().remove(&hit.app).filter(|_| !new) {
+                        Some(window) => {
+                            crate::services::compositor::focus_window(&window);
+                            crate::settings::record_use(&app.id);
+                        }
+                        None => {
+                            crate::bar::launcher_data::launch(&app);
+                            crate::settings::record_launch(&app.id);
+                        }
+                    }
                 }
             }
             LauncherItem::AllApps => {
@@ -432,6 +442,10 @@ impl AppState {
             // without a click (a notification, a tool, a window closing).
             self.dirty_all();
             self.refresh_launcher_icons();
+            // Which apps are running can have changed.
+            if self.model.panel == Some(Panel::Launcher) {
+                self.refresh_launcher_results();
+            }
         }
     }
 
@@ -1706,6 +1720,7 @@ impl AppState {
             LauncherView::AllApps => LauncherView::AllApps,
             _ => LauncherView::Home,
         };
+        let windows = self.model.app_windows();
         let (items, sections) = crate::bar::launcher_data::Listing {
             apps: &self.model.apps,
             query: &self.model.launcher_query,
@@ -1715,7 +1730,7 @@ impl AppState {
             sort: crate::settings::launcher_sort(),
             usage: &crate::settings::usage(),
             pinned: &crate::settings::pinned(),
-            running: &|_| false,
+            running: &|app| windows.contains_key(&app),
         }
         .build();
         let chosen = self.model.launcher_results.get(self.model.launcher_sel);

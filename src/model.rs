@@ -952,6 +952,24 @@ impl Model {
         })
     }
 
+    /// The most recently used window of each running app, by index in
+    /// `apps`: what the taskbar groups under it.
+    pub fn app_windows(&self) -> std::collections::HashMap<usize, String> {
+        let mut used: std::collections::HashMap<usize, (i32, &str)> = Default::default();
+        for g in self.task_groups() {
+            let Some(app) = g.app else { continue };
+            for c in g.windows.iter().filter_map(|&i| self.comp.clients.get(i)) {
+                let best = used.entry(app).or_insert((c.focus_history, &c.address));
+                if c.focus_history < best.0 {
+                    *best = (c.focus_history, &c.address);
+                }
+            }
+        }
+        used.into_iter()
+            .map(|(app, (_, address))| (app, address.to_string()))
+            .collect()
+    }
+
     pub fn active_client(&self) -> Option<&crate::services::compositor::Client> {
         let addr = self.comp.active.as_deref()?;
         self.comp.clients.iter().find(|c| c.address == addr)
@@ -1189,5 +1207,45 @@ mod tests {
         assert_eq!(Panel::from_key("network"), Some(Panel::Network));
         assert_eq!(Panel::from_key("sound"), Some(Panel::Sound));
         assert_eq!(Panel::from_key("nonsense"), None);
+    }
+}
+
+#[cfg(test)]
+mod app_window_tests {
+    use super::*;
+    use crate::services::compositor::Client;
+
+    #[test]
+    fn a_running_app_is_its_most_recently_used_window() {
+        let client = |address: &str, class: &str, focus_history| Client {
+            address: address.into(),
+            class: class.into(),
+            mapped: true,
+            focus_history,
+            ..Client::default()
+        };
+        let mut model = Model::new();
+        model.apps = ["term", "editor"]
+            .map(|n| DesktopApp {
+                id: format!("{n}.desktop"),
+                name: n.into(),
+                exec: "true".into(),
+                icon: String::new(),
+                comment: String::new(),
+                generic_name: String::new(),
+                keywords: String::new(),
+                terminal: false,
+                flatpak: None,
+                actions: Vec::new(),
+            })
+            .into();
+        model.comp.clients = vec![
+            client("0x1", "term", 4),
+            client("0x2", "term", 1),
+            client("0x3", "other", 0),
+        ];
+        let windows = model.app_windows();
+        assert_eq!(windows.get(&0).map(String::as_str), Some("0x2"));
+        assert_eq!(windows.len(), 1);
     }
 }

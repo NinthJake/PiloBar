@@ -1282,11 +1282,11 @@ impl AppState {
             }
             Target::Launch(i) => {
                 if let Some(hit) = self.model.launcher_results.get(i).cloned() {
-                    self.launch_hit(hit);
+                    self.launch_hit(hit, false);
                 }
             }
             Target::LaunchAll => {
-                self.launch_hit(crate::model::LauncherItem::AllApps);
+                self.launch_hit(crate::model::LauncherItem::AllApps, false);
             }
             Target::LaunchAction(i, action) => self.launch_item_action(i, action),
             Target::LaunchPin(_) => {}
@@ -1678,7 +1678,8 @@ impl AppState {
                 if let Some(action) = self.model.launcher_action {
                     self.launch_item_action(sel, action);
                 } else if let Some(hit) = self.model.launcher_results.get(sel).cloned() {
-                    self.launch_hit(hit);
+                    let new = self.keyboard.shift();
+                    self.launch_hit(hit, new);
                 }
             }
             Key::Down => self.launcher_vertical(true),

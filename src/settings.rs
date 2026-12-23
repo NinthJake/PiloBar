@@ -497,6 +497,16 @@ pub fn pinned() -> Vec<String> {
 
 /// Record a launch for the frequent/recent launcher ordering.
 pub fn record_launch(id: &str) {
+    record(id, 1);
+}
+
+/// Record that an open app was switched to: it was used just now, but not
+/// launched, so it counts for "recent" and not for "frequent".
+pub fn record_use(id: &str) {
+    record(id, 0);
+}
+
+fn record(id: &str, launches: u64) {
     let last = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -504,7 +514,7 @@ pub fn record_launch(id: &str) {
     let key = id.trim_end_matches(".desktop").to_string();
     update(|s| {
         let e = s.usage.entry(key).or_default();
-        e.count += 1;
+        e.count += launches;
         e.last = last;
     });
 }
