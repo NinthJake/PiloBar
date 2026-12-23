@@ -426,6 +426,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   stale cache entry cannot be tapped. Battery `info` runs only for paired
   connected devices. Wi-Fi/Bluetooth lists show 5/4 rows and scroll with the
   wheel when longer.
+- **A dead thread's wake pipe is hung up, not quiet.** `poll()` reports
+  `POLLHUP` on it for ever, so the main loop drops a source that is hung up
+  with nothing left to read (`hung_up` in `src/main.rs`); for notifications
+  that also drops the daemon (session bus lost, or none at start).
 - **Service threads sleep until their next deadline.** The services worker
   and the DDC thread wait on a `services::Kick`, the notification thread in
   `poll()` on the bus and its command pipe. Anything that changes what is due

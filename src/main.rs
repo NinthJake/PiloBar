@@ -40,7 +40,7 @@ fn load_first(paths: &[&str]) -> Option<Painter> {
     paths.iter().find_map(|p| Painter::new(p).ok())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Src {
     Wayland,
     Tick,
@@ -123,6 +123,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tfd = timerfd_1hz();
     let wl_fd = conn.backend().poll_fd().as_raw_fd();
     let mut last = monotonic_ns();
+    let mut dead: Vec<Src> = Vec::new();
 
     loop {
         if STOP.load(Ordering::Relaxed) {
@@ -152,6 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Some(s) = control.as_ref() {
             srcs.push((Src::Control, s.fd(), libc::POLLIN));
         }
+        srcs.retain(|(src, _, _)| !dead.contains(src));
 
         let mut pfds: Vec<libc::pollfd> = srcs
             .iter()
@@ -250,6 +252,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                 c.serve(|cmd| app.handle_ipc(cmd));
             }
         }
+        // A thread that is gone leaves its wake pipe readable for ever, so
+        // poll() would never sleep again: stop listening to it. A lost
+        // compositor connection ends the loop above instead.
+        for (&(src, _, _), p) in srcs.iter().zip(&pfds) {
+            if src == Src::Wayland || !hung_up(p.revents) {
+                continue;
+            }
+            if src == Src::Notifications {
+                // Its thread has already said why.
+                app.notif = None;
+            } else {
+                eprintln!("pilo: the {src:?} thread stopped");
+                dead.push(src);
+            }
+        }
 
         if app.keyboard.repeating() {
             for k in app.keyboard.due(Instant::now()) {
@@ -270,6 +287,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     services::quick::shutdown();
     Ok(())
+}
+
+/// Nothing left to read and nobody left to write.
+fn hung_up(revents: i16) -> bool {
+    revents & libc::POLLIN == 0 && revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 extern "C" fn on_sig(_: i32) {
@@ -297,3 +319,32 @@ fn timerfd_1hz() -> i32 {
 
 #[allow(dead_code)]
 fn _unused(_: Instant, _: Duration) {}
+
+#[cfg(test)]
+mod tests {
+    use super::hung_up;
+
+    /// What a wake pipe reports as its thread writes, exits and is drained.
+    #[test]
+    fn a_pipe_is_hung_up_only_once_it_is_drained() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let revents = || {
+            let mut p = libc::pollfd {
+                fd: fds[0],
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut p, 1, 0) };
+            p.revents
+        };
+        assert!(!hung_up(revents()));
+        unsafe { libc::write(fds[1], [1u8].as_ptr().cast(), 1) };
+        unsafe { libc::close(fds[1]) };
+        assert!(!hung_up(revents()), "the last byte is still to be read");
+        let mut b = [0u8; 1];
+        unsafe { libc::read(fds[0], b.as_mut_ptr().cast(), 1) };
+        assert!(hung_up(revents()));
+        unsafe { libc::close(fds[0]) };
+    }
+}

@@ -60,10 +60,24 @@ impl Shared {
     }
 
     fn push(&self, cmd: Cmd) {
+        // With the thread gone nobody would ever drain the queue.
+        if self.wake_daemon.lock().is_ok_and(|w| w.is_none()) {
+            return;
+        }
         if let Ok(mut q) = self.commands.lock() {
             q.push(cmd);
         }
         self.wake_daemon();
+    }
+
+    /// The thread is ending: forget what was queued for it.
+    fn daemon_gone(&self) {
+        if let Ok(mut w) = self.wake_daemon.lock() {
+            *w = None;
+        }
+        if let Ok(mut q) = self.commands.lock() {
+            q.clear();
+        }
     }
 }
 
@@ -101,8 +115,9 @@ pub fn start() -> Option<Daemon> {
     std::thread::Builder::new()
         .name("notifications".into())
         .spawn(move || {
-            if let Err(e) = run(sh, write, woken, sp) {
+            if let Err(e) = run(sh.clone(), write, woken, sp) {
                 eprintln!("pilo: notification daemon: {e}");
+                sh.daemon_gone();
             }
         })
         .ok()?;
