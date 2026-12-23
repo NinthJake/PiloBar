@@ -7,6 +7,7 @@
 //! pipe has something for it.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -247,7 +248,10 @@ fn handle(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
     let iface = msg.interface().map(|i| i.to_string()).unwrap_or_default();
-    if iface != "org.freedesktop.Notifications" {
+    // A call may leave the interface out; then the member alone picks it.
+    let ours = iface == IFACE || (iface.is_empty() && METHODS.contains(&member.as_str()));
+    if !ours {
+        let _ = conn.send(other_call(msg, &iface, &member));
         return Ok(());
     }
     match member.as_str() {
@@ -342,10 +346,117 @@ fn handle(
             );
         }
         _ => {
-            let _ = conn.send(msg.method_return());
+            let _ = conn.send(unknown_method(msg, &member));
         }
     }
     Ok(())
+}
+
+const PATH: &str = "/org/freedesktop/Notifications";
+const IFACE: &str = "org.freedesktop.Notifications";
+const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
+const PEER: &str = "org.freedesktop.DBus.Peer";
+const METHODS: [&str; 4] = [
+    "Notify",
+    "CloseNotification",
+    "GetCapabilities",
+    "GetServerInformation",
+];
+
+/// The interfaces at [`PATH`]: exactly what [`handle`] answers and signals.
+const INTERFACES: &str = r#"  <interface name="org.freedesktop.Notifications">
+    <method name="Notify">
+      <arg name="app_name" type="s" direction="in"/>
+      <arg name="replaces_id" type="u" direction="in"/>
+      <arg name="app_icon" type="s" direction="in"/>
+      <arg name="summary" type="s" direction="in"/>
+      <arg name="body" type="s" direction="in"/>
+      <arg name="actions" type="as" direction="in"/>
+      <arg name="hints" type="a{sv}" direction="in"/>
+      <arg name="expire_timeout" type="i" direction="in"/>
+      <arg name="id" type="u" direction="out"/>
+    </method>
+    <method name="CloseNotification">
+      <arg name="id" type="u" direction="in"/>
+    </method>
+    <method name="GetCapabilities">
+      <arg name="capabilities" type="as" direction="out"/>
+    </method>
+    <method name="GetServerInformation">
+      <arg name="name" type="s" direction="out"/>
+      <arg name="vendor" type="s" direction="out"/>
+      <arg name="version" type="s" direction="out"/>
+      <arg name="spec_version" type="s" direction="out"/>
+    </method>
+    <signal name="NotificationClosed">
+      <arg name="id" type="u"/>
+      <arg name="reason" type="u"/>
+    </signal>
+    <signal name="ActionInvoked">
+      <arg name="id" type="u"/>
+      <arg name="action_key" type="s"/>
+    </signal>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg name="xml_data" type="s" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+    <method name="GetMachineId">
+      <arg name="machine_uuid" type="s" direction="out"/>
+    </method>
+  </interface>
+"#;
+
+/// The introspection document for `path`: the object itself, or for a parent
+/// of it the next node down, so a client can walk there from `/`.
+fn introspection(path: &str) -> Option<String> {
+    let body = if path == PATH {
+        INTERFACES.to_string()
+    } else {
+        let rest = PATH.strip_prefix(path.trim_end_matches('/'))?;
+        let child = rest.strip_prefix('/')?.split('/').next()?;
+        format!("  <node name=\"{child}\"/>\n")
+    };
+    Some(format!(
+        "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n \
+         \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n{body}</node>\n"
+    ))
+}
+
+/// The answer to a call outside the notification interface: every call gets
+/// one, or its sender waits for a timeout.
+fn other_call(msg: &Message, iface: &str, member: &str) -> Message {
+    match (iface, member) {
+        (INTROSPECTABLE | "", "Introspect") => {
+            let path = msg.path().map(|p| p.to_string()).unwrap_or_default();
+            match introspection(&path) {
+                Some(xml) => msg.method_return().append1(xml),
+                None => error(msg, "UnknownObject", &format!("no object {path}")),
+            }
+        }
+        (PEER | "", "Ping") => msg.method_return(),
+        (PEER | "", "GetMachineId") => match std::fs::read_to_string("/etc/machine-id") {
+            Ok(id) => msg.method_return().append1(id.trim()),
+            Err(e) => error(msg, "Failed", &e.to_string()),
+        },
+        (INTROSPECTABLE | PEER | "", _) => unknown_method(msg, member),
+        _ => error(msg, "UnknownInterface", &format!("no interface {iface}")),
+    }
+}
+
+fn unknown_method(msg: &Message, member: &str) -> Message {
+    error(msg, "UnknownMethod", &format!("no method {member}"))
+}
+
+/// An `org.freedesktop.DBus.Error.*` reply to `msg`.
+fn error(msg: &Message, name: &str, text: &str) -> Message {
+    let name = format!("org.freedesktop.DBus.Error.{name}");
+    // Neither can hold a NUL: both are built from D-Bus strings.
+    let text = CString::new(text).unwrap_or_default();
+    msg.error(&name.into(), &text)
 }
 
 pub fn expire(id: u32) {
@@ -381,4 +492,57 @@ pub fn take_closed(shared: &Shared) -> Vec<u32> {
         .lock()
         .map(|mut q| q.drain(..).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(path: &str, iface: &str, member: &str) -> Message {
+        // `iface` empty stands for a call that left it out: the message
+        // itself needs a valid name, and `other_call` only reads `iface`.
+        let named = if iface.is_empty() { IFACE } else { iface };
+        let mut msg = Message::new_method_call(IFACE, path, named, member).unwrap();
+        msg.set_serial(1);
+        other_call(&msg, iface, member)
+    }
+
+    fn error_name(mut reply: Message) -> String {
+        reply.as_result().unwrap_err().name().unwrap().to_string()
+    }
+
+    #[test]
+    fn introspection_walks_down_to_the_object() {
+        for (path, child) in [
+            ("/", "org"),
+            ("/org", "freedesktop"),
+            ("/org/freedesktop", "Notifications"),
+        ] {
+            let xml = introspection(path).unwrap();
+            assert!(xml.contains(&format!("<node name=\"{child}\"/>")), "{xml}");
+        }
+        assert!(introspection("/org/free").is_none());
+        assert!(introspection("/org/freedesktop/Notifications/x").is_none());
+        let xml = introspection(PATH).unwrap();
+        for m in METHODS {
+            assert!(xml.contains(&format!("<method name=\"{m}\">")), "{m}");
+        }
+    }
+
+    #[test]
+    fn every_other_call_gets_a_reply_or_an_error() {
+        let mut ping = call(PATH, PEER, "Ping");
+        assert!(ping.as_result().is_ok());
+        let unknown = "org.freedesktop.DBus.Error.UnknownMethod";
+        assert_eq!(error_name(call(PATH, PEER, "Pong")), unknown);
+        assert_eq!(error_name(call(PATH, "", "Nothing")), unknown);
+        assert_eq!(
+            error_name(call(PATH, "org.freedesktop.DBus.Properties", "GetAll")),
+            "org.freedesktop.DBus.Error.UnknownInterface"
+        );
+        assert_eq!(
+            error_name(call("/nope", INTROSPECTABLE, "Introspect")),
+            "org.freedesktop.DBus.Error.UnknownObject"
+        );
+    }
 }
