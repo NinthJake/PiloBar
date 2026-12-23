@@ -296,6 +296,9 @@ pub const SPLIT_TRAIL_W: u32 = 36;
 /// The leading icon's circle, and the inset it sits in.
 pub const SPLIT_CIRCLE: u32 = 36;
 const SPLIT_INSET: u32 = 6;
+/// The chevron's centre from the row's right end: as far in as the circle's
+/// centre is from the left.
+pub const SPLIT_EDGE: u32 = SPLIT_INSET + SPLIT_CIRCLE / 2;
 
 pub fn split_row(fonts: &crate::ui::render::font::FontSet, r: SplitRow) -> Node {
     let t = theme::t();
@@ -419,11 +422,13 @@ pub fn split_row(fonts: &crate::ui::render::font::FontSet, r: SplitRow) -> Node 
                 TextNode::new(crate::config::glyph::RIGHT)
                     .size(config::FONT_CAPTION)
                     .family(Family::Mono)
-                    .color(chevron_ink),
+                    .color(chevron_ink)
+                    .width(20)
+                    .center_ink(),
             )
-            .size(SPLIT_TRAIL_W, h),
+            .size(20, h),
         )
-        .at(lead_w as i32, 0),
+        .at(w as i32 - SPLIT_EDGE as i32 - 10, 0),
     );
 
     Frame::new(stack)
@@ -562,6 +567,9 @@ fn slider_inset_parts(
 /// quarter ticks, a right-aligned percentage and an optional trailing `>`.
 pub struct SliderPill<'a> {
     pub width: u32,
+    pub height: u32,
+    /// The icon's centre from the left edge, and the `>`'s from the right.
+    pub edge: u32,
     pub glyph: &'a str,
     pub label: &'a str,
     /// The real value shown at the right (may exceed 100 for volume).
@@ -582,8 +590,10 @@ pub struct SliderPill<'a> {
 
 pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> Node {
     let t = theme::t();
-    let h = 52u32;
+    let h = p.height;
     let w = p.width.max(120);
+    let button_y = (h.saturating_sub(32) / 2) as i32;
+    let action_x = w.saturating_sub(p.edge + 16) as i32;
     let frac = p.frac.clamp(0.0, 1.0);
     let fill_w = (w as f32 * frac).round() as u32;
     // The icon and the percentage cross the fill edge, so they use the
@@ -595,15 +605,15 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
     } else {
         t.on_surface
     };
-    // Right edge: 16 pad, the 32 px action (+ its divider and gaps) when
-    // present, then the 44 px percentage.
-    let action_w = if p.action.is_some() {
-        32 + 8 + 1 + 8
+    // Right edge: the 32 px action (+ its divider and gaps) when present,
+    // else the margin the icon's ink has on the left; then the percentage.
+    let right = if p.action.is_some() {
+        p.edge + 16 + 8 + 1 + 8
     } else {
-        0
+        p.edge.saturating_sub(10)
     };
-    let percent_x = w.saturating_sub(16 + 44 + action_w);
-    let label_x = 16 + 20 + 8;
+    let percent_x = w.saturating_sub(right + 44);
+    let label_x = p.edge + 24;
     let label_w = percent_x.saturating_sub(8 + label_x);
     let label = fit(fonts, p.label, theme::TYPE_TITLE_MEDIUM, label_w);
 
@@ -673,14 +683,16 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
                     .family(Family::Mono)
                     .color(icon_ink)
                     .width(20)
-                    .halign(HAlign::Center),
+                    .center_ink(),
             )
             .size(20, h),
         )
-        .at(16, 0),
+        .at(p.edge as i32 - 10, 0),
     );
     if let Some(it) = p.icon_target {
-        stack = stack.child(Place::new(RectNode::new().size(32, 32).tag(it)).at(10, 10));
+        stack = stack.child(
+            Place::new(RectNode::new().size(32, 32).tag(it)).at(p.edge as i32 - 16, button_y),
+        );
     }
     stack = stack.child(
         Place::new(
@@ -715,7 +727,7 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
     );
     if let Some(action) = p.action {
         // 8 px gap, 1 px divider 20 px tall, 8 px gap, the 32 px action.
-        let div_x = w.saturating_sub(16 + 32 + 8 + 1) as i32;
+        let div_x = action_x - 8 - 1;
         stack = stack.child(
             Place::new(RectNode::new().size(1, 20).bg(t.outline_variant))
                 .at(div_x, (h as i32 - 20) / 2),
@@ -728,7 +740,7 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
                         .radius(theme::SHAPE_FULL)
                         .bg(config::alpha(t.on_surface_variant, Layer::HOVER)),
                 )
-                .at(w as i32 - 48, 10),
+                .at(action_x, button_y),
             );
         }
         stack = stack.child(
@@ -741,14 +753,16 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
                             t.primary
                         } else {
                             t.on_surface
-                        }),
+                        })
+                        .width(32)
+                        .center_ink(),
                 )
                 .size(32, h),
             )
-            .at(w as i32 - 48, 0),
+            .at(action_x, 0),
         );
-        stack =
-            stack.child(Place::new(RectNode::new().size(32, 32).tag(action)).at(w as i32 - 48, 10));
+        stack = stack
+            .child(Place::new(RectNode::new().size(32, 32).tag(action)).at(action_x, button_y));
     }
     // Focus ring at the pill's rim (the content is inset enough not to touch).
     if p.focused {
@@ -1184,6 +1198,8 @@ mod tests {
             fonts,
             SliderPill {
                 width: 372,
+                height: 52,
+                edge: 18,
                 glyph: crate::config::glyph::VOLUME,
                 label: "Volume",
                 percent: 100,
@@ -1239,11 +1255,11 @@ mod tests {
         );
         assert_eq!(
             rect_tagged(&items, &Target::DashSliderAction(1)),
-            Some(Rect::new(324, 10, 32, 32))
+            Some(Rect::new(338, 10, 32, 32))
         );
         assert_eq!(
             rect_tagged(&items, &Target::VolMute),
-            Some(Rect::new(10, 10, 32, 32))
+            Some(Rect::new(2, 10, 32, 32))
         );
     }
 

@@ -3,8 +3,8 @@
 //!
 //! It is the dashboard surface in another mode (`DashMode::Settings`): same
 //! layer, bar join, slide, exclusive zone, outside-click backdrop and
-//! scrolling column. Every page of the window is one expandable group (one
-//! open at a time); a search pill on top filters every control; the full
+//! scrolling column. The window's groups are one card, a list with thin
+//! dividers, each expanding in place (one open at a time); a search pill on top filters every control; the full
 //! window stays one tap away ("All settings…") for what a 404 px column
 //! cannot hold. Controls write through the same `settings::` setters the
 //! window uses and apply through `AppState::on_settings_changed`.
@@ -18,7 +18,7 @@ use crate::app::AppState;
 use crate::config::{self, glyph, Edge};
 use crate::model::{ChipGroup, Ctl, DashMode, Panel, Target};
 use crate::panels::dashboard::{
-    group, hits_for, DashScroll, DashboardScene, BODY_PAD, GAP, GROUP_HEAD_H, PAD,
+    hits_for, DashScroll, DashboardScene, GAP, GROUP_HEAD_H, PAD, SLIDER_EDGE,
 };
 use crate::settings;
 use crate::settings_groups::{Group, Page};
@@ -34,6 +34,9 @@ use crate::ui::theme::{self, Feedback};
 
 const ROW_H: u32 = 48;
 const SEARCH_H: u32 = 40;
+/// Icons' centres from the left edge and chevrons' from the right, as in the
+/// control center.
+const EDGE_LINE: u32 = 24;
 
 // ------------------------------------------------------------------ rows --
 
@@ -429,6 +432,8 @@ fn row_node(app: &AppState, r: &Row, bw: u32, focus: &mut dyn FnMut(usize) -> Ve
                 &app.fonts,
                 components::SliderPill {
                     width: bw,
+                    height: 52,
+                    edge: SLIDER_EDGE,
                     glyph: g,
                     label,
                     percent: 0,
@@ -493,7 +498,9 @@ fn row_node(app: &AppState, r: &Row, bw: u32, focus: &mut dyn FnMut(usize) -> Ve
                 TextNode::new(glyph::CHEVRON_DOWN)
                     .size(config::FONT_SIZE)
                     .family(Family::Mono)
-                    .color(tk.on_surface_variant),
+                    .color(tk.on_surface_variant)
+                    .width(20)
+                    .center_ink(),
             );
             let mut fr = Frame::new(row)
                 .insets(Insets::xh(theme::SPACE_SM, 0))
@@ -607,7 +614,7 @@ fn head_node(app: &AppState, sec: usize, inner: u32, focused: bool) -> Node {
                 .family(Family::Mono)
                 .color(tk.on_surface_variant)
                 .width(24)
-                .halign(HAlign::Center),
+                .center_ink(),
         )
         .child(label_text(title, tk.on_surface))
         .spacer()
@@ -628,10 +635,15 @@ fn head_node(app: &AppState, sec: usize, inner: u32, focused: bool) -> Node {
             .family(Family::Mono)
             .color(tk.on_surface_variant)
             .width(20)
-            .halign(HAlign::Center),
+            .center_ink(),
         );
     let mut f = Frame::new(row)
-        .insets(Insets::xh(BODY_PAD, 0))
+        .insets(Insets {
+            l: EDGE_LINE - 12,
+            r: EDGE_LINE - 10,
+            t: 0,
+            b: 0,
+        })
         .size(inner, GROUP_HEAD_H)
         .radius(theme::SHAPE_LG)
         .tag(Target::Set(ctl));
@@ -660,7 +672,7 @@ fn search_node(app: &AppState, inner: u32) -> Node {
                 .family(Family::Mono)
                 .color(tk.on_surface_variant)
                 .width(24)
-                .halign(HAlign::Center),
+                .center_ink(),
         )
         .child(label_text(
             &crate::panels::elide(
@@ -693,7 +705,12 @@ fn search_node(app: &AppState, inner: u32) -> Node {
         );
     }
     let mut f = Frame::new(row)
-        .insets(Insets::xh(14, 0))
+        .insets(Insets {
+            l: EDGE_LINE - 12,
+            r: EDGE_LINE - 16,
+            t: 0,
+            b: 0,
+        })
         .size(inner, SEARCH_H)
         .radius(theme::SHAPE_FULL)
         .bg(tk.surface_container_high)
@@ -712,7 +729,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
     }
     let d = &app.model.dashboard;
     let inner = w.saturating_sub(PAD * 2);
-    let bw = inner.saturating_sub(BODY_PAD * 2);
+    let bw = inner.saturating_sub(GAP * 2);
     let tk = theme::t();
     let ctx = scene::Ctx { fonts: &app.fonts };
     let edge = settings::edge();
@@ -767,33 +784,44 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
         counter += n;
         v
     };
-    let mut col = Column::new().gap(GAP).align(Align::Stretch);
     let searching = !d.set_query.trim().is_empty();
+    // One card: the groups are its rows, with a thin line between them.
+    let mut col = Column::new().align(Align::Stretch);
     let mut body: Vec<Node> = Vec::new();
-    let mut head_node_cur: Option<Node> = None;
-    let flush = |col: Column, head: &mut Option<Node>, body: &mut Vec<Node>| -> Column {
-        match head.take() {
-            Some(hd) => {
-                let b = if body.is_empty() {
-                    None
-                } else {
-                    let mut c = Column::new().gap(theme::SPACE_SM).align(Align::Start);
-                    for n in body.drain(..) {
-                        c = c.child(n);
-                    }
-                    Some(Frame::new(c).size(bw, 0).into())
-                };
-                col.child(group(inner, hd, b))
-            }
-            None => col,
+    let mut heads = 0;
+    let body_node = |body: &mut Vec<Node>, t: u32| -> Node {
+        let mut c = Column::new().gap(theme::SPACE_SM).align(Align::Start);
+        for n in body.drain(..) {
+            c = c.child(n);
         }
+        Frame::new(c)
+            .insets(Insets {
+                l: GAP,
+                r: GAP,
+                t,
+                b: 10,
+            })
+            .size(inner, 0)
+            .into()
     };
     for l in &all {
         match l {
             Line::Head(s) => {
-                col = flush(col, &mut head_node_cur, &mut body);
+                if !body.is_empty() {
+                    col = col.child(body_node(&mut body, 4));
+                }
+                if heads > 0 {
+                    col = col.child(
+                        Frame::new(components::divider(
+                            inner.saturating_sub((EDGE_LINE - 10) * 2),
+                        ))
+                        .insets(Insets::xh(EDGE_LINE - 10, 0))
+                        .size(inner, 1),
+                    );
+                }
+                heads += 1;
                 let f = take(1)[0];
-                head_node_cur = Some(head_node(app, *s, inner, f));
+                col = col.child(head_node(app, *s, inner, f));
             }
             Line::Row(r) => {
                 let n = row_node(app, r, bw, &mut take);
@@ -801,34 +829,21 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<DashboardScene> {
             }
         }
     }
-    if searching {
-        // One group of matches, with no section header.
-        let mut c = Column::new().gap(theme::SPACE_SM).align(Align::Start);
-        if body.is_empty() {
-            c = c.child(
-                Frame::new(label_text("No matching setting", tk.on_surface_variant))
-                    .insets(Insets::xh(theme::SPACE_SM, 0))
-                    .size(bw, ROW_H),
-            );
-        }
-        for n in body.drain(..) {
-            c = c.child(n);
-        }
-        col = col.child(
-            Frame::new(c)
-                .insets(Insets {
-                    l: BODY_PAD,
-                    r: BODY_PAD,
-                    t: 10,
-                    b: 10,
-                })
-                .size(inner, 0)
-                .radius(theme::SHAPE_LG)
-                .bg(tk.surface_container_high),
+    if searching && body.is_empty() {
+        body.push(
+            Frame::new(label_text("No matching setting", tk.on_surface_variant))
+                .insets(Insets::xh(theme::SPACE_SM, 0))
+                .size(bw, ROW_H)
+                .into(),
         );
-    } else {
-        col = flush(col, &mut head_node_cur, &mut body);
     }
+    if !body.is_empty() {
+        col = col.child(body_node(&mut body, if searching { 10 } else { 4 }));
+    }
+    let col = Frame::new(col)
+        .size(inner, 0)
+        .radius(theme::SHAPE_LG)
+        .bg(tk.surface_container_high);
     let sections: Node = col.into();
     let sections_h = sections.measure(&ctx).h;
     d.set_rows.set(counter);

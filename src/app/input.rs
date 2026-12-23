@@ -1465,14 +1465,10 @@ impl AppState {
         }
     }
 
-    /// Whether a pill exists for this focus slot (unavailable brightness or
-    /// microphone rows are not focusable).
+    /// Whether a slider has a row to focus (a brightness or microphone with no
+    /// device has none).
     fn slider_can_focus(&self, i: usize) -> bool {
-        match i {
-            0 => self.model.brightness.available,
-            2 => self.model.audio.mic_available,
-            _ => true,
-        }
+        crate::panels::dashboard::slider_shown(self, i)
     }
 
     /// Tab/Shift-Tab through the six quick tiles and then the available
@@ -1508,7 +1504,7 @@ impl AppState {
         let Some(DashFocus::Slider(i)) = self.model.dashboard.focus else {
             return;
         };
-        if !self.slider_can_focus(i) {
+        if !crate::panels::dashboard::slider_live(self, i) {
             return;
         }
         let r = crate::panels::dashboard::SLIDER_RANGES[i.min(2)];
@@ -1523,7 +1519,7 @@ impl AppState {
         let Some(DashFocus::Slider(i)) = self.model.dashboard.focus else {
             return;
         };
-        if !self.slider_can_focus(i) {
+        if !crate::panels::dashboard::slider_live(self, i) {
             return;
         }
         let r = crate::panels::dashboard::SLIDER_RANGES[i.min(2)];

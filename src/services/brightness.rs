@@ -2,6 +2,8 @@
 //! output, mapping VCP values to a percentage) live here so they can be tested
 //! without a monitor. The worker runs the slow commands off the frame loop.
 
+use std::collections::BTreeMap;
+
 /// What the dashboard shows for the monitor the sidebar is on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BrightnessState {
@@ -19,6 +21,9 @@ pub struct BrightnessState {
     pub max: u32,
     /// Short row hint when unavailable.
     pub hint: String,
+    /// What earlier reads learned: whether each connector has a brightness to
+    /// set. It says whether the row is there while the next read runs.
+    pub known: BTreeMap<String, bool>,
 }
 
 impl BrightnessState {
@@ -35,6 +40,36 @@ impl BrightnessState {
         self.ready = false;
         self.available = false;
         self.hint = "reading brightness…".into();
+    }
+
+    /// Whether the control center gives this monitor a brightness row: the
+    /// answer when there is one, the last answer while reading again, and yes
+    /// for a monitor never asked about.
+    pub fn shown(&self) -> bool {
+        if self.ready {
+            self.available
+        } else {
+            self.known.get(&self.connector) != Some(&false)
+        }
+    }
+
+    /// Take over what `old` knew and add this finished read: `detect` lists
+    /// every monitor at once, so each of `outputs` is learned before its first
+    /// read. A listed monitor that once failed to answer stays unlearnt until
+    /// read again.
+    pub fn learn(&mut self, old: &BrightnessState, detect: Option<&str>, outputs: &[String]) {
+        self.known = old.known.clone();
+        for name in outputs {
+            match detect.and_then(|d| parse_detect(d, name)) {
+                None => {
+                    self.known.insert(name.clone(), false);
+                }
+                Some(_) => {
+                    self.known.entry(name.clone()).or_insert(true);
+                }
+            }
+        }
+        self.known.insert(self.connector.clone(), self.available);
     }
 }
 
@@ -167,5 +202,37 @@ Display 2
             let raw = raw_from_percent(p, 100);
             assert!((percent_from_raw(raw, 100) as i32 - p as i32).abs() <= 1);
         }
+    }
+
+    #[test]
+    fn a_row_is_hidden_only_once_the_monitor_is_known_to_have_none() {
+        let outputs = ["DP-1".to_string(), "DP-9".to_string()];
+        let mut st = BrightnessState::default();
+        assert!(st.shown(), "never asked: the row holds its place");
+        st.reading("DP-1");
+        assert!(st.shown(), "still reading");
+        // One read's detect teaches every output.
+        let mut next = BrightnessState {
+            ready: true,
+            available: true,
+            connector: "DP-1".into(),
+            ..Default::default()
+        };
+        next.learn(&st, Some(DETECT), &outputs);
+        assert!(next.shown());
+        next.reading("DP-9");
+        assert!(!next.shown(), "known to have none while reading again");
+        next.reading("DP-1");
+        assert!(next.shown());
+        // A monitor detect lists that does not answer is absent from then on.
+        let mut dead = BrightnessState {
+            ready: true,
+            connector: "DP-1".into(),
+            ..Default::default()
+        };
+        dead.learn(&next, Some(DETECT), &outputs);
+        assert!(!dead.shown());
+        dead.reading("DP-1");
+        assert!(!dead.shown());
     }
 }
