@@ -846,6 +846,11 @@ impl AppState {
                 self.wall_next_at = Some(now + HOLD_RETRY);
             } else {
                 self.step_wallpaper(1, None);
+                // With no picture to step to, the deadline is still in the
+                // past, which would keep the loop awake.
+                if self.wall_next_at.is_some_and(|t| now >= t) {
+                    self.restart_wall_timer();
+                }
             }
         }
         moved

@@ -167,6 +167,14 @@ impl Surf {
                 || self.frame_at.is_none_or(|t| t.elapsed() > FRAME_TIMEOUT))
     }
 
+    /// Has a change it can draw, so the loop must not block. A surface
+    /// without a Configure cannot draw (the Configure marks it again), so a
+    /// mark left on one is not work. A frame callback that is merely owed is
+    /// not work either: it wakes the poll itself.
+    pub fn pending(&self) -> bool {
+        self.change != Change::Nothing && self.conf.is_some()
+    }
+
     /// Unmap (attach no buffer) and free the buffers.
     pub fn unmap(&mut self) {
         if let Some(s) = &self.surface {
@@ -586,11 +594,7 @@ impl Out {
         self.overlay.change = Change::Full;
         self.toasts.change = Change::Full;
         self.identify.change = Change::Full;
-        // Only a dashboard that has a Configure can draw; marking an unmapped
-        // one would keep `frames_pending` true and the loop awake.
-        if self.dashboard.conf.is_some() {
-            self.dashboard.change = Change::Full;
-        }
+        self.dashboard.change = Change::Full;
     }
 
     /// The compositor removed this output's global: tear its layers down and
@@ -719,6 +723,26 @@ mod scale_tests {
 
     /// The invariant the 2x bug broke: a Configure is logical, the buffer is
     /// logical x output scale, so the compositor maps it back one-to-one.
+    /// The loop blocks unless a surface is pending, so a mark on a surface
+    /// that cannot draw (never mapped, or unmapped again) must not count.
+    #[test]
+    fn a_mark_on_a_surface_without_a_configure_is_not_pending() {
+        use crate::app::Change;
+
+        let mut s = Surf {
+            change: Change::Full,
+            ..Surf::default()
+        };
+        assert!(!s.pending());
+        s.resized(10, 10);
+        assert!(s.pending());
+        s.change = Change::Nothing;
+        assert!(!s.pending());
+        s.unmap();
+        s.change = Change::Full;
+        assert!(!s.pending());
+    }
+
     #[test]
     fn the_buffer_is_the_logical_size_times_the_output_scale() {
         for s in [1.0f32, 2.0] {

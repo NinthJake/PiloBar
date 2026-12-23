@@ -375,12 +375,16 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   and stays inside at 100 %). The whole pill is the drag target so the fill
   tracks the pointer; the icon mute hit and the trailing `>` are appended
   after it, so they win and never start a drag or change the value.
-- **The dashboard's exclusive zone is stepped per frame, and it marks an
-  unmapped surface dirty only if it has a Configure.** `apply_dashboard_zone`
-  commits the dashboard layer with the slide so Hyprland re-tiles windows;
-  it runs from `step()`. `Out::dirty_all` and the close path only set
-  `dashboard.change` when `dashboard.conf` is `Some`, otherwise
-  `frames_pending()` would stay true and the loop would never sleep.
+- **The loop sleeps unless something is moving or can be drawn.** A surface
+  counts as waiting (`Surf::pending`) only when it has a change *and* a
+  Configure: `dirty_all` and the tweens mark unmapped surfaces too, and
+  nothing clears such a mark. An owed frame callback does not count either
+  (it wakes the poll itself). With the loop asleep, `next_deadline_ms` must
+  only name deadlines `step()` will act on; one left in the past is a 1 ms
+  spin. The 1 Hz clock timer is the only wakeup at rest.
+- **The dashboard's exclusive zone is stepped per frame.**
+  `apply_dashboard_zone` commits the dashboard layer with the slide so
+  Hyprland re-tiles windows; it runs from `step()`.
 - **The picker's card is on a higher layer than the bar.** The overlay is
   `Layer::Overlay` and the bar `Layer::Top`, so a full-screen card covers the
   bar: the bar can only be seen flowing in once the card is dropped. The fill
