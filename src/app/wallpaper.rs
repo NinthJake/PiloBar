@@ -452,6 +452,12 @@ impl AppState {
             }
             self.request_wall(i);
         }
+        // The picker's header names the monitor's current picture, and its
+        // overlay is only rebuilt when marked: a rotation or an IPC change
+        // would otherwise leave it stale. The selection stays where it is.
+        if self.model.panel == Some(Panel::Wallpaper) {
+            self.dirty_ui(self.model.panel_out);
+        }
     }
 
     /// `pilo wallpaper set`, the bar/picker: remember it and restart the
