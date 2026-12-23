@@ -395,6 +395,9 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `panels::build` gives `Panel::Dashboard` a full-screen transparent
   `ClosePanel` scene on the overlay beneath it. While open, a click outside
   closes the dashboard instead of reaching the window (same as other panels).
+  The backdrop's input region is the screen minus the bar's drawn parts
+  (`BarScene::solid`: strip, capsule or islands), so bar icons still switch
+  faces and a click on an empty stretch of the strip closes.
   The sidebar's own input region is the visible strip, which slides. Focus is
   deliberately not a close trigger: `sync_comp` used to compare the active
   window against the one at open, which made the panel vanish when a
