@@ -332,16 +332,17 @@ impl AppState {
         }
     }
 
-    pub fn launch_hit(&mut self, hit: crate::model::LauncherHit) {
-        use crate::model::LauncherHit;
+    pub fn launch_hit(&mut self, hit: crate::model::LauncherItem) {
+        use crate::model::LauncherItem;
         match hit {
-            LauncherHit::App(i) => {
-                if let Some(app) = self.model.apps.get(i).cloned() {
+            LauncherItem::App(hit) => {
+                if let Some(app) = self.model.apps.get(hit.app).cloned() {
                     crate::bar::launcher_data::launch(&app);
                     crate::settings::record_launch(&app.id);
                 }
             }
-            LauncherHit::File(path) => {
+            LauncherItem::AllApps => return,
+            LauncherItem::File(path) => {
                 let _ = std::process::Command::new("xdg-open")
                     .arg(path)
                     .stdin(std::process::Stdio::null())
@@ -1673,27 +1674,49 @@ impl AppState {
     }
 
     pub fn refresh_launcher_results(&mut self) {
-        use crate::model::LauncherHit;
+        use crate::model::{AppHit, LauncherItem, LauncherSection, LauncherView, SectionKind};
         let mut apps = crate::bar::launcher_data::search(
             &self.model.apps,
             &self.model.launcher_query,
             crate::settings::launcher_sort(),
             &crate::settings::usage(),
         );
-        let with_files = !self.model.launcher_files.is_empty();
-        if with_files {
+        let typed = !self.model.launcher_query.is_empty();
+        if !self.model.launcher_files.is_empty() {
             apps.truncate(8);
         }
-        let mut results: Vec<LauncherHit> = apps.into_iter().map(LauncherHit::App).collect();
-        if !self.model.launcher_query.is_empty() {
+        self.model.launcher_view = if typed {
+            LauncherView::Results
+        } else {
+            LauncherView::AllApps
+        };
+        let mut results: Vec<LauncherItem> = apps
+            .into_iter()
+            .map(|app| {
+                LauncherItem::App(AppHit {
+                    app,
+                    ..AppHit::default()
+                })
+            })
+            .collect();
+        let apps_len = results.len();
+        if typed {
             results.extend(
                 self.model
                     .launcher_files
                     .iter()
                     .cloned()
-                    .map(LauncherHit::File),
+                    .map(LauncherItem::File),
             );
         }
+        self.model.launcher_sections = [
+            (SectionKind::Apps, 0, apps_len),
+            (SectionKind::Files, apps_len, results.len() - apps_len),
+        ]
+        .into_iter()
+        .filter(|&(_, _, len)| len > 0)
+        .map(|(kind, start, len)| LauncherSection { kind, start, len })
+        .collect();
         self.model.launcher_results = results;
         if self.model.launcher_sel >= self.model.launcher_results.len() {
             self.model.launcher_sel = 0;

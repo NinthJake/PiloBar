@@ -2,7 +2,7 @@
 
 use crate::app::AppState;
 use crate::config::glyph;
-use crate::model::{LauncherHit, PowerAction, Target};
+use crate::model::{LauncherItem, PowerAction, Target};
 use crate::panels::row;
 use crate::ui::components;
 use crate::ui::render::font::Family;
@@ -231,8 +231,9 @@ pub fn build(app: &AppState, inner: u32, centered: bool, avail_h: Option<u32>) -
     for (rank, hit) in results.iter().enumerate().skip(start).take(visible) {
         let selected = rank == sel;
         match hit {
-            LauncherHit::App(ai) => {
-                let Some(a) = app.model.apps.get(*ai) else {
+            LauncherItem::AllApps => {}
+            LauncherItem::App(hit) => {
+                let Some(a) = app.model.apps.get(hit.app) else {
                     continue;
                 };
                 let icon = app
@@ -306,7 +307,7 @@ pub fn build(app: &AppState, inner: u32, centered: bool, avail_h: Option<u32>) -
                     app,
                 ));
             }
-            LauncherHit::File(path) => {
+            LauncherItem::File(path) => {
                 let p = std::path::Path::new(path);
                 let name = p
                     .file_name()

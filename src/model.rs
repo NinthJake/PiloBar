@@ -138,7 +138,15 @@ pub enum Target {
     PowerConfirm,
     PowerCancel,
 
+    /// Launch, switch to or open the item at this index of
+    /// `launcher_results`.
     Launch(usize),
+    /// Item index, then the index into its app's Desktop Entry actions.
+    LaunchAction(usize, usize),
+    /// Pin or unpin the app at this item index.
+    LaunchPin(usize),
+    /// Home's "All apps" entry.
+    LaunchAll,
     /// Picture, wrapped copy, and the rendered image skew (f32 bits).
     WallPick(usize, isize, u32),
     WallAuto,
@@ -522,10 +530,61 @@ pub struct TaskGroup {
     pub app: Option<usize>,
 }
 
+/// Tiles per row in the launcher's Home grid. The view lays the tiles out
+/// with it and the arrow keys step through the grid by it.
+pub const LAUNCHER_COLUMNS: usize = 4;
+
+/// Which of the launcher's three faces is up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LauncherView {
+    /// Nothing typed: pinned and recent tiles, then the "All apps" entry.
+    #[default]
+    Home,
+    /// A query: the top hit, other apps, files.
+    Results,
+    /// The full list, reached from Home's "All apps".
+    AllApps,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionKind {
+    Pinned,
+    Recent,
+    TopHit,
+    /// "Apps": the other hits, the full list, or Home's second grid before
+    /// anything has been launched.
+    Apps,
+    Files,
+    /// Home's "All apps" entry; no heading.
+    All,
+}
+
+/// A headed run of `launcher_results[start..start + len]`. Sections are in
+/// order, never empty, and cover the list without gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LauncherSection {
+    pub kind: SectionKind,
+    pub start: usize,
+    pub len: usize,
+}
+
+/// An app in the launcher. Its name and Desktop Entry actions are
+/// `model.apps[app]`'s.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppHit {
+    pub app: usize,
+    /// Matched positions in the name, as ascending `chars()` indices.
+    pub matched: Vec<usize>,
+    pub running: bool,
+    pub pinned: bool,
+}
+
+/// One selectable entry; `launcher_sel` indexes the flat list of these.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LauncherHit {
-    App(usize),
+pub enum LauncherItem {
+    App(AppHit),
     File(String),
+    AllApps,
 }
 
 pub struct Toast {
@@ -737,7 +796,11 @@ pub struct Model {
     pub apps: Vec<DesktopApp>,
     pub launcher_query: String,
     pub launcher_sel: usize,
-    pub launcher_results: Vec<LauncherHit>,
+    pub launcher_view: LauncherView,
+    pub launcher_results: Vec<LauncherItem>,
+    pub launcher_sections: Vec<LauncherSection>,
+    /// The selected item's action chip that has the keyboard, if any.
+    pub launcher_action: Option<usize>,
     pub launcher_files: Vec<String>,
     /// Wallpaper picker: the folder listing and the selected index.
     pub wallpapers: Vec<PathBuf>,
@@ -789,7 +852,10 @@ impl Model {
             apps: Vec::new(),
             launcher_query: String::new(),
             launcher_sel: 0,
+            launcher_view: LauncherView::default(),
             launcher_results: Vec::new(),
+            launcher_sections: Vec::new(),
+            launcher_action: None,
             launcher_files: Vec::new(),
             wallpapers: Vec::new(),
             wall_sel: 0,

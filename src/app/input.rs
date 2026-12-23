@@ -1295,6 +1295,7 @@ impl AppState {
                     self.launch_hit(hit);
                 }
             }
+            Target::LaunchAction(..) | Target::LaunchPin(_) | Target::LaunchAll => {}
             Target::WallPick(i, index, _) => {
                 if i < self.model.wallpapers.len() {
                     if i == self.model.wall_sel {
