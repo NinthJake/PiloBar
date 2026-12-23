@@ -58,7 +58,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   centred in the circle.
   - One grid for both sidebar faces: leading icons centre 24 px
     (`components::SPLIT_EDGE`) from the content's left edge and every `>` or
-    chevron 24 px from its right edge. The slider card (`slider_card`) pads by
+    chevron 24 px from its right edge. The chevrons' ink ends 21 px in
+    (`RIGHT_LINE`), and "Clear all", the history's ages and their × end there
+    too. Text drawn with tracking is cut with `panels::elide_tracked`, or it
+    overruns its column and pushes the age off the line. The slider card (`slider_card`) pads by
     `GAP` around 44 px pills, so it passes `edge: SLIDER_EDGE` (18) to
     `slider_pill`; settings' slider pills use the same edge.
   - A slider row without a device is left out of the card and the focus order
@@ -68,7 +71,8 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     `AudioState::mic_shown()`. A DDC read takes ~650 ms, so
     `BrightnessState::shown()` remembers per connector what `ddcutil detect`
     listed for every output (`learn`), starting with the startup read; while a
-    read is in flight the last answer decides.
+    read is in flight the last answer decides. A `detect` that fails teaches
+    nothing (`learn` keeps what it knew); a missing `ddcutil` is an answer.
   - The pencil turns the name into a field; Enter or the pencil again saves it
     in `settings.json` as `dash_name` (empty means the account's name again),
     Escape discards it. The gear switches the open sidebar to its Settings

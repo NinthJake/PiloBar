@@ -59,8 +59,10 @@ impl BrightnessState {
     /// read again.
     pub fn learn(&mut self, old: &BrightnessState, detect: Option<&str>, outputs: &[String]) {
         self.known = old.known.clone();
+        // A failed detect says nothing about any monitor.
+        let Some(detect) = detect else { return };
         for name in outputs {
-            match detect.and_then(|d| parse_detect(d, name)) {
+            match parse_detect(detect, name) {
                 None => {
                     self.known.insert(name.clone(), false);
                 }
@@ -234,5 +236,22 @@ Display 2
         assert!(!dead.shown());
         dead.reading("DP-1");
         assert!(!dead.shown());
+        // A failed detect leaves what is remembered alone.
+        let mut failed = BrightnessState {
+            ready: true,
+            connector: "DP-1".into(),
+            ..Default::default()
+        };
+        failed.learn(&st, None, &outputs);
+        assert_eq!(failed.known, st.known);
+        let mut after = BrightnessState {
+            ready: true,
+            connector: "DP-1".into(),
+            ..Default::default()
+        };
+        after.learn(&next, None, &outputs);
+        assert_eq!(after.known, next.known);
+        after.reading("DP-1");
+        assert!(after.shown(), "one failure does not hide a known row");
     }
 }

@@ -62,11 +62,23 @@ pub fn body(text: impl Into<String>, size: f32, color: config::Rgba) -> Node {
 
 /// One line fitted to `max_w`, cut at a character with a trailing ellipsis.
 pub fn elide(family: Family, text: &str, max_w: u32, fonts: &FontSet, size: f32) -> String {
-    if fonts.measure(family, text, size, 0.0) <= max_w {
+    elide_tracked(family, text, max_w, fonts, size, 0.0)
+}
+
+/// `elide` for text drawn with letter tracking, which widens every character.
+pub fn elide_tracked(
+    family: Family,
+    text: &str,
+    max_w: u32,
+    fonts: &FontSet,
+    size: f32,
+    tracking: f32,
+) -> String {
+    if fonts.measure(family, text, size, tracking) <= max_w {
         return text.to_string();
     }
     let mut out = text.to_string();
-    while !out.is_empty() && fonts.measure(family, &format!("{out}…"), size, 0.0) > max_w {
+    while !out.is_empty() && fonts.measure(family, &format!("{out}…"), size, tracking) > max_w {
         out.pop();
     }
     while out.ends_with(' ') {
