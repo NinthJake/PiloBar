@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use std::collections::BTreeMap;
 
-use crate::model::{DesktopAction, DesktopApp};
+use crate::model::{
+    AppHit, DesktopAction, DesktopApp, LauncherItem, LauncherSection, LauncherView, SectionKind,
+};
 use crate::settings::{LaunchSort, Usage};
 
 #[derive(Default)]
@@ -277,6 +279,135 @@ pub fn app_key(id: &str) -> &str {
     id.trim_end_matches(".desktop")
 }
 
+/// The most tiles in each of Home's two grids.
+const HOME_MAX: usize = 8;
+/// The most app results, and the most while file results can join them.
+const APP_RESULTS: usize = 64;
+const APP_RESULTS_WITH_FILES: usize = 8;
+
+/// Everything the launcher's list is made from.
+pub struct Listing<'a> {
+    pub apps: &'a [DesktopApp],
+    pub query: &'a str,
+    pub view: LauncherView,
+    pub files: &'a [String],
+    /// A file search is running or has answered for this query.
+    pub files_wanted: bool,
+    pub sort: LaunchSort,
+    pub usage: &'a BTreeMap<String, Usage>,
+    pub pinned: &'a [String],
+    pub running: &'a dyn Fn(usize) -> bool,
+}
+
+impl Listing<'_> {
+    fn is_pinned(&self, app: usize) -> bool {
+        let key = app_key(&self.apps[app].id);
+        self.pinned.iter().any(|p| p == key)
+    }
+
+    fn item(&self, app: usize, matched: Vec<usize>) -> LauncherItem {
+        LauncherItem::App(AppHit {
+            app,
+            matched,
+            running: (self.running)(app),
+            pinned: self.is_pinned(app),
+        })
+    }
+
+    /// The flat list and the sections that head it.
+    pub fn build(&self) -> (Vec<LauncherItem>, Vec<LauncherSection>) {
+        let mut items = Vec::new();
+        let mut sections = Vec::new();
+        let mut section = |kind, new: Vec<LauncherItem>| {
+            if !new.is_empty() {
+                sections.push(LauncherSection {
+                    kind,
+                    start: items.len(),
+                    len: new.len(),
+                });
+                items.extend(new);
+            }
+        };
+        let apps_of = |hits: Vec<Match>| {
+            hits.into_iter()
+                .map(|m| self.item(m.app, m.matched))
+                .collect::<Vec<_>>()
+        };
+        match self.view {
+            LauncherView::Home => {
+                let pinned: Vec<usize> = self
+                    .pinned
+                    .iter()
+                    .filter_map(|key| self.apps.iter().position(|a| app_key(&a.id) == key))
+                    .take(HOME_MAX)
+                    .collect();
+                section(
+                    SectionKind::Pinned,
+                    pinned.into_iter().map(|a| self.item(a, Vec::new())).collect(),
+                );
+                let last = |app: usize| {
+                    self.usage
+                        .get(app_key(&self.apps[app].id))
+                        .map_or(0, |u| u.last)
+                };
+                let mut recent: Vec<usize> = (0..self.apps.len())
+                    .filter(|&a| last(a) > 0 && !self.is_pinned(a))
+                    .collect();
+                recent.sort_by_key(|&a| std::cmp::Reverse(last(a)));
+                let mut kind = SectionKind::Recent;
+                if recent.is_empty() {
+                    // Nothing launched yet: the sort order, and not "Recent".
+                    kind = SectionKind::Apps;
+                    recent = search(self.apps, "", self.sort, self.usage)
+                        .into_iter()
+                        .map(|m| m.app)
+                        .filter(|&a| !self.is_pinned(a))
+                        .collect();
+                }
+                recent.truncate(HOME_MAX);
+                section(
+                    kind,
+                    recent.into_iter().map(|a| self.item(a, Vec::new())).collect(),
+                );
+                section(SectionKind::All, vec![LauncherItem::AllApps]);
+            }
+            LauncherView::AllApps => {
+                let all = search(self.apps, "", self.sort, self.usage);
+                section(SectionKind::Apps, apps_of(all));
+            }
+            LauncherView::Results => {
+                let mut hits = search(self.apps, self.query, self.sort, self.usage);
+                hits.truncate(if self.files_wanted {
+                    APP_RESULTS_WITH_FILES
+                } else {
+                    APP_RESULTS
+                });
+                let rest = hits.split_off(hits.len().min(1));
+                section(SectionKind::TopHit, apps_of(hits));
+                section(SectionKind::Apps, apps_of(rest));
+                section(
+                    SectionKind::Files,
+                    self.files.iter().cloned().map(LauncherItem::File).collect(),
+                );
+            }
+        }
+        (items, sections)
+    }
+}
+
+/// Where the selection goes after the list was rebuilt: the same entry if it
+/// is still listed, else the top. Late file results and a pin moving a tile
+/// keep what was chosen.
+pub fn reselect(items: &[LauncherItem], chosen: Option<&LauncherItem>) -> usize {
+    let same = |a: &LauncherItem, b: &LauncherItem| match (a, b) {
+        (LauncherItem::App(a), LauncherItem::App(b)) => a.app == b.app,
+        _ => a == b,
+    };
+    chosen
+        .and_then(|c| items.iter().position(|i| same(i, c)))
+        .unwrap_or(0)
+}
+
 fn split_exec(exec: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -423,6 +554,138 @@ mod tests {
             app("Webby", "", "", ""),
         ];
         assert_eq!(found(&apps, "web"), [3, 2, 1, 0]);
+    }
+
+    fn four() -> Vec<DesktopApp> {
+        ["Ash", "Birch", "Cedar", "Date"]
+            .map(|n| app(n, "", "", ""))
+            .into()
+    }
+
+    fn used(entries: &[(&str, u64)]) -> BTreeMap<String, Usage> {
+        entries
+            .iter()
+            .map(|&(k, last)| (k.to_string(), Usage { count: 1, last }))
+            .collect()
+    }
+
+    /// Each section's kind and the apps in it, by name.
+    fn listed(
+        apps: &[DesktopApp],
+        view: LauncherView,
+        query: &str,
+        files: &[String],
+        usage: &BTreeMap<String, Usage>,
+        pinned: &[&str],
+    ) -> Vec<(SectionKind, Vec<String>)> {
+        let pinned: Vec<String> = pinned.iter().map(|s| s.to_string()).collect();
+        let (items, sections) = Listing {
+            apps,
+            query,
+            view,
+            files,
+            files_wanted: !files.is_empty(),
+            sort: LaunchSort::Name,
+            usage,
+            pinned: &pinned,
+            running: &|_| false,
+        }
+        .build();
+        assert_eq!(sections.iter().map(|s| s.len).sum::<usize>(), items.len());
+        sections
+            .iter()
+            .map(|s| {
+                let names = items[s.start..s.start + s.len]
+                    .iter()
+                    .map(|i| match i {
+                        LauncherItem::App(h) => apps[h.app].name.clone(),
+                        LauncherItem::File(f) => f.clone(),
+                        LauncherItem::AllApps => "all".into(),
+                    })
+                    .collect();
+                (s.kind, names)
+            })
+            .collect()
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn home_is_pins_in_pin_order_then_recent_by_last_use() {
+        let apps = four();
+        let usage = used(&[("Ash", 1), ("Cedar", 3), ("Date", 2)]);
+        // "Gone" is uninstalled: not shown.
+        let got = listed(&apps, LauncherView::Home, "", &[], &usage, &["Date", "Gone", "Birch"]);
+        assert_eq!(
+            got,
+            [
+                (SectionKind::Pinned, names(&["Date", "Birch"])),
+                (SectionKind::Recent, names(&["Cedar", "Ash"])),
+                (SectionKind::All, names(&["all"])),
+            ]
+        );
+    }
+
+    #[test]
+    fn home_without_pins_or_launches_fills_from_the_sort_order() {
+        let apps = four();
+        let got = listed(&apps, LauncherView::Home, "", &[], &BTreeMap::new(), &[]);
+        assert_eq!(
+            got,
+            [
+                (SectionKind::Apps, names(&["Ash", "Birch", "Cedar", "Date"])),
+                (SectionKind::All, names(&["all"])),
+            ]
+        );
+    }
+
+    #[test]
+    fn home_grids_stop_at_eight_and_all_apps_does_not() {
+        let apps: Vec<DesktopApp> = (0..100)
+            .map(|i| app(&format!("App{i:03}"), "", "", ""))
+            .collect();
+        let home = listed(&apps, LauncherView::Home, "", &[], &BTreeMap::new(), &[]);
+        assert_eq!(home[0].1.len(), 8);
+        let all = listed(&apps, LauncherView::AllApps, "", &[], &BTreeMap::new(), &[]);
+        assert_eq!(all[0].1.len(), 100);
+    }
+
+    #[test]
+    fn results_lead_with_the_top_hit_and_end_with_files() {
+        let apps = [app("Cedar", "", "", ""), app("Ced", "", "", "")];
+        let files = names(&["/srv/cedar.txt"]);
+        let got = listed(&apps, LauncherView::Results, "ced", &files, &BTreeMap::new(), &[]);
+        assert_eq!(
+            got,
+            [
+                (SectionKind::TopHit, names(&["Ced"])),
+                (SectionKind::Apps, names(&["Cedar"])),
+                (SectionKind::Files, files.clone()),
+            ]
+        );
+        let none = listed(&apps, LauncherView::Results, "zzz", &files, &BTreeMap::new(), &[]);
+        assert_eq!(none, [(SectionKind::Files, files)]);
+    }
+
+    #[test]
+    fn a_rebuilt_list_keeps_the_chosen_entry() {
+        let app_at = |app, pinned| {
+            LauncherItem::App(AppHit {
+                app,
+                pinned,
+                ..AppHit::default()
+            })
+        };
+        let file = LauncherItem::File("/srv/a".into());
+        let items = [app_at(3, true), app_at(1, false), file.clone()];
+        assert_eq!(reselect(&items, Some(&app_at(1, false))), 1);
+        // Its flags changing does not lose it.
+        assert_eq!(reselect(&items, Some(&app_at(3, false))), 0);
+        assert_eq!(reselect(&items, Some(&file)), 2);
+        assert_eq!(reselect(&items, Some(&app_at(9, false))), 0);
+        assert_eq!(reselect(&items, None), 0);
     }
 
     #[test]

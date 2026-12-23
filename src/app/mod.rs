@@ -325,10 +325,13 @@ impl AppState {
         self.dirty_all();
     }
 
+    /// Ask for the query's files; what is already listed stays until the
+    /// answer lands.
     pub fn request_file_search(&mut self) {
-        self.model.launcher_files.clear();
-        if crate::settings::file_search() && self.model.launcher_query.chars().count() >= 2 {
+        if self.files_wanted() {
             self.file_search.request(&self.model.launcher_query);
+        } else {
+            self.model.launcher_files.clear();
         }
     }
 
@@ -341,7 +344,11 @@ impl AppState {
                     crate::settings::record_launch(&app.id);
                 }
             }
-            LauncherItem::AllApps => return,
+            LauncherItem::AllApps => {
+                self.reset_launcher(crate::model::LauncherView::AllApps);
+                self.dirty_all();
+                return;
+            }
             LauncherItem::File(path) => {
                 let _ = std::process::Command::new("xdg-open")
                     .arg(path)
@@ -1488,10 +1495,9 @@ impl AppState {
             // entries again each time the launcher opens.
             self.reload_apps();
             self.model.launcher_query.clear();
-            self.model.launcher_sel = 0;
             self.model.power_confirm = None;
             self.model.launcher_files.clear();
-            self.refresh_launcher_results();
+            self.reset_launcher(crate::model::LauncherView::Home);
         }
         if panel == Panel::Windows && self.model.win_groups.is_empty() {
             self.model.win_groups = self
@@ -1673,55 +1679,49 @@ impl AppState {
         self.refresh_launcher_icons();
     }
 
+    /// Rebuild the launcher's list from the query and view, keeping the
+    /// selected entry when it is still there.
     pub fn refresh_launcher_results(&mut self) {
-        use crate::model::{AppHit, LauncherItem, LauncherSection, LauncherView, SectionKind};
-        let mut apps = crate::bar::launcher_data::search(
-            &self.model.apps,
-            &self.model.launcher_query,
-            crate::settings::launcher_sort(),
-            &crate::settings::usage(),
-        );
+        use crate::model::LauncherView;
         let typed = !self.model.launcher_query.is_empty();
-        if !self.model.launcher_files.is_empty() {
-            apps.truncate(8);
-        }
-        self.model.launcher_view = if typed {
-            LauncherView::Results
-        } else {
-            LauncherView::AllApps
+        self.model.launcher_view = match self.model.launcher_view {
+            _ if typed => LauncherView::Results,
+            LauncherView::AllApps => LauncherView::AllApps,
+            _ => LauncherView::Home,
         };
-        let mut results: Vec<LauncherItem> = apps
-            .into_iter()
-            .map(|m| {
-                LauncherItem::App(AppHit {
-                    app: m.app,
-                    matched: m.matched,
-                    ..AppHit::default()
-                })
-            })
-            .collect();
-        let apps_len = results.len();
-        if typed {
-            results.extend(
-                self.model
-                    .launcher_files
-                    .iter()
-                    .cloned()
-                    .map(LauncherItem::File),
-            );
+        let (items, sections) = crate::bar::launcher_data::Listing {
+            apps: &self.model.apps,
+            query: &self.model.launcher_query,
+            view: self.model.launcher_view,
+            files: &self.model.launcher_files,
+            files_wanted: self.files_wanted(),
+            sort: crate::settings::launcher_sort(),
+            usage: &crate::settings::usage(),
+            pinned: &crate::settings::pinned(),
+            running: &|_| false,
         }
-        self.model.launcher_sections = [
-            (SectionKind::Apps, 0, apps_len),
-            (SectionKind::Files, apps_len, results.len() - apps_len),
-        ]
-        .into_iter()
-        .filter(|&(_, _, len)| len > 0)
-        .map(|(kind, start, len)| LauncherSection { kind, start, len })
-        .collect();
-        self.model.launcher_results = results;
-        if self.model.launcher_sel >= self.model.launcher_results.len() {
-            self.model.launcher_sel = 0;
+        .build();
+        let chosen = self.model.launcher_results.get(self.model.launcher_sel);
+        let sel = crate::bar::launcher_data::reselect(&items, chosen);
+        if items.get(sel) != chosen {
+            self.model.launcher_action = None;
         }
+        self.model.launcher_sel = sel;
+        self.model.launcher_results = items;
+        self.model.launcher_sections = sections;
+    }
+
+    /// Start a view from its top: the old selection is not carried over.
+    pub fn reset_launcher(&mut self, view: crate::model::LauncherView) {
+        self.model.launcher_view = view;
+        self.model.launcher_results.clear();
+        self.model.launcher_sel = 0;
+        self.model.launcher_action = None;
+        self.refresh_launcher_results();
+    }
+
+    fn files_wanted(&self) -> bool {
+        crate::settings::file_search() && self.model.launcher_query.chars().count() >= 2
     }
 
     pub fn refresh_launcher_icons(&mut self) {

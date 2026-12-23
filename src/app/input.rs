@@ -1295,7 +1295,10 @@ impl AppState {
                     self.launch_hit(hit);
                 }
             }
-            Target::LaunchAction(..) | Target::LaunchPin(_) | Target::LaunchAll => {}
+            Target::LaunchAll => {
+                self.launch_hit(crate::model::LauncherItem::AllApps);
+            }
+            Target::LaunchAction(..) | Target::LaunchPin(_) => {}
             Target::WallPick(i, index, _) => {
                 if i < self.model.wallpapers.len() {
                     if i == self.model.wall_sel {
@@ -1390,6 +1393,10 @@ impl AppState {
                 return;
             }
             if self.arrange_cancel() {
+                return;
+            }
+            if self.model.panel == Some(Panel::Launcher) && self.launcher_home() {
+                self.dirty_all();
                 return;
             }
             if self.model.panel.is_some() {
@@ -1603,6 +1610,16 @@ impl AppState {
         }
     }
 
+    /// Leave "All apps" for Home; false when not on it.
+    fn launcher_home(&mut self) -> bool {
+        use crate::model::LauncherView;
+        if self.model.launcher_view != LauncherView::AllApps {
+            return false;
+        }
+        self.reset_launcher(LauncherView::Home);
+        true
+    }
+
     fn launcher_key(&mut self, key: Key) {
         match key {
             Key::Enter => {
@@ -1639,10 +1656,15 @@ impl AppState {
             }
             k => {
                 if Self::edit_text(&mut self.model.launcher_query, &k) {
-                    self.model.launcher_sel = 0;
-                    self.refresh_launcher_results();
+                    // Another query: its files are unknown and it starts at
+                    // the top.
+                    self.model.launcher_files.clear();
                     self.request_file_search();
-                    self.refresh_launcher_results();
+                    self.reset_launcher(self.model.launcher_view);
+                    self.dirty_all();
+                } else if matches!(k, Key::Backspace | Key::BackWord | Key::BackAll)
+                    && self.launcher_home()
+                {
                     self.dirty_all();
                 }
             }

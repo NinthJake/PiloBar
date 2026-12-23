@@ -121,6 +121,8 @@ pub struct Settings {
     /// Do not disturb: notifications still go to the history, no toast.
     pub dnd: bool,
     pub usage: BTreeMap<String, Usage>,
+    /// Pinned launcher apps (desktop ids without `.desktop`), in pin order.
+    pub pinned: Vec<String>,
     pub layout: Layout,
 }
 
@@ -152,6 +154,7 @@ impl Default for Settings {
             file_search: true,
             dnd: false,
             usage: BTreeMap::new(),
+            pinned: Vec::new(),
             layout: Layout {
                 left: LAYOUT_LEFT.iter().map(|w| w.key().to_string()).collect(),
                 center: LAYOUT_CENTER.iter().map(|w| w.key().to_string()).collect(),
@@ -486,6 +489,10 @@ pub fn dnd() -> bool {
 }
 pub fn usage() -> BTreeMap<String, Usage> {
     with(|s| s.usage.clone())
+}
+
+pub fn pinned() -> Vec<String> {
+    with(|s| s.pinned.clone())
 }
 
 /// Record a launch for the frequent/recent launcher ordering.
