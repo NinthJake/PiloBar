@@ -481,6 +481,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `CWindow::hidden` is only set for real hidden windows. On-screen is
   `Client::shown_on` against the monitor's `activeWorkspace`/`specialWorkspace`
   from `monitors -j`.
+- **Urgency exists only as an event.** No `-j` listing on 0.57.2 carries it,
+  so `CompState::urgent` is built from socket2 `urgent>>address` (no `0x`) and
+  dropped on `activewindowv2`/`closewindow` or once the window's workspace is
+  on a monitor; a window urgent before pilo started is unknown. The listener
+  queries 60 ms after a burst and at most 150 ms after its first event, and
+  blocks while idle.
 - **`clients -j` gives a client's monitor as a number, not a name.** `query()`
   resolves it through the monitor list (`monitor_name`) into `Client.monitor`,
   the exact name the workspace switcher compares; `Client.monitor_id` keeps

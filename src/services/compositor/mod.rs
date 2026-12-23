@@ -4,11 +4,12 @@
 //! state on `.socket.sock` (one query per drained batch, as xiq does). The
 //! worker wakes the UI through a pipe.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -127,9 +128,53 @@ pub struct CompState {
     pub monitors: Vec<Monitor>,
     pub active: Option<String>,
     pub focused_monitor: Option<String>,
+    /// Addresses of the windows that asked for attention and have not been
+    /// seen since. Hyprland only announces this (no `-j` listing carries it),
+    /// so it is built from the events and kept across queries.
+    pub urgent: HashSet<String>,
 }
 
 impl CompState {
+    /// One socket2 line, `name>>data`; the addresses there come without "0x".
+    fn urgency_event(&mut self, line: &str) {
+        let Some((name, data)) = line.trim_end().split_once(">>") else {
+            return;
+        };
+        let address = format!("0x{data}");
+        match name {
+            "urgent" => {
+                self.urgent.insert(address);
+            }
+            "activewindowv2" | "closewindow" => {
+                self.urgent.remove(&address);
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark the workspaces holding an urgent window. A window on a workspace
+    /// some monitor shows has been seen, so it stops being urgent: otherwise
+    /// it would turn red again on leaving.
+    fn settle_urgency(&mut self) {
+        let Self {
+            urgent,
+            clients,
+            monitors,
+            workspaces,
+            ..
+        } = self;
+        for c in clients.iter() {
+            if monitors.iter().any(|m| !m.disabled && c.shown_on(m)) {
+                urgent.remove(&c.address);
+            }
+        }
+        for w in workspaces {
+            w.urgent = clients
+                .iter()
+                .any(|c| urgent.contains(&c.address) && w.holds(c));
+        }
+    }
+
     /// A visible window covering `monitor` completely: a wallpaper change
     /// behind it is invisible, so it is worth holding until the window is
     /// gone. Only a window on the workspace the monitor shows counts: a
@@ -185,7 +230,8 @@ pub fn workspace_selector(id: i32, name: &str) -> String {
 pub struct Backend {
     pub state: Arc<Mutex<CompState>>,
     pub fd: OwnedFd,
-    stop: Arc<AtomicBool>,
+    /// A second handle on the event socket, to end the reader on drop.
+    events: UnixStream,
     /// A second handle on the wake pipe's write end, for `refresh_soon`.
     wake: OwnedFd,
 }
@@ -211,7 +257,7 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.events.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -237,58 +283,98 @@ pub fn detect() -> Option<Backend> {
         );
         return None;
     }
-    let stream = match std::os::unix::net::UnixStream::connect(&event_path) {
+    let stream = match UnixStream::connect(&event_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("pilo: cannot connect to {}: {e}", event_path.display());
             return None;
         }
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(60)));
+    let events = stream.try_clone().ok()?;
 
     let state = Arc::new(Mutex::new(CompState::default()));
     let (read, write) = wake_pipe();
-    let stop = Arc::new(AtomicBool::new(false));
 
     let wake_for_refresh = write.try_clone().ok()?;
     let st = state.clone();
-    let sp = stop.clone();
     // Prime the state before the first frame.
     query(&st);
     std::thread::Builder::new()
         .name("hyprland".into())
-        .spawn(move || run(stream, st, write, sp))
+        .spawn(move || run(stream, st, write))
         .ok()?;
 
     Some(Backend {
         state,
         fd: read,
-        stop,
+        events,
         wake: wake_for_refresh,
     })
 }
 
-fn run(
-    stream: std::os::unix::net::UnixStream,
-    state: Arc<Mutex<CompState>>,
-    wake: OwnedFd,
-    stop: Arc<AtomicBool>,
-) {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let mut dirty = false;
-    let mut last = Instant::now();
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
+/// The events are queried for once the socket has been quiet this long.
+const QUIET: Duration = Duration::from_millis(60);
+/// A stream that never goes quiet (a title rewritten every few ms, screencast
+/// events) is queried this long after its first unqueried event.
+const MAX_WAIT: Duration = Duration::from_millis(150);
+
+/// When to re-query after events: the end of a burst, but never later than
+/// [`MAX_WAIT`] after its first event. Nothing is due while idle.
+#[derive(Default)]
+struct Pending {
+    /// The first and the latest event not yet queried for.
+    since: Option<(Instant, Instant)>,
+}
+
+impl Pending {
+    fn event(&mut self, now: Instant) {
+        let first = self.since.map_or(now, |(first, _)| first);
+        self.since = Some((first, now));
+    }
+
+    /// How long until a query is due; `None` while there is nothing to query.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        let (first, latest) = self.since?;
+        Some(
+            (latest + QUIET)
+                .min(first + MAX_WAIT)
+                .saturating_duration_since(now),
+        )
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.wait(now) == Some(Duration::ZERO);
+        if due {
+            self.since = None;
         }
-        line.clear();
-        match reader.read_line(&mut line) {
+        due
+    }
+}
+
+fn run(stream: UnixStream, state: Arc<Mutex<CompState>>, wake: OwnedFd) {
+    let mut reader = BufReader::new(stream);
+    // Bytes, not a String: a read that times out mid-line keeps what it has,
+    // even when it stops inside a character.
+    let mut line = Vec::new();
+    let mut pending = Pending::default();
+    loop {
+        if pending.take_due(Instant::now()) {
+            query(&state);
+            let _ = unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr() as *const _, 1) };
+        }
+        // No timeout while idle. A zero one is refused, hence the floor.
+        let timeout = pending
+            .wait(Instant::now())
+            .map(|d| d.max(Duration::from_millis(1)));
+        let _ = reader.get_ref().set_read_timeout(timeout);
+        match reader.read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(_) => {
-                dirty = true;
-                // Events can arrive in bursts; query once after a short quiet
-                // window (the read timeout ends the burst).
+                if let Ok(mut s) = state.lock() {
+                    s.urgency_event(&String::from_utf8_lossy(&line));
+                }
+                line.clear();
+                pending.event(Instant::now());
             }
             Err(e)
                 if matches!(
@@ -296,20 +382,7 @@ fn run(
                     std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                if dirty {
-                    dirty = false;
-                    if last.elapsed() >= Duration::from_millis(40) {
-                        query(&state);
-                        let _ =
-                            unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr() as *const _, 1) };
-                        last = Instant::now();
-                    } else {
-                        dirty = true;
-                    }
-                }
-            }
+                ) => {}
             Err(_) => break,
         }
     }
@@ -519,6 +592,9 @@ fn query(state: &Arc<Mutex<CompState>>) {
     }
 
     if let Ok(mut s) = state.lock() {
+        // Taken under the lock: events keep arriving during a query.
+        next.urgent = std::mem::take(&mut s.urgent);
+        next.settle_urgency();
         *s = next;
     }
 }
@@ -640,11 +716,7 @@ mod tests {
         };
         CompState {
             monitors: vec![m(0, "DP-1"), m(2, "DP-2")],
-            clients: vec![
-                c(0, 0, true),
-                c(2, 2, true),
-                c(2, 3, false),
-            ],
+            clients: vec![c(0, 0, true), c(2, 2, true), c(2, 3, false)],
             ..Default::default()
         }
     }
@@ -732,5 +804,116 @@ mod tests {
             lowest_normal(&serde_json::json!({ "not": "a list" }), "DP-1"),
             None
         );
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Feed events `every` ms apart for `total` ms, returning when queries ran.
+    fn queries(every: u64, total: u64) -> Vec<u64> {
+        let start = Instant::now();
+        let mut p = Pending::default();
+        let mut ran = Vec::new();
+        for t in 0..total {
+            if p.take_due(start + ms(t)) {
+                ran.push(t);
+            }
+            if t % every == 0 {
+                p.event(start + ms(t));
+            }
+        }
+        ran
+    }
+
+    #[test]
+    fn an_idle_listener_waits_for_nothing() {
+        let mut p = Pending::default();
+        assert_eq!(p.wait(Instant::now()), None);
+        assert!(!p.take_due(Instant::now()));
+    }
+
+    #[test]
+    fn a_burst_is_queried_once_after_it_goes_quiet() {
+        let start = Instant::now();
+        let mut p = Pending::default();
+        for t in [0, 5, 10] {
+            p.event(start + ms(t));
+        }
+        assert!(!p.take_due(start + ms(69)));
+        assert!(p.take_due(start + ms(70)));
+        assert_eq!(p.wait(start + ms(70)), None, "and not again");
+    }
+
+    #[test]
+    fn a_constant_stream_is_queried_at_the_maximum_wait() {
+        assert_eq!(queries(30, 500), [150, 300, 450]);
+        let ran = queries(1, 1000);
+        assert_eq!(ran.len(), 6, "not once per event: {ran:?}");
+    }
+
+    /// Workspace 1 is shown on DP-1; "a" and "b" are on 2 and 3.
+    fn urgent_state() -> CompState {
+        let w = |id: i32| Workspace {
+            id,
+            name: id.to_string(),
+            ..Default::default()
+        };
+        let c = |address: &str, workspace: i32| Client {
+            address: address.into(),
+            workspace,
+            workspace_name: workspace.to_string(),
+            ..Default::default()
+        };
+        CompState {
+            workspaces: vec![w(1), w(2), w(3)],
+            clients: vec![c("0xa", 2), c("0xb", 3)],
+            monitors: state().monitors,
+            ..Default::default()
+        }
+    }
+
+    fn urgent_ids(s: &mut CompState) -> Vec<i32> {
+        s.settle_urgency();
+        s.workspaces
+            .iter()
+            .filter(|w| w.urgent)
+            .map(|w| w.id)
+            .collect()
+    }
+
+    #[test]
+    fn an_urgent_window_marks_its_workspace_until_focused_or_closed() {
+        for end in ["activewindowv2>>a\n", "closewindow>>a\n"] {
+            let mut s = urgent_state();
+            s.urgency_event("urgent>>a\n");
+            assert_eq!(urgent_ids(&mut s), [2]);
+            assert_eq!(urgent_ids(&mut s), [2], "and survives a re-query");
+            s.urgency_event("activewindowv2>>b\n");
+            assert_eq!(urgent_ids(&mut s), [2], "another window's focus");
+            s.urgency_event(end);
+            assert_eq!(urgent_ids(&mut s), [0; 0], "{end}");
+        }
+    }
+
+    #[test]
+    fn urgency_follows_a_moved_window() {
+        let mut s = urgent_state();
+        s.urgency_event("urgent>>a");
+        s.clients[0].workspace = 3;
+        s.clients[0].workspace_name = "3".into();
+        assert_eq!(urgent_ids(&mut s), [3]);
+    }
+
+    #[test]
+    fn a_window_on_a_shown_workspace_leaves_no_mark_behind() {
+        let mut s = urgent_state();
+        s.urgency_event("urgent>>a");
+        s.monitors[0].active_workspace = 2;
+        s.monitors[0].active_workspace_name = "2".into();
+        assert_eq!(urgent_ids(&mut s), [0; 0]);
+        s.monitors[0].active_workspace = 1;
+        s.monitors[0].active_workspace_name = "1".into();
+        assert_eq!(urgent_ids(&mut s), [0; 0], "leaving does not bring it back");
     }
 }
