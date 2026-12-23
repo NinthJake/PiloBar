@@ -1440,6 +1440,84 @@ mod tests {
     }
 
     #[test]
+    fn translucent_circle_rim_stays_between_centre_and_ground() {
+        let dark = [27u8, 27, 28];
+        let light = [224u8, 224, 226];
+        for (ground, ink) in [(dark, light), (light, dark)] {
+            for alpha in [20u8, 89, 128, 200, 254] {
+                for d in [5u32, 6, 7, 8, 32] {
+                    for border in [None, Some(2.0)] {
+                        let mut fb = Framebuf::new(d, d);
+                        let bg = premul([ground[0], ground[1], ground[2], 255]);
+                        fb.view().fill(bg);
+                        let color = [ink[0], ink[1], ink[2], alpha];
+                        let r = Rect::new(0, 0, d, d);
+                        match border {
+                            None => fill_round_rect(&mut fb.view(), r, [9999.0; 4], color),
+                            Some(w) => {
+                                fill_round_rect_border(&mut fb.view(), r, [9999.0; 4], w, color)
+                            }
+                        }
+                        // What a fully covered pixel comes out as.
+                        let mut solid = Framebuf::new(1, 1);
+                        solid.view().fill(bg);
+                        solid.view().blend_cov(0, 0, premul(color), 255);
+                        let full = solid.pixel(0, 0);
+                        for y in 0..d {
+                            for x in 0..d {
+                                let p = fb.pixel(x, y);
+                                for sh in [16, 8, 0] {
+                                    let ch = |v: u32| (v >> sh) & 0xFF;
+                                    let (lo, hi) =
+                                        (ch(bg).min(ch(full)), ch(bg).max(ch(full)));
+                                    assert!(
+                                        (lo..=hi).contains(&ch(p)),
+                                        "{d} px alpha {alpha} border {border:?} ({x},{y}): {} outside {lo}..={hi}",
+                                        ch(p)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_circle_coverage_matches_its_area_at_odd_and_even_diameters() {
+        for d in 1u32..=48 {
+            let r = d as f32 / 2.0;
+            let mut total = 0.0f64;
+            for y in 0..d {
+                for x in 0..d {
+                    let (px, py) = (x as f32 - r, y as f32 - r);
+                    let got = circle_rect_area(r, px, py, px + 1.0, py + 1.0) as f64;
+                    let mirror = |mx: u32, my: u32| {
+                        let (px, py) = (mx as f32 - r, my as f32 - r);
+                        circle_rect_area(r, px, py, px + 1.0, py + 1.0) as f64
+                    };
+                    for m in [mirror(d - 1 - x, y), mirror(x, d - 1 - y), mirror(y, x)] {
+                        assert!((got - m).abs() < 1e-3, "{d} px ({x},{y}): {got} vs {m}");
+                    }
+                    // Supersampling is good to about half a percent.
+                    let want = circle_coverage(x, y, r as f64, r as f64, r as f64);
+                    assert!(
+                        (got - want).abs() < 0.008,
+                        "{d} px ({x},{y}): coverage {got:.4}, area {want:.4}"
+                    );
+                    total += got;
+                }
+            }
+            let area = std::f64::consts::PI * (r as f64) * (r as f64);
+            assert!(
+                (total - area).abs() < area * 1e-3,
+                "{d} px: covers {total:.4}, area {area:.4}"
+            );
+        }
+    }
+
+    #[test]
     fn full_circle_is_symmetric() {
         let mut fb = Framebuf::new(48, 48);
         fb.view().fill(0);
@@ -1810,8 +1888,8 @@ fn circle_rect_area(r: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
         }
         // top is y1 (constant) unless the circle is lower; bottom is y0
         // (constant) unless the circle's lower arc is higher.
-        let top_s = y1 >= 0.0 && s < y1;
-        let bot_s = y0 <= 0.0 && -s > y0;
+        let top_s = y1 >= 0.0 && s <= y1;
+        let bot_s = y0 <= 0.0 && -s >= y0;
         let c = (if top_s { 0.0 } else { y1 }) - (if bot_s { 0.0 } else { y0 });
         let k = if top_s { 1.0 } else { 0.0 } + if bot_s { 1.0 } else { 0.0 };
         area += c * (b - a) + k * (circle_quad(r, b) - circle_quad(r, a));
