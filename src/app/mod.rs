@@ -882,6 +882,7 @@ impl AppState {
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
             || self.outs.iter().any(|o| o.picker_away.is_active())
+            || self.outs.iter().any(|o| o.ws_pill.is_active())
             || (self.model.panel == Some(Panel::Wallpaper) && self.wall_cards.is_active())
             || self.model.dashboard.page_t.is_active()
             || self.dash_slider.iter().any(|a| a.is_active())
@@ -942,6 +943,15 @@ impl AppState {
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
         soon.map(|at| at.saturating_duration_since(now).as_millis().min(60_000) as i32 + 1)
+    }
+
+    /// Point every output's workspace pill at what its row shows now.
+    pub fn sync_ws_pills(&mut self) {
+        let dur = config::DUR_GLIDE * config::motion_scale();
+        for i in 0..self.outs.len() {
+            let (ids, active) = crate::bar::widgets::workspace_row(self, i);
+            self.outs[i].ws_pill.sync(&ids, active, dur);
+        }
     }
 
     /// Advance animations. `dt` is 0 on the first frame after an idle wake.
@@ -1023,6 +1033,13 @@ impl AppState {
         // The picker comes to rest on a picture: fetch its full-size decode
         // now, so Enter can grow the card at once (T30).
         self.step_wall_preview();
+
+        self.sync_ws_pills();
+        for out in &mut self.outs {
+            if out.ws_pill.step(dt) {
+                out.bar.change = Change::Full;
+            }
+        }
 
         // Tweens are driven here, so the surfaces they move must be marked
         // dirty on every step — otherwise a frame lands mid-animation and
