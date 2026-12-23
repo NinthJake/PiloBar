@@ -430,6 +430,16 @@ pub fn grid_step(sections: &[LauncherSection], sel: usize, down: bool, columns: 
     start + (sel - rows[row].0).min(len - 1)
 }
 
+/// Pin the app last, or unpin it.
+pub fn toggle_pin(pinned: &mut Vec<String>, id: &str) {
+    let key = app_key(id);
+    if pinned.iter().any(|p| p == key) {
+        pinned.retain(|p| p != key);
+    } else {
+        pinned.push(key.to_string());
+    }
+}
+
 fn split_exec(exec: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -730,6 +740,17 @@ mod tests {
         assert_eq!(up(7), 5);
         assert_eq!(up(5), 1);
         assert_eq!(grid_step(&[], 3, true, 4), 0);
+    }
+
+    #[test]
+    fn pinning_appends_and_pinning_again_removes() {
+        let mut pinned = names(&["gone"]);
+        toggle_pin(&mut pinned, "Ash.desktop");
+        toggle_pin(&mut pinned, "Birch.desktop");
+        assert_eq!(pinned, names(&["gone", "Ash", "Birch"]));
+        toggle_pin(&mut pinned, "Ash.desktop");
+        // An uninstalled app's pin is left alone.
+        assert_eq!(pinned, names(&["gone", "Birch"]));
     }
 
     #[test]

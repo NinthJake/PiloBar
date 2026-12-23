@@ -29,6 +29,8 @@ pub enum Key {
     PageDown,
     BackWord,
     BackAll,
+    /// Ctrl+P: pin in the launcher, Up anywhere else.
+    Pin,
 }
 
 #[derive(Default)]
@@ -853,6 +855,7 @@ impl AppState {
         }
         if button == BTN_RIGHT {
             match target {
+                Target::Launch(i) | Target::LaunchPin(i) => self.pin_item(i),
                 Target::Taskbar(g) => {
                     let groups = self.model.task_groups();
                     if let Some(group) = groups.get(g) {
@@ -1289,7 +1292,7 @@ impl AppState {
                 self.launch_hit(crate::model::LauncherItem::AllApps, false);
             }
             Target::LaunchAction(i, action) => self.launch_item_action(i, action),
-            Target::LaunchPin(_) => {}
+            Target::LaunchPin(i) => self.pin_item(i),
             Target::WallPick(i, index, _) => {
                 if i < self.model.wallpapers.len() {
                     if i == self.model.wall_sel {
@@ -1342,7 +1345,11 @@ impl AppState {
         }
     }
 
-    pub fn on_key(&mut self, key: Key) {
+    pub fn on_key(&mut self, mut key: Key) {
+        let in_settings_window = self.keyboard_surface == Some(crate::settings_window::SID);
+        if key == Key::Pin && (in_settings_window || self.model.panel != Some(Panel::Launcher)) {
+            key = Key::Up;
+        }
         if self.keyboard_surface == Some(crate::settings_window::SID) {
             if let Some(mut w) = self.settings_win.take() {
                 w.on_key(self, key);
@@ -1671,6 +1678,20 @@ impl AppState {
         self.dirty_all();
     }
 
+    /// Pin or unpin the app at `item` in the launcher's list.
+    fn pin_item(&mut self, item: usize) {
+        let Some(crate::model::LauncherItem::App(hit)) = self.model.launcher_results.get(item)
+        else {
+            return;
+        };
+        let Some(app) = self.model.apps.get(hit.app) else {
+            return;
+        };
+        crate::settings::toggle_pin(&app.id);
+        self.refresh_launcher_results();
+        self.dirty_all();
+    }
+
     fn launcher_key(&mut self, key: Key) {
         match key {
             Key::Enter => {
@@ -1682,6 +1703,7 @@ impl AppState {
                     self.launch_hit(hit, new);
                 }
             }
+            Key::Pin => self.pin_item(self.model.launcher_sel),
             Key::Down => self.launcher_vertical(true),
             Key::Up => self.launcher_vertical(false),
             Key::Right => self.launcher_horizontal(true),

@@ -166,7 +166,9 @@ impl Keyboard {
             ks::KEY_u if ctrl => Key::BackAll,
             ks::KEY_h if ctrl => Key::Backspace,
             ks::KEY_n | ks::KEY_j if ctrl => Key::Down,
-            ks::KEY_p | ks::KEY_k if ctrl => Key::Up,
+            // The launcher's pin toggle; elsewhere it is Up (`on_key`).
+            ks::KEY_p if ctrl => Key::Pin,
+            ks::KEY_k if ctrl => Key::Up,
             ks::KEY_a if ctrl => Key::Home,
             ks::KEY_e if ctrl => Key::End,
             _ if ctrl => return None,

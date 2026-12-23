@@ -495,6 +495,10 @@ pub fn pinned() -> Vec<String> {
     with(|s| s.pinned.clone())
 }
 
+pub fn toggle_pin(id: &str) {
+    update(|s| crate::bar::launcher_data::toggle_pin(&mut s.pinned, id));
+}
+
 /// Record a launch for the frequent/recent launcher ordering.
 pub fn record_launch(id: &str) {
     record(id, 1);
@@ -688,6 +692,13 @@ mod tests {
 
     fn keys(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_settings_file_from_before_pins_loads() {
+        let s: Settings = serde_json::from_str(r#"{"theme":"x","usage":{}}"#).unwrap();
+        assert!(s.pinned.is_empty());
+        assert_eq!(s.theme, "x");
     }
 
     #[test]
