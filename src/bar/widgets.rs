@@ -135,10 +135,12 @@ const WS_GAP: u32 = 1;
 /// The active pill: its cell less a pixel a side.
 const WS_PILL_W: u32 = WS_CELL_W + WS_PILL_EXTRA - 2;
 const WS_PILL_H: u32 = 22;
-/// Dot sizes, and how faint an empty workspace's dot is.
+/// Dot sizes, and how far an empty workspace's dot is from the surface towards
+/// the ink. The colour is opaque: a translucent circle is drawn with a rim
+/// brighter than its centre.
 const WS_DOT_OCCUPIED: u32 = 8;
 const WS_DOT_EMPTY: u32 = 6;
-const WS_EMPTY_ALPHA: f32 = 0.35;
+const WS_EMPTY_TINT: f32 = 0.35;
 /// The clear space over which a dot fades as the pill nears it; touching the
 /// pill it is gone, so none is ever seen half cut.
 const WS_DOT_FADE: f32 = 4.0;
@@ -312,7 +314,10 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         } else if ws.is_some_and(|w| w.windows > 0) {
             (WS_DOT_OCCUPIED, t.on_surface)
         } else {
-            (WS_DOT_EMPTY, config::alpha(t.on_surface, WS_EMPTY_ALPHA))
+            (
+                WS_DOT_EMPTY,
+                theme::mix(t.surface, t.on_surface, WS_EMPTY_TINT),
+            )
         };
         let dot_x = x + (cell_w - size) / 2;
         let shown = pill_x.map_or(1.0, |p| ws_dot_alpha(dot_x, size, p));
