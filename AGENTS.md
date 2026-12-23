@@ -426,6 +426,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   stale cache entry cannot be tapped. Battery `info` runs only for paired
   connected devices. Wi-Fi/Bluetooth lists show 5/4 rows and scroll with the
   wheel when longer.
+- **Service threads sleep until their next deadline.** The services worker
+  and the DDC thread wait on a `services::Kick`, the notification thread in
+  `poll()` on the bus and its command pipe. Anything that changes what is due
+  (a pending slider value, a fast-refresh flag, a queued D-Bus command, stop)
+  must kick after writing it, or it waits for the next periodic read; a
+  `sleep` or timeout tick in one of these loops costs idle wakeups.
 - **DDC brightness is its own thread.** `services/brightness_loop` handles
   `pending_brightness` (detect + `getvcp 10`, then `setvcp`) and wakes the UI
   through a dup of the services pipe. A read is ~650 ms each; never run it on

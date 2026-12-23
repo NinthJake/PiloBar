@@ -16,7 +16,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::{AudioState, BtDevice, BtState, Net, NetBackend, NetState, Sink};
@@ -41,7 +41,52 @@ pub enum BrightnessCmd {
     },
 }
 
+/// Wakes a service thread that sleeps until its next deadline. A kick that
+/// comes before the thread waits is remembered, so none is lost.
+#[derive(Default)]
+pub struct Kick {
+    kicked: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Kick {
+    pub fn kick(&self) {
+        *self.kicked.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_one();
+    }
+
+    /// Sleep until kicked or, with a deadline, until it passes.
+    fn wait(&self, deadline: Option<Instant>) {
+        let mut kicked = self.kicked.lock().unwrap_or_else(|e| e.into_inner());
+        while !*kicked {
+            let Some(at) = deadline else {
+                kicked = self.cv.wait(kicked).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            kicked = self
+                .cv
+                .wait_timeout(kicked, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *kicked = false;
+    }
+}
+
+/// How long a volume or microphone slider rests before it is written.
+const VOLUME_SETTLE: Duration = Duration::from_millis(70);
+/// The same for brightness, whose DDC writes are slow.
+const BRIGHTNESS_SETTLE: Duration = Duration::from_millis(150);
+
 pub struct Shared {
+    /// Wakes the audio/network/Bluetooth worker.
+    pub kick: Kick,
+    /// Wakes the DDC thread.
+    pub brightness_kick: Kick,
     pub state: Mutex<Snapshot>,
     pub pending_volume: Mutex<Option<(f32, Instant)>>,
     pub pending_mic: Mutex<Option<(f32, Instant)>>,
@@ -99,6 +144,8 @@ pub struct Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.shared.kick.kick();
+        self.shared.brightness_kick.kick();
     }
 }
 
@@ -124,6 +171,8 @@ pub fn start() -> Worker {
     let (read, mut write) = wake_pipe();
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared {
+        kick: Kick::default(),
+        brightness_kick: Kick::default(),
         state: Mutex::new(Snapshot::default()),
         pending_volume: Mutex::new(None),
         pending_mic: Mutex::new(None),
@@ -180,20 +229,29 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
     let mut last_audio = Instant::now();
     let mut last_net = Instant::now();
     let mut last_bt = Instant::now();
-    let mut last_vol_set = Instant::now();
 
     loop {
+        // Sleep until a settling slider or the next periodic read is due, or
+        // something changes what is due.
+        let settling = [&shared.pending_volume, &shared.pending_mic]
+            .into_iter()
+            .filter_map(|p| p.lock().ok()?.as_ref().map(|&(_, at)| at + VOLUME_SETTLE));
+        let reads = [
+            last_audio + audio_every(&shared),
+            last_net + net_every(&shared),
+            last_bt + bt_every(&shared),
+        ];
+        shared.kick.wait(settling.chain(reads).min());
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
 
         let mut changed = false;
 
         // Debounced slider writes: one process per settle, not per pixel.
         let pending = shared.pending_volume.lock().ok().and_then(|mut p| {
             if p.as_ref()
-                .is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(70))
+                .is_some_and(|(_, t)| t.elapsed() >= VOLUME_SETTLE)
             {
                 p.take()
             } else {
@@ -205,14 +263,13 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
             if let Ok(mut s) = shared.state.lock() {
                 s.audio.volume = v;
             }
-            last_vol_set = Instant::now();
-            last_audio = last_vol_set;
+            last_audio = Instant::now();
         }
 
         // The microphone slider uses the same settle window.
         let pending_mic = shared.pending_mic.lock().ok().and_then(|mut p| {
             if p.as_ref()
-                .is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(70))
+                .is_some_and(|(_, t)| t.elapsed() >= VOLUME_SETTLE)
             {
                 p.take()
             } else {
@@ -228,8 +285,7 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
         }
 
         let fast_audio = shared.fast_audio.load(Ordering::Relaxed);
-        let audio_every = if fast_audio { 1 } else { 5 };
-        if last_audio.elapsed() >= Duration::from_secs(audio_every) {
+        if last_audio.elapsed() >= audio_every(&shared) {
             last_audio = Instant::now();
             let mut next = read_audio(fast_audio);
             if let Ok(mut s) = shared.state.lock() {
@@ -253,8 +309,7 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
         }
 
         let fast_net = shared.fast_net.load(Ordering::Relaxed);
-        let net_every = if fast_net { 2 } else { 15 };
-        if last_net.elapsed() >= Duration::from_secs(net_every) {
+        if last_net.elapsed() >= net_every(&shared) {
             last_net = Instant::now();
             let mut prev = NetState::default();
             if let Ok(s) = shared.state.lock() {
@@ -269,12 +324,7 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
             }
         }
 
-        let bt_every = if shared.fast_bt.load(Ordering::Relaxed) {
-            3
-        } else {
-            30
-        };
-        if last_bt.elapsed() >= Duration::from_secs(bt_every) {
+        if last_bt.elapsed() >= bt_every(&shared) {
             last_bt = Instant::now();
             let fast = shared.fast_bt.load(Ordering::Relaxed);
             let found = shared
@@ -300,8 +350,22 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
         if changed {
             notify(wake);
         }
-        let _ = last_vol_set;
     }
+}
+
+fn audio_every(shared: &Shared) -> Duration {
+    let fast = shared.fast_audio.load(Ordering::Relaxed);
+    Duration::from_secs(if fast { 1 } else { 5 })
+}
+
+fn net_every(shared: &Shared) -> Duration {
+    let fast = shared.fast_net.load(Ordering::Relaxed);
+    Duration::from_secs(if fast { 2 } else { 15 })
+}
+
+fn bt_every(shared: &Shared) -> Duration {
+    let fast = shared.fast_bt.load(Ordering::Relaxed);
+    Duration::from_secs(if fast { 3 } else { 30 })
 }
 
 /// The DDC/CI thread. Reads and writes block for hundreds of milliseconds
@@ -310,15 +374,23 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
 /// drag has been quiet for 150 ms; a release forces them immediately.
 fn brightness_loop(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
     loop {
+        let due = shared.pending_brightness.lock().ok().and_then(|p| {
+            p.as_ref().map(|cmd| match cmd {
+                BrightnessCmd::Set {
+                    force: false, at, ..
+                } => *at + BRIGHTNESS_SETTLE,
+                _ => Instant::now(),
+            })
+        });
+        shared.brightness_kick.wait(due);
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(30));
         let cmd = shared.pending_brightness.lock().ok().and_then(|mut p| {
             let ready = match p.as_ref() {
                 Some(BrightnessCmd::Refresh(..)) => true,
                 Some(BrightnessCmd::Set { force, at, .. }) => {
-                    *force || at.elapsed() >= Duration::from_millis(150)
+                    *force || at.elapsed() >= BRIGHTNESS_SETTLE
                 }
                 None => false,
             };
@@ -570,6 +642,7 @@ pub fn request_volume(v: f32, shared: &Shared) {
     if let Ok(mut p) = shared.pending_volume.lock() {
         *p = Some((v, Instant::now()));
     }
+    shared.kick.kick();
 }
 
 fn set_mic_volume(v: f32) {
@@ -601,6 +674,7 @@ pub fn request_mic_volume(v: f32, shared: &Shared) {
     if let Ok(mut p) = shared.pending_mic.lock() {
         *p = Some((v, Instant::now()));
     }
+    shared.kick.kick();
 }
 
 pub fn toggle_mic_mute(shared: &Shared) {
@@ -712,6 +786,7 @@ pub fn brightness_refresh(shared: &Shared, connector: &str, outputs: Vec<String>
     if let Ok(mut p) = shared.pending_brightness.lock() {
         *p = Some(BrightnessCmd::Refresh(connector.to_string(), outputs));
     }
+    shared.brightness_kick.kick();
 }
 
 /// Queue a slider value. `force` writes immediately (pointer released);
@@ -735,6 +810,7 @@ pub fn brightness_set(shared: &Shared, percent: u32, force: bool) {
             at: Instant::now(),
         });
     }
+    shared.brightness_kick.kick();
 }
 
 pub fn toggle_mute(shared: &Shared) {
@@ -1854,9 +1930,16 @@ pub fn bt_power(shared: &Arc<Shared>, on: bool) {
 
 /// Ask the worker for fast refreshes while a panel is open.
 pub fn set_fast(shared: &Shared, net: bool, audio: bool, bt: bool) {
-    shared.fast_net.store(net, Ordering::Relaxed);
-    shared.fast_audio.store(audio, Ordering::Relaxed);
-    shared.fast_bt.store(bt, Ordering::Relaxed);
+    // Called every frame: only a change is worth waking the worker for.
+    let changed = [
+        (&shared.fast_net, net),
+        (&shared.fast_audio, audio),
+        (&shared.fast_bt, bt),
+    ]
+    .map(|(flag, on)| flag.swap(on, Ordering::Relaxed) != on);
+    if changed.contains(&true) {
+        shared.kick.kick();
+    }
 }
 
 #[cfg(test)]
@@ -1864,9 +1947,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_kick_before_the_wait_is_not_lost() {
+        let kick = Kick::default();
+        kick.kick();
+        let started = Instant::now();
+        kick.wait(Some(started + Duration::from_secs(5)));
+        kick.wait(Some(Instant::now() + Duration::from_millis(20)));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(20), "second wait times out");
+        assert!(took < Duration::from_secs(1), "first wait returns at once");
+    }
+
+    #[test]
+    fn a_kick_wakes_a_wait_without_a_deadline() {
+        let kick = Arc::new(Kick::default());
+        let other = kick.clone();
+        let t = std::thread::spawn(move || other.wait(None));
+        kick.kick();
+        t.join().unwrap();
+    }
+
+    #[test]
     fn matches_compares_the_worker_state_without_cloning() {
         let (read, write) = wake_pipe();
         let shared = Shared {
+            kick: Kick::default(),
+            brightness_kick: Kick::default(),
             state: Mutex::new(Snapshot::default()),
             pending_volume: Mutex::new(None),
             pending_mic: Mutex::new(None),
