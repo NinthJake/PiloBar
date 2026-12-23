@@ -1746,6 +1746,22 @@ mod tests {
     }
 
     #[test]
+    fn any_folder_size_rests_with_the_selected_picture_in_the_middle() {
+        for count in (1..=SLOTS).chain([30]) {
+            // The camera rests on any copy of the selection, also past a wrap.
+            for rest in -2 * count as isize..=2 * count as isize {
+                let selected = rest.rem_euclid(count as isize) as usize;
+                let middle: Vec<usize> = stage_slots(count, rest as f32)
+                    .into_iter()
+                    .filter(|(d, _, _)| *d == 0.0)
+                    .map(|(_, i, _)| i)
+                    .collect();
+                assert_eq!(middle, [selected], "count {count} at {rest}");
+            }
+        }
+    }
+
+    #[test]
     fn clip_to_rect_keeps_a_quad_inside_the_window() {
         let window = Rect::new(0, 0, 100, 100);
         let outside = [(0.0, 0.0), (105.0, 0.0), (105.0, 100.0), (0.0, 100.0)];
