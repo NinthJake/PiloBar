@@ -127,7 +127,7 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
         }
         "bar" => match rest.first().copied().unwrap_or("toggle") {
             "open" => {
-                app.reveal();
+                app.open_bar();
                 "ok".into()
             }
             "close" => {
@@ -136,7 +136,7 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
             }
             _ => {
                 if app.hidden {
-                    app.reveal();
+                    app.open_bar();
                 } else {
                     app.hide_bar();
                 }

@@ -357,6 +357,11 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `overlay` for `panel_t`, `dashboard` when the dashboard is the open panel).
   Without that the first frame lands mid-animation and the panel freezes until
   an unrelated pointer event arrives.
+- **Every panel close re-arms auto-hide.** `schedule_hide` refuses while the
+  pointer is on the bar or after `pilo bar open` (`bar_held`, until the pointer
+  visits or the bar is closed). A full-screen overlay unmapping under a still
+  pointer sends the bar no Enter, so `pointer_on_bar` reads the pointer's last
+  place on the overlay too.
 - **The dashboard is seated by the bar's exclusive zone, not by its margin.**
   A top/bottom-anchored layer is already placed below/above the bar's zone, so
   `dashboard_margins(zone)` adds `BAR_H - max(0, zone)` on the bar side: 0

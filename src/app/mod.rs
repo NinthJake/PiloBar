@@ -95,6 +95,9 @@ pub struct AppState {
     pub start: Instant,
     pub hidden: bool,
     pub hide_at: Option<Instant>,
+    /// `pilo bar open` asked for the bar: auto-hide leaves it out until the
+    /// pointer visits it or it is closed.
+    pub bar_held: bool,
     pub slide: Tween,
     pub flare: Tween,
     pub panel_t: Tween,
@@ -182,6 +185,7 @@ impl AppState {
             start: Instant::now(),
             hidden: false,
             hide_at: None,
+            bar_held: false,
             slide: Tween::out_cubic(0.0, config::DUR_SLIDE),
             flare: Tween::eased(1.0, config::DUR_REVEAL, Ease::OutBack),
             panel_t: Tween::out_cubic(1.0, config::DUR_MED),
@@ -852,6 +856,7 @@ impl AppState {
                 self.wall_thumbs.clear();
                 self.wall_thumbs_pending.clear();
             }
+            self.schedule_hide();
         }
         if let Some(out) = self.outs.get_mut(idx) {
             out.disconnect();
@@ -1107,7 +1112,6 @@ impl AppState {
         }
 
         if self.panel_closing && !self.panel_t.is_active() {
-            let was_dashboard = self.model.panel == Some(Panel::Dashboard);
             let was_wallpaper = self.model.panel == Some(Panel::Wallpaper);
             self.model.panel = None;
             self.panel_closing = false;
@@ -1126,9 +1130,9 @@ impl AppState {
             if self.hide_after_panel {
                 self.hide_after_panel = false;
                 self.hide_bar_now();
-            } else if was_dashboard {
+            } else {
                 // The bar is on its own again: resume auto-hide on the normal
-                // delay instead of waiting for the pointer to leave it.
+                // delay instead of waiting for the pointer to visit it.
                 self.schedule_hide();
             }
         }
@@ -1297,6 +1301,31 @@ impl AppState {
         self.dirty_all();
     }
 
+    /// IPC `pilo bar open`/`bar toggle`: reveal the bar and keep it out.
+    pub fn open_bar(&mut self) {
+        self.reveal();
+        self.bar_held = true;
+        self.hide_at = None;
+    }
+
+    /// A panel's full-screen overlay covers the bar, and unmapping it under a
+    /// still pointer sends the bar no Enter: until the pointer moves, its last
+    /// place on the overlay is what says it rests on the bar.
+    fn pointer_on_bar(&self) -> bool {
+        match self.input.active {
+            Some((_, Kind::Bar)) => true,
+            Some((i, Kind::Overlay)) => {
+                let (x, y) = self.input.pos;
+                let (x, y) = (x as i32, y as i32);
+                crate::bar::build(self, i)
+                    .solid
+                    .iter()
+                    .any(|&[l, t, w, h]| x >= l && x < l + w && y >= t && y < t + h)
+            }
+            _ => false,
+        }
+    }
+
     pub fn reveal(&mut self) {
         self.hide_after_panel = false;
         if !self.hidden {
@@ -1332,6 +1361,7 @@ impl AppState {
     }
 
     fn hide_bar_now(&mut self) {
+        self.bar_held = false;
         self.hidden = true;
         self.slide.to(1.0);
         self.flare.to(0.0);
@@ -1340,7 +1370,11 @@ impl AppState {
     }
 
     pub fn schedule_hide(&mut self) {
-        if !crate::settings::auto_hide() || self.model.panel.is_some() {
+        if !crate::settings::auto_hide()
+            || self.model.panel.is_some()
+            || self.bar_held
+            || self.pointer_on_bar()
+        {
             return;
         }
         self.hide_at = Some(
@@ -1758,6 +1792,7 @@ impl AppState {
     /// reserve space again, optionally rebuild the bar for a new edge.
     pub fn on_settings_changed(&mut self, edge_changed: bool, qh: &QueueHandle<Self>) {
         if !crate::settings::auto_hide() {
+            self.bar_held = false;
             self.hidden = false;
             self.slide.to(0.0);
             self.flare.to(1.0);
