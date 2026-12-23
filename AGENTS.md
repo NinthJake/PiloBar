@@ -21,6 +21,27 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `pilo close`, `pilo volume up|down|set|mute|toggle-mute`,
   `pilo bar open|close|toggle`, `pilo workspace <id>`,
   `pilo wallpaper picker|next|prev|set|auto|interval|dir|status`, `pilo status`.
+- The launcher (`Panel::Launcher`): `bar::launcher_data` holds the pure
+  parts (search, `Listing::build`, `grid_step`, `reselect`, pins) and
+  `panels::launcher` only draws `model.launcher_view` (Home, Results,
+  AllApps), `launcher_sections` over the one flat `launcher_results`,
+  `launcher_sel` and `launcher_action` (the action chip with the keyboard).
+  `AppState::refresh_launcher_results` keeps the selected entry across a
+  rebuild (late file results, a pin, a window opening);
+  `reset_launcher(view)` starts a view from its top, so call that when the
+  query changes. File results cap the apps at 8 as soon as a query is long
+  enough to search files, so their arrival moves nothing above them.
+  - Search ranks a name match over generic name over keywords over comment.
+    Only the name matches scattered letters; `AppHit::matched` are its
+    `chars()` positions.
+  - "Running" is `Model::app_windows`: the taskbar's grouping, the window
+    with the lowest `focusHistoryID` per app. Switching records a use
+    (`Usage::last`, so Recent) but no launch (`count`, so not Frequent).
+  - `settings.json`'s `pinned` lists desktop ids without `.desktop`, in pin
+    order; an uninstalled app's pin is kept and not shown.
+  - Ctrl+P is `Key::Pin`, which `on_key` turns back into Up outside the
+    launcher. Home's arrows step the grid by `model::LAUNCHER_COLUMNS`,
+    which the view must lay out with.
 - The workspace switcher (`Panel::Workspaces`, `src/panels/workspaces.rs`,
   `pilo toggle workspaces`) snapshots every normal non-empty workspace at
   open, ordered by id, and marks the one active on the compositor-focused

@@ -59,12 +59,19 @@ bind = SUPER, Escape, exec, pilo close
   network (iwd/NetworkManager/ConnMan/wpa/kernel backends, Wi-Fi list,
   passphrase entry, Bluetooth devices), sound (volume slider, mute, outputs),
   window menu (right-click an app for its windows and Desktop Entry actions
-  such as Firefox's private window or Steam's Library), app launcher (fuzzy
-  search, keyboard, desktop entries, and a shutdown/reboot/sign-out/suspend
-  footer with confirmation), and a workspace switcher (every non-empty
+  such as Firefox's private window or Steam's Library), app launcher (see
+  below, with a shutdown/reboot/sign-out/suspend footer with confirmation),
+  and a workspace switcher (every non-empty
   workspace as a card with its windows; the choice moves to the invoking
   monitor and is focused there).
   Panels open under the widget that opened them, or centered from IPC.
+- The launcher. With nothing typed it shows pinned apps, recently used ones
+  and an "All apps" entry with the whole list (Esc or Backspace goes back).
+  Typing searches names, generic names, keywords and comments, and leads with
+  the best match, then other apps and files. Enter or a click switches to an
+  app that is already open and starts one that is not; Shift+Enter starts
+  another. Right and Left walk the selected app's Desktop Entry actions.
+  Ctrl+P or a right click pins and unpins.
 - A right-edge control dashboard (`pilo toggle dashboard`, and the bar's
   network/sound icons): expandable Wi-Fi (network list, inline passphrase
   field, connect/disconnect, radio and scan) and Bluetooth (paired and nearby
