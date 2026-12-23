@@ -348,6 +348,15 @@ impl AppState {
                         self.begin_wall_fade(out);
                     }
                 }
+                Done::Strip { key, px } => {
+                    if px.len() == (key.1 * key.2) as usize
+                        && self.launcher_look.strip_ready(key, px)
+                    {
+                        if let Some(o) = self.outs.get_mut(self.model.panel_out) {
+                            o.overlay.change = Change::Full;
+                        }
+                    }
+                }
                 Done::Preview {
                     path,
                     out,

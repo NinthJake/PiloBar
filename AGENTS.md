@@ -45,6 +45,23 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   - Ctrl+P is `Key::Pin`, which `on_key` turns back into Up outside the
     launcher. Home's arrows step the grid by `model::LAUNCHER_COLUMNS`,
     which the view must lay out with.
+  - The view (`panels::launcher`) is a run of blocks (heading, tile row,
+    hero, list row, "All apps"). The search field never moves on screen:
+    `Geometry::new` fixes its `y` per screen and `Geometry::card` grows the
+    card around it (upward from it on a bottom-edge anchored bar). When the
+    blocks do not fit, `window` draws the run holding the selection.
+  - The wallpaper strip shows on Home only, and is left out under
+    `STRIP_MIN_H`. Its pixels are the monitor's `WallOut::shown_px` scaled on
+    the wallpaper worker (`Job::Strip`), keyed by that buffer and the size;
+    a plain tonal rect stands in until it lands. No text is drawn over it.
+  - `LauncherLook` holds the motion (height, strip, gliding highlight,
+    staggered entrance) and the strip. `sync_launcher` sets its targets
+    before every render, `step` advances it and marks the overlay, landing
+    frame included, and it is dropped when the panel closes. The scene has
+    no clip, so what the card has not grown to yet is left out of the items,
+    hits and all.
+  - Power buttons sit on the left and the confirm's Yes on the right, so a
+    double click cannot confirm.
 - The workspace switcher (`Panel::Workspaces`, `src/panels/workspaces.rs`,
   `pilo toggle workspaces`) snapshots every normal non-empty workspace at
   open, ordered by id, and marks the one active on the compositor-focused

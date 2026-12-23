@@ -612,6 +612,7 @@ pub mod glyph {
     pub const CHECK: &str = "\u{f00c}";
     pub const MONITOR: &str = "\u{f108}";
     pub const LAYOUT: &str = "\u{f00a}";
+    pub const PIN: &str = "\u{f08d}";
     pub const FILE: &str = "\u{f15b}";
     /// The control center's quick tiles.
     pub const AIRPLANE: &str = "\u{f072}";

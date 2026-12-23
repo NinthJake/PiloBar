@@ -72,6 +72,10 @@ bind = SUPER, Escape, exec, pilo close
   app that is already open and starts one that is not; Shift+Enter starts
   another. Right and Left walk the selected app's Desktop Entry actions.
   Ctrl+P or a right click pins and unpins.
+  Pinned and recent apps are large icon tiles under a strip of the monitor's
+  wallpaper; the best match is a card with its actions as chips. The card's
+  height follows its content while the search field stays where it is, and
+  the power buttons at the bottom are icons that name themselves on hover.
 - A right-edge control dashboard (`pilo toggle dashboard`, and the bar's
   network/sound icons): expandable Wi-Fi (network list, inline passphrase
   field, connect/disconnect, radio and scan) and Bluetooth (paired and nearby

@@ -111,6 +111,7 @@ pub struct AppState {
     pub toast_out: usize,
     pub identify_until: Option<Instant>,
     pub icons: crate::bar::icons::IconStore,
+    pub launcher_look: crate::panels::launcher::LauncherLook,
     pub launcher: crate::bar::launcher_data::LauncherData,
     pub notif: Option<crate::notifications::Daemon>,
     pub file_search: crate::file_search::FileSearch,
@@ -197,6 +198,7 @@ impl AppState {
             toast_out: 0,
             identify_until: None,
             icons: crate::bar::icons::IconStore::new(),
+            launcher_look: Default::default(),
             launcher,
             notif: None,
             file_search: crate::file_search::FileSearch::new(),
@@ -925,6 +927,7 @@ impl AppState {
             || self.feedback_active()
             || self.flare.is_active()
             || self.panel_t.is_active()
+            || self.launcher_look.active()
             || self.picker_fill.is_some()
             || self.arrange_drag.is_some()
             || self.wallpaper_active()
@@ -1018,6 +1021,11 @@ impl AppState {
         // while the card is fixed to its captured start.
         if self.picker_fill.is_none() {
             self.panel_t.step(dt);
+        }
+        if self.launcher_look.step(dt) {
+            if let Some(o) = self.outs.get_mut(self.model.panel_out) {
+                o.overlay.change = Change::Full;
+            }
         }
         self.arrange_step();
         self.step_wallpaper_anim(dt);
@@ -1693,17 +1701,6 @@ impl AppState {
         (x, y)
     }
 
-    pub fn launcher_rect(&self, out_idx: usize) -> (u32, u32, u32, u32) {
-        let Some(out) = self.outs.get(out_idx) else {
-            return (0, 0, 0, 0);
-        };
-        let w = 680u32.min(out.screen_w.saturating_sub(40));
-        let h = 560u32.min(out.screen_h.saturating_sub(40));
-        let x = out.screen_w.saturating_sub(w) / 2;
-        let y = out.screen_h.saturating_sub(h) / 2;
-        (x, y, w, h)
-    }
-
     /// Re-reads the desktop entries so an app installed while the bar runs
     /// (a Flatpak install, an editor writing a .desktop file) shows up the
     /// next time the launcher opens instead of only after a restart.
@@ -1772,7 +1769,8 @@ impl AppState {
             names.push(a.icon.clone());
             names.push(a.name.clone());
         }
-        self.icons.prefetch(&names);
+        self.icons
+            .prefetch(&names, crate::panels::launcher::ROW_ICON_PX);
     }
 
     pub fn on_tick(&mut self, clock: String, date: String) {
@@ -2018,7 +2016,7 @@ impl AppState {
 /// The x of a `w`-wide panel card centred on the bar icon at `anchor`
 /// (output-local px), kept 8 px inside an `sw`-wide output. An icon near
 /// either edge clamps the card instead of letting it hang off the output.
-fn panel_x(anchor: Option<f32>, sw: u32, w: u32) -> u32 {
+pub(crate) fn panel_x(anchor: Option<f32>, sw: u32, w: u32) -> u32 {
     let x = match anchor {
         Some(cx) => (cx - w as f32 / 2.0).round() as i32,
         None => (sw as i32 - w as i32) / 2,

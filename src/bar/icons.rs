@@ -60,9 +60,9 @@ impl IconStore {
         }
     }
 
-    pub fn prefetch(&self, names: &[String]) {
+    pub fn prefetch(&self, names: &[String], size: u32) {
         for n in names {
-            let _ = self.get(n, 24);
+            let _ = self.get(n, size);
         }
     }
 

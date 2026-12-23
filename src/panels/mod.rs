@@ -174,6 +174,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     if panel == Panel::Arrange {
         return arrange::build(app, out_idx);
     }
+    if panel == Panel::Launcher {
+        return launcher::scene(app, out_idx);
+    }
     if panel == Panel::Dashboard {
         // The dashboard draws on its own right-edge surface; the overlay is
         // only the full-screen click-outside backdrop beneath it. Layer-shell
@@ -194,28 +197,14 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     }
     let out = app.outs.get(out_idx)?;
     let screen_h = out.screen_h.max(config::BAR_H);
-    let centered = panel == Panel::Launcher && app.model.panel_anchor.is_none();
-    let (w, fixed_h) = if panel == Panel::Launcher {
-        if centered {
-            let (_, _, w, h) = app.launcher_rect(out_idx);
-            (w, Some(h))
-        } else {
-            (460, Some(520))
-        }
-    } else {
-        (inner_width(panel), None)
-    };
-    let card_h = fixed_h.map(|h| h.min(screen_h.saturating_sub(20)).max(40));
+    let w = inner_width(panel);
     let inner = w.saturating_sub(2 * theme::SPACE_LG);
-    // Top padding plus an 8 px bottom margin: the launcher's fixed card lets
-    // its last row sit in the bottom padding, as the 8-row layout always did.
-    let launcher_avail = card_h.map(|h| h.saturating_sub(theme::SPACE_LG + theme::SPACE_SM));
     let content = match panel {
         Panel::Calendar => calendar::build(app, inner),
         Panel::Network => network::build(app, inner),
         Panel::Sound => sound::build(app, inner),
         Panel::Windows => windows::build(app, inner),
-        Panel::Launcher => launcher::build(app, inner, centered, launcher_avail),
+        Panel::Launcher => unreachable!("the launcher is built above"),
         Panel::Wallpaper => unreachable!("the carousel is built above"),
         Panel::Workspaces => workspaces::build(app, inner),
         Panel::Dashboard => unreachable!("the dashboard has its own surface"),
@@ -223,7 +212,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     };
     let t = theme::t();
     let card: Node = Frame::new(content)
-        .size(w, fixed_h.unwrap_or(0))
+        .size(w, 0)
         .pad(theme::SPACE_LG)
         .radius(theme::SHAPE_LG)
         .bg(alpha(t.surface_container_low, 0.97))
@@ -232,11 +221,8 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
 
     let ctx = Ctx { fonts: &app.fonts };
     let measured = card.measure(&ctx);
-    let h = card_h.unwrap_or(measured.h.min(screen_h.saturating_sub(20)).max(40));
-    let (x, y) = if centered {
-        let (x, y, _, _) = app.launcher_rect(out_idx);
-        (x, y)
-    } else if panel == Panel::Workspaces {
+    let h = measured.h.min(screen_h.saturating_sub(20)).max(40);
+    let (x, y) = if panel == Panel::Workspaces {
         // An Alt-Tab-like switcher: centred on the invoking screen.
         let sw = out.screen_w.max(w + 16);
         let sh = out.screen_h.max(h + 16);
@@ -254,27 +240,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     });
     let mut card_items = scene::layout(&card, Rect::new(x, y, w, h), &app.fonts);
 
-    let raw = app.panel_t.value();
-    let t = raw.clamp(0.0, 1.0);
-    if config::motion_on() {
-        let s = 0.94 + 0.06 * t;
-        let mid_x = x as f32 + w as f32 / 2.0;
-        let (cx, cy) = if centered || panel == Panel::Workspaces {
-            (mid_x, y as f32 + h as f32 / 2.0)
-        } else {
-            let anchor = app.model.panel_anchor.map_or(mid_x, |(anchor, _, _)| {
-                anchor.clamp(x as f32, (x + w) as f32)
-            });
-            let edge = if crate::settings::edge() == config::Edge::Top {
-                y
-            } else {
-                y + h
-            };
-            (anchor, edge as f32)
-        };
-        scene::scale_items_about(&mut card_items, s, cx, cy);
-        scene::fade_items(&mut card_items, t);
-    }
+    entrance(app, &mut card_items, Rect::new(x, y, w, h), panel == Panel::Workspaces);
     items.append(&mut card_items);
 
     let mut hits = Vec::new();
@@ -287,6 +253,31 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         }
     }
     Some(PanelScene { items, hits })
+}
+
+/// The card's open and close transform: it grows out of its bar widget, or
+/// about its own middle when `centred`.
+fn entrance(app: &AppState, items: &mut [Item], card: Rect, centred: bool) {
+    if !config::motion_on() {
+        return;
+    }
+    let t = app.panel_t.value().clamp(0.0, 1.0);
+    let mid_x = card.x as f32 + card.w as f32 / 2.0;
+    let (cx, cy) = if centred {
+        (mid_x, card.y as f32 + card.h as f32 / 2.0)
+    } else {
+        let anchor = app.model.panel_anchor.map_or(mid_x, |(anchor, _, _)| {
+            anchor.clamp(card.x as f32, card.right() as f32)
+        });
+        let edge = if crate::settings::edge() == config::Edge::Top {
+            card.y
+        } else {
+            card.bottom()
+        };
+        (anchor, edge as f32)
+    };
+    scene::scale_items_about(items, 0.94 + 0.06 * t, cx, cy);
+    scene::fade_items(items, t);
 }
 
 fn hit_of(item: &Item) -> Option<(Rect, &Target)> {

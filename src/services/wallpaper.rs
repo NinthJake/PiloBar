@@ -37,6 +37,16 @@ pub enum Job {
     },
     /// Square thumbnails for the picker, in order.
     Thumbs(Vec<PathBuf>),
+    /// Cover-scale the middle of a picture already decoded (the one on
+    /// screen) to the launcher's strip. `key` comes back with it.
+    Strip {
+        src: Arc<Vec<u32>>,
+        sw: u32,
+        sh: u32,
+        w: u32,
+        h: u32,
+        key: (usize, u32, u32),
+    },
 }
 
 pub enum Done {
@@ -57,6 +67,10 @@ pub enum Done {
     Thumb {
         path: PathBuf,
         px: Option<Arc<Vec<u32>>>,
+    },
+    Strip {
+        key: (usize, u32, u32),
+        px: Vec<u32>,
     },
 }
 
@@ -238,6 +252,44 @@ fn thumb(path: &Path) -> Option<Arc<Vec<u32>>> {
         let _ = std::fs::write(c, bytes);
     }
     Some(Arc::new(px))
+}
+
+/// The middle of the opaque premultiplied `src` (`sw`×`sh`) that has the
+/// shape of `w`×`h`, box-filtered down to it. Empty for a short buffer.
+pub fn cover_px(src: &[u32], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u32> {
+    if sw == 0 || sh == 0 || w == 0 || h == 0 || src.len() < (sw as usize * sh as usize) {
+        return Vec::new();
+    }
+    let (cw, ch) = if sw as u64 * h as u64 > sh as u64 * w as u64 {
+        (((sh as u64 * w as u64 / h as u64) as u32).max(1), sh)
+    } else {
+        (sw, ((sw as u64 * h as u64 / w as u64) as u32).max(1))
+    };
+    let (ox, oy) = ((sw - cw) / 2, (sh - ch) / 2);
+    let span = |i: u32, len: u32, out: u32| {
+        let a = (i as u64 * len as u64 / out as u64) as u32;
+        let b = ((i as u64 + 1) * len as u64 / out as u64) as u32;
+        a.min(len - 1)..b.max(a + 1).min(len)
+    };
+    let mut out = Vec::with_capacity(w as usize * h as usize);
+    for y in 0..h {
+        let rows = span(y, ch, h);
+        for x in 0..w {
+            let cols = span(x, cw, w);
+            let mut sum = [0u32; 3];
+            for sy in rows.clone() {
+                let line = ((oy + sy) * sw + ox) as usize;
+                for &p in &src[line + cols.start as usize..line + cols.end as usize] {
+                    sum[0] += (p >> 16) & 0xff;
+                    sum[1] += (p >> 8) & 0xff;
+                    sum[2] += p & 0xff;
+                }
+            }
+            let n = (rows.len() * cols.len()) as u32;
+            out.push(0xff00_0000 | (sum[0] / n) << 16 | (sum[1] / n) << 8 | (sum[2] / n));
+        }
+    }
+    out
 }
 
 /// Box-filtered cover scale of RGBA `src` (`sw`×`sh`) to `w`×`h`,
@@ -595,6 +647,20 @@ impl Loader {
                             }
                             poke();
                         }
+                        Job::Strip {
+                            src,
+                            sw,
+                            sh,
+                            w,
+                            h,
+                            key,
+                        } => {
+                            let px = cover_px(&src, sw, sh, w, h);
+                            if done_tx.send(Done::Strip { key, px }).is_err() {
+                                break;
+                            }
+                            poke();
+                        }
                         Job::Thumbs(paths) => {
                             for path in paths {
                                 let px = thumb(&path);
@@ -630,6 +696,17 @@ impl Loader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_strip_is_the_middle_of_the_picture_in_its_own_shape() {
+        // 4x4, one colour per row; a 2x1 strip is the two middle rows.
+        let src: Vec<u32> = [10u32, 20, 40, 80]
+            .iter()
+            .flat_map(|&v| [0xff00_0000 | v; 4])
+            .collect();
+        assert_eq!(super::cover_px(&src, 4, 4, 2, 1), vec![0xff00_001e; 2]);
+        assert!(super::cover_px(&src[..3], 4, 4, 2, 1).is_empty());
+    }
+
     use super::*;
 
     #[test]
