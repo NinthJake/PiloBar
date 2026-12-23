@@ -45,8 +45,8 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   with today's date and a greyed `Tasks: 0`. Between the split rows and the
   slider card is a row of six 48 px quick tiles (airplane, do not
   disturb, dark theme, keep awake, night light, screenshot), the outer faces
-  on the split rows' left and right edges and the gaps even to a pixel,
-  `panels::dashboard::tile_cells`) reading `quick::snapshot()` every frame: On
+  on the split rows' left and right edges and the gaps even to a pixel
+  (`panels::dashboard::tile_cells`), reading `quick::snapshot()` every frame: On
   is the primary circle with `on_primary` ink, Off the tonal secondary
   container, Unavailable greyed and ignoring presses. Each tile eases between
   states on the frame clock (`DashboardState::quick_t`, fast spring) and the
