@@ -1316,11 +1316,13 @@ impl AppState {
             Some((_, Kind::Bar)) => true,
             Some((i, Kind::Overlay)) => {
                 let (x, y) = self.input.pos;
-                let (x, y) = (x as i32, y as i32);
-                crate::bar::build(self, i)
-                    .solid
-                    .iter()
-                    .any(|&[l, t, w, h]| x >= l && x < l + w && y >= t && y < t + h)
+                crate::bar::on_bar(
+                    &crate::bar::build(self, i).solid,
+                    self.outs[i].screen_h as i32,
+                    crate::settings::edge() == crate::config::Edge::Top,
+                    x as i32,
+                    y as i32,
+                )
             }
             _ => false,
         }

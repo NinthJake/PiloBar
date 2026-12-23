@@ -501,9 +501,18 @@ pub fn around_bar(solid: &[[i32; 4]], sw: i32, sh: i32, on_top: bool) -> Vec<[i3
     out
 }
 
+/// Whether a point of a full-screen surface `sh` high lies on `solid`, the
+/// bar's drawn parts, which are given in the bar strip.
+pub fn on_bar(solid: &[[i32; 4]], sh: i32, on_top: bool, x: i32, y: i32) -> bool {
+    let y = if on_top { y } else { y - (sh - BAR_H as i32) };
+    solid
+        .iter()
+        .any(|&[l, t, w, h]| x >= l && x < l + w && y >= t && y < t + h)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{around_bar, bar_away, flush_rule_width};
+    use super::{around_bar, bar_away, flush_rule_width, on_bar};
     use crate::config::BAR_H;
 
     #[test]
@@ -529,6 +538,19 @@ mod tests {
                 [500, 600 - bar, 300, bar]
             ]
         );
+    }
+
+    #[test]
+    fn a_point_is_on_the_bar_at_the_bars_own_edge() {
+        let bar = BAR_H as i32;
+        let solid = [[300, 0, 200, bar]];
+        assert!(on_bar(&solid, 600, true, 300, 0));
+        assert!(!on_bar(&solid, 600, true, 299, 0));
+        assert!(!on_bar(&solid, 600, true, 400, 599));
+        assert!(on_bar(&solid, 600, false, 400, 600 - bar));
+        assert!(on_bar(&solid, 600, false, 400, 599));
+        assert!(!on_bar(&solid, 600, false, 400, 599 - bar));
+        assert!(!on_bar(&solid, 600, false, 400, 0));
     }
 
     use crate::config::DASH_W;
