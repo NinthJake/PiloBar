@@ -37,6 +37,9 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   - "Running" is `Model::app_windows`: the taskbar's grouping, the window
     with the lowest `focusHistoryID` per app. Switching records a use
     (`Usage::last`, so Recent) but no launch (`count`, so not Frequent).
+    The focus is dispatched from the main loop, after a roundtrip
+    (`AppState::pending_focus`): Hyprland ignores it while the launcher still
+    holds the keyboard exclusively.
   - `settings.json`'s `pinned` lists desktop ids without `.desktop`, in pin
     order; an uninstalled app's pin is kept and not shown.
   - Ctrl+P is `Key::Pin`, which `on_key` turns back into Up outside the
