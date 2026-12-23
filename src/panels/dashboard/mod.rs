@@ -1441,7 +1441,12 @@ fn plain_head(
         row = row.child(n);
     }
     Frame::new(row)
-        .insets(Insets::xh(BODY_PAD, 0))
+        .insets(Insets {
+            l: BODY_PAD,
+            // The trailing text button brings its own padding.
+            r: RIGHT_LINE - theme::SPACE_LG,
+            ..Default::default()
+        })
         .size(inner, GROUP_HEAD_H)
         .into()
 }
@@ -1502,13 +1507,19 @@ fn clear_all_button(app: &AppState) -> Node {
     components::button(Button::Text, "Clear all", Target::DashClearAll, feedback)
 }
 
+/// Where the sidebar's right-hand things end, in from the content's edge: the
+/// chevrons' ink (their centres are `SPLIT_EDGE` in, the glyph is 6 px wide),
+/// "Clear all", the history's ages and their ×.
+const RIGHT_LINE: u32 = components::SPLIT_EDGE - 3;
+/// How far inside its 24 px box the ×'s ink ends; the age is padded to match.
+const CLOSE_BEARING: u32 = 8;
 /// The slot at the row's right: the age, replaced by the × while hovered.
 const TRAIL_W: u32 = 36;
 /// Room taken beside the text: insets, the 32 px chip and the row's three gaps
 /// (a spacer has one on each side). The chip's centre is on the icon line and
-/// the trailing slot's on the chevrons'.
+/// the age and the × end on `RIGHT_LINE`.
 const ROW_INSET_L: u32 = 4;
-const ROW_INSET_R: u32 = 2;
+const ROW_INSET_R: u32 = RIGHT_LINE - HIST_PAD - CLOSE_BEARING;
 const ROW_SIDE: u32 = ROW_INSET_L + ROW_INSET_R + 32 + 3 * theme::SPACE_SM;
 
 /// The open row's wrapped body and its height. The body is wrapped over the
@@ -1529,14 +1540,22 @@ fn expanded_body(app: &AppState, inner: u32, h: &NotifHistory, list_h: u32) -> (
         if para.trim().is_empty() {
             continue;
         }
-        let wrapped = crate::panels::wrap(para, tw, room, &app.fonts, theme::TYPE_BODY_SMALL);
+        // `wrap` measures untracked: leave tracking about a tenth of the width.
+        let wrapped = crate::panels::wrap(
+            para,
+            tw - tw / 10,
+            room,
+            &app.fonts,
+            theme::TYPE_BODY_SMALL,
+        );
         for l in wrapped.lines() {
-            lines.push(crate::panels::elide(
+            lines.push(crate::panels::elide_tracked(
                 Family::Sans,
                 l,
                 tw,
                 &app.fonts,
                 theme::TYPE_BODY_SMALL,
+                theme::TRACK_BODY,
             ));
         }
     }
@@ -1625,12 +1644,13 @@ fn history_row(
         }
     };
     let tw = inner.saturating_sub(ROW_SIDE + TRAIL_W);
-    let title = crate::panels::elide(
+    let title = crate::panels::elide_tracked(
         Family::Sans,
         &summary,
         tw,
         &app.fonts,
         theme::TYPE_BODY_MEDIUM,
+        theme::TRACK_BODY,
     );
     let mut text = Column::new().gap(1).child(
         TextNode::new(title)
@@ -1666,17 +1686,22 @@ fn history_row(
             } else {
                 first
             };
-            text = text.child(small(crate::panels::elide(
+            text = text.child(small(crate::panels::elide_tracked(
                 Family::Sans,
                 &line,
                 tw,
                 &app.fonts,
                 theme::TYPE_BODY_SMALL,
+                theme::TRACK_BODY,
             )));
             if !hov {
                 trail = Stack::new()
+                    .align(Align::End)
                     .child(trail)
-                    .child(small(age).halign(scene::HAlign::Center))
+                    .child(Pad::new(small(age)).insets(Insets {
+                        r: CLOSE_BEARING,
+                        ..Default::default()
+                    }))
                     .into();
             }
             (Align::Center, NOTIF_ROW_H)

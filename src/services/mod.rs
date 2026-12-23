@@ -650,7 +650,13 @@ fn read_brightness(connector: &str) -> (BrightnessState, Option<String>) {
     };
     let Some(detect) = run("ddcutil", &["detect"]) else {
         st.hint = "ddcutil is not available".into();
-        return (st, None);
+        // Not installed is an answer (no monitor has a brightness); a detect
+        // that ran and failed is not.
+        let missing = Command::new("ddcutil")
+            .arg("--version")
+            .output()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        return (st, missing.then(String::new));
     };
     let Some(display) = brightness::parse_detect(&detect, connector) else {
         st.hint = format!("no DDC/CI display for {connector}");
