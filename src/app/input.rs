@@ -52,6 +52,38 @@ pub struct Input {
     pub settings: bool,
 }
 
+impl Input {
+    /// The launcher's list was replaced: its targets are indices into the old
+    /// one, so neither the hover nor a fading veil may carry over. The next
+    /// committed frame says what is under the pointer now.
+    pub(crate) fn forget_launcher_entries(&mut self) {
+        fn entry(t: &Target) -> bool {
+            matches!(
+                t,
+                Target::Launch(_)
+                    | Target::LaunchAction(..)
+                    | Target::LaunchPin(_)
+                    | Target::LaunchAll
+            )
+        }
+        if self.hover.as_ref().is_some_and(entry) {
+            self.hover = None;
+        }
+        self.layers.retain(|(_, _, t)| !entry(t));
+    }
+
+    /// A frame committed on `surface` may have moved something else under a
+    /// still pointer, so the hover has to be read again from its hits.
+    pub(crate) fn follows(&self, surface: (usize, Kind), panel: Option<Panel>) -> bool {
+        let moves = match surface.1 {
+            Kind::Dashboard => true,
+            Kind::Overlay => panel == Some(Panel::Launcher),
+            _ => false,
+        };
+        moves && self.active == Some(surface)
+    }
+}
+
 fn contains(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x as f32 && x < r.right() as f32 && y >= r.y as f32 && y < r.bottom() as f32
 }
@@ -109,6 +141,38 @@ fn edit_text_accepts_a_typed_space() {
     let mut s = String::from("My Home");
     assert!(AppState::edit_text(&mut s, &Key::Text(" ".into())));
     assert_eq!(s, "My Home ");
+}
+
+#[test]
+fn a_new_launcher_list_drops_the_old_hover_and_reads_it_again() {
+    let mut input = Input {
+        active: Some((0, Kind::Overlay)),
+        hover: Some(Target::Launch(2)),
+        ..Input::default()
+    };
+    let old = (0, Kind::Overlay, Target::Launch(2));
+    let other = (0, Kind::Bar, Target::Launcher);
+    for key in [&old, &other] {
+        let hover = Some((key.clone(), Layer::Hover));
+        input.layers.step(hover, 1.0, 0.0, |_| {});
+        assert!(input.layers.get(key).0 > 0.0);
+        if key == &old {
+            input.forget_launcher_entries();
+            assert_eq!(input.hover, None);
+            assert_eq!(input.layers.get(key).0, 0.0, "no veil on the new index 2");
+        }
+    }
+    input.forget_launcher_entries();
+    assert!(
+        input.layers.get(&other).0 > 0.0,
+        "the bar's is not the list's"
+    );
+
+    assert!(input.follows((0, Kind::Overlay), Some(Panel::Launcher)));
+    assert!(!input.follows((1, Kind::Overlay), Some(Panel::Launcher)));
+    assert!(!input.follows((0, Kind::Overlay), Some(Panel::Calendar)));
+    input.active = None;
+    assert!(!input.follows((0, Kind::Overlay), Some(Panel::Launcher)));
 }
 
 #[test]

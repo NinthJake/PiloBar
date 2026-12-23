@@ -163,6 +163,11 @@ impl<K: PartialEq + Clone> StateLayers<K> {
         )
     }
 
+    /// Drop layers at once, without a fade: their keys now name other things.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.0.retain(|(k, _)| keep(k));
+    }
+
     pub fn active(&self) -> bool {
         self.0.iter().any(|(_, a)| a.is_active())
     }

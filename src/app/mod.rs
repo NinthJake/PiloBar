@@ -1749,6 +1749,7 @@ impl AppState {
 
     /// Start a view from its top: the old selection is not carried over.
     pub fn reset_launcher(&mut self, view: crate::model::LauncherView) {
+        self.input.forget_launcher_entries();
         self.model.launcher_view = view;
         self.model.launcher_results.clear();
         self.model.launcher_sel = 0;
