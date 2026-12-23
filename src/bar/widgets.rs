@@ -139,6 +139,9 @@ const WS_PILL_H: u32 = 22;
 const WS_DOT_OCCUPIED: u32 = 8;
 const WS_DOT_EMPTY: u32 = 6;
 const WS_EMPTY_ALPHA: f32 = 0.35;
+/// The clear space over which a dot fades as the pill nears it; touching the
+/// pill it is gone, so none is ever seen half cut.
+const WS_DOT_FADE: f32 = 4.0;
 
 /// Where one output's active pill is, in cells: 2.5 is half way between the
 /// third and fourth dot.
@@ -159,9 +162,10 @@ impl Default for WsPill {
 }
 
 impl WsPill {
-    /// Follow the row to `ids` and `active`. Only a switch slides (`dur` 0 is
-    /// motion off); the first sight of a row, or a row that changes around the
-    /// same workspace, puts the pill in place at once.
+    /// Follow the row to `ids` and `active`. A switch slides (`dur` 0 is
+    /// motion off), and so does a slide already under way when the row changes,
+    /// both from where the pill is drawn; the first sight of a row, or a
+    /// resting pill's row changing around it, puts it in place at once.
     pub fn sync(&mut self, ids: &[i32], active: i32, dur: f32) {
         if self.ids == ids && self.active == active {
             return;
@@ -172,19 +176,8 @@ impl WsPill {
             self.active = active;
             return;
         };
-        let known = !self.ids.is_empty();
-        if known && self.active != active {
-            // The workspace left may be gone from the row (an empty one, with
-            // only occupied ones shown): slide from between its neighbours.
-            let from = match ids.iter().position(|id| *id == self.active) {
-                Some(i) => i as f32,
-                None => ids.iter().filter(|id| **id < self.active).count() as f32 - 0.5,
-            };
-            let from = if self.pos.is_active() && self.ids == ids {
-                self.pos.value()
-            } else {
-                from.clamp(0.0, (ids.len() - 1) as f32)
-            };
+        if !self.ids.is_empty() && (self.active != active || self.pos.is_active()) {
+            let from = reseat(self.pos.value(), &self.ids, ids);
             self.pos.set(from);
             self.pos.set_duration(dur);
             self.pos.to(to as f32);
@@ -205,6 +198,27 @@ impl WsPill {
         self.pos.step(dt);
         self.pos.value() != before
     }
+}
+
+/// Position `pos` of the row `old` in the row `new`, by the workspaces on
+/// either side of it: one that is gone from the row (an empty one, with only
+/// occupied ones shown) counts as between its neighbours.
+fn reseat(pos: f32, old: &[i32], new: &[i32]) -> f32 {
+    let last = old.len() - 1;
+    let i = (pos as usize).min(last);
+    let seat = |id: i32| match new.iter().position(|n| *n == id) {
+        Some(n) => n as f32,
+        None => new.iter().filter(|n| **n < id).count() as f32 - 0.5,
+    };
+    let (a, b) = (seat(old[i]), seat(old[(i + 1).min(last)]));
+    (a + (b - a) * (pos - i as f32)).clamp(0.0, (new.len() - 1) as f32)
+}
+
+/// How much of a `size`-wide dot at `x` shows beside the pill at `pill_x`.
+fn ws_dot_alpha(x: u32, size: u32, pill_x: u32) -> f32 {
+    let right = x as i32 - (pill_x + WS_PILL_W) as i32;
+    let left = pill_x as i32 - (x + size) as i32;
+    (right.max(left) as f32 / WS_DOT_FADE).clamp(0.0, 1.0)
 }
 
 /// The workspaces `out_idx`'s row shows, and the one active on it.
@@ -267,6 +281,7 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
     });
     let edges = ws_edges(ids.len(), pos);
     let width = edges[ids.len()].saturating_sub(WS_GAP);
+    let pill_x = pos.map(|p| (p * (WS_CELL_W + WS_GAP) as f32).round() as u32 + 1);
     let mut row = Stack::new().child(RectNode::new().size(width, BAR_H));
     for (i, id) in ids.iter().copied().enumerate() {
         let x = edges[i];
@@ -292,8 +307,6 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
                 width,
             ));
         }
-        // A dot fades out as the pill comes over it.
-        let cover = pos.map_or(0.0, |p| (1.0 - (i as f32 - p).abs()).max(0.0));
         let (size, color) = if ws.is_some_and(|w| w.urgent) {
             (WS_DOT_OCCUPIED, t.error)
         } else if ws.is_some_and(|w| w.windows > 0) {
@@ -301,28 +314,29 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
         } else {
             (WS_DOT_EMPTY, config::alpha(t.on_surface, WS_EMPTY_ALPHA))
         };
-        if cover < 1.0 {
+        let dot_x = x + (cell_w - size) / 2;
+        let shown = pill_x.map_or(1.0, |p| ws_dot_alpha(dot_x, size, p));
+        if shown > 0.0 {
             row = row.child(at(
                 RectNode::new()
                     .size(size, size)
                     .radius(theme::SHAPE_FULL)
-                    .bg(config::alpha(color, color[3] as f32 / 255.0 * (1.0 - cover))),
-                x + (cell_w - size) / 2,
+                    .bg(config::alpha(color, color[3] as f32 / 255.0 * shown)),
+                dot_x,
                 (BAR_H - size) / 2,
                 width,
             ));
         }
     }
-    if let Some(p) = pos {
+    if let Some(x) = pill_x {
         let feedback = app.bar_feedback(out_idx, &Target::Workspace(active));
-        let x = (p * (WS_CELL_W + WS_GAP) as f32).round() as u32 + 1;
         let y = (BAR_H - WS_PILL_H) / 2;
         row = row
             .child(at(
                 RectNode::new()
                     .size(WS_PILL_W, WS_PILL_H)
                     .radius(theme::SHAPE_FULL)
-                    .bg(feedback.over(t.secondary_container, t.on_secondary_container)),
+                    .bg(feedback.over(t.primary, t.on_primary)),
                 x,
                 y,
                 width,
@@ -332,7 +346,7 @@ fn workspaces(app: &AppState, out_idx: usize) -> Node {
                     TextNode::new(active.to_string())
                         .size(BAR_TEXT)
                         .family(BAR_FACE)
-                        .color(t.on_secondary_container)
+                        .color(t.on_primary)
                         .halign(crate::ui::scene::HAlign::Center),
                 )
                 .size(WS_PILL_W, WS_PILL_H),
@@ -366,12 +380,10 @@ fn clock_text(app: &AppState) -> String {
 fn clock(app: &AppState, idx: usize) -> Node {
     let t = theme::t();
     let text = clock_text(app);
-    let w = app.fonts.measure(
-        BAR_FACE,
-        &text,
-        BAR_TEXT,
-        theme::TRACK_TITLE,
-    ) + 2 * theme::SPACE_MD;
+    let w = app
+        .fonts
+        .measure(BAR_FACE, &text, BAR_TEXT, theme::TRACK_TITLE)
+        + 2 * theme::SPACE_MD;
     let mut stack = Stack::new().child(RectNode::new().size(w, BAR_H).tag(Target::Clock));
     if let Some(bg) = app.bar_feedback(idx, &Target::Clock).veil(t.on_surface) {
         stack = stack.child(
@@ -494,7 +506,11 @@ mod tests {
         let wide = fonts.measure(BAR_FACE, "10", BAR_TEXT, 0.0);
         assert!(wide <= WS_PILL_W, "the pill holds \"10\": {wide}");
         let width = |pos| ws_edges(10, pos)[10] - WS_GAP;
-        assert!(width(Some(0.0)) <= 240, "ten cells fit: {}", width(Some(0.0)));
+        assert!(
+            width(Some(0.0)) <= 240,
+            "ten cells fit: {}",
+            width(Some(0.0))
+        );
         for p in [0.3, 2.5, 4.51, 9.0] {
             assert_eq!(width(Some(p)), width(Some(0.0)), "at {p}");
         }
@@ -531,5 +547,37 @@ mod tests {
         pill.sync(&[1, 5], 5, 0.2);
         assert_eq!(pill.pos.value(), 0.5);
         assert_eq!(pill.pos.target(), 1.0);
+    }
+
+    #[test]
+    fn a_row_that_changes_mid_slide_keeps_the_pill_where_it_is() {
+        let mut pill = WsPill::default();
+        pill.sync(&[1, 3, 5, 7], 1, 0.2);
+        pill.sync(&[1, 3, 5, 7], 7, 0.2);
+        pill.step(0.05);
+        let p = pill.pos.value();
+        assert!(p > 1.0 && p < 3.0, "under way: {p}");
+        // A second switch, the empty 1 dropping out of the row with it.
+        pill.sync(&[3, 5, 7], 3, 0.2);
+        assert_eq!((pill.pos.value(), pill.pos.target()), (p - 1.0, 0.0));
+        pill.step(0.02);
+        let p = pill.pos.value();
+        // The row alone changes: the slide goes on to the same workspace.
+        pill.sync(&[2, 3, 5, 7], 3, 0.2);
+        assert_eq!((pill.pos.value(), pill.pos.target()), (p + 1.0, 1.0));
+        assert!(pill.is_active());
+    }
+
+    #[test]
+    fn a_dot_the_pill_touches_is_gone_and_resting_neighbours_are_whole() {
+        let edges = ws_edges(3, Some(1.0));
+        let dot = |i: usize| edges[i] + (edges[i + 1] - edges[i] - WS_GAP - WS_DOT_OCCUPIED) / 2;
+        let pill_x = WS_CELL_W + WS_GAP + 1;
+        let alpha = |i| ws_dot_alpha(dot(i), WS_DOT_OCCUPIED, pill_x);
+        assert_eq!([alpha(0), alpha(1), alpha(2)], [1.0, 0.0, 1.0]);
+        assert_eq!(
+            ws_dot_alpha(pill_x + WS_PILL_W - 1, WS_DOT_OCCUPIED, pill_x),
+            0.0
+        );
     }
 }
