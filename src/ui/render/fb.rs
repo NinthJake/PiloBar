@@ -992,20 +992,21 @@ impl<'a> Buf<'a> {
 
     /// Source-over of an anti-aliased shape's coverage in **linear light**.
     ///
-    /// The same contract as [`blend_text`] for a filled shape rim (the
-    /// analytic circle path): `cov` is the fraction of the pixel the shape
-    /// covers, so it weights light rather than the sRGB-encoded value. A
-    /// half-covered bright circle on a dark card must encode to 132, not the
-    /// 104 an sRGB blend gives, or the rim reads as a hard dark step.
+    /// For a filled shape rim (the analytic circle path): `cov` is the fraction
+    /// of the pixel the shape covers, so it mixes the *light* of the two things
+    /// seen in that pixel: the destination as it is, and the destination with
+    /// `src` fully over it. A half-covered bright circle on a dark card must
+    /// encode to 132, not the 104 an sRGB mix gives, or the rim reads as a
+    /// hard dark step.
     ///
-    /// Unlike `blend_text`, the destination's premultiplied alpha is handled
-    /// properly: the stored channels are straight colour × alpha, so they are
-    /// un-premultiplied before linearising and weighted by the destination
-    /// alpha. Treating the premultiplied channels as straight and then
-    /// re-premultiplying by the composite alpha darkened the background by
-    /// the panel's transparency (about 10 % at opacity 0.9) and left a halo
-    /// around circles on translucent panels. Over an opaque destination this
-    /// is bit-identical to the old arithmetic.
+    /// The source's own alpha is composited first, in sRGB like every fully
+    /// covered pixel ([`blend_cov`]), and only then weighted by coverage.
+    /// Folding it into the linear-light weight instead gave a translucent
+    /// circle a rim far brighter than its centre.
+    ///
+    /// The stored channels are premultiplied, straight colour × alpha, so both
+    /// ends are un-premultiplied before linearising and weighted by their
+    /// alpha, which keeps translucent panels free of a halo.
     #[inline]
     pub fn blend_cov_linear(&mut self, x: u32, y: u32, src: Premul, cov: u8) {
         let a = src >> 24;
@@ -1015,46 +1016,44 @@ impl<'a> Buf<'a> {
             }
             return;
         }
-        let sa = a * cov as u32 / 255;
-        if sa == 0 {
+        if cov == 0 || a == 0 {
             return;
         }
         let Some(i) = self.idx(x, y) else { return };
         let (dec, enc) = srgb_tables();
         let d = self.px[i];
         let da = d >> 24;
-        let inv = 255 - sa;
-        // `src` is premultiplied; recover the straight colour it carries.
-        let (sr, sg, sb) = if a == 255 {
-            (src >> 16 & 0xFF, src >> 8 & 0xFF, src & 0xFF)
+        // The pixel as it would be if the shape covered all of it.
+        let full = if a == 255 {
+            src
         } else {
-            (
-                (src >> 16 & 0xFF) * 255 / a,
-                (src >> 8 & 0xFF) * 255 / a,
-                (src & 0xFF) * 255 / a,
-            )
+            let inv = 255 - a;
+            let ch = |sh: u32| (src >> sh & 0xFF) + (d >> sh & 0xFF) * inv / 255;
+            ch(24) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
         };
-        // The destination is premultiplied sRGB: recover its straight colour
-        // so it can be linearised, then weight by its alpha.
-        let (dr, dg, db) = if da == 255 {
-            (d >> 16 & 0xFF, d >> 8 & 0xFF, d & 0xFF)
-        } else if da == 0 {
-            (0, 0, 0)
-        } else {
-            let rec = |c: u32| ((c * 255 + da / 2) / da).min(255);
-            (
-                rec(d >> 16 & 0xFF),
-                rec(d >> 8 & 0xFF),
-                rec(d & 0xFF),
-            )
-        };
-        let wd = da * inv / 255;
-        let oa = sa + wd;
+        let fa = full >> 24;
+        let wf = fa * cov as u32 / 255;
+        let wd = da * (255 - cov as u32) / 255;
+        let oa = wf + wd;
         if oa == 0 {
             return;
         }
+        // Premultiplied sRGB back to straight colour, to be linearised.
+        let straight = |p: u32, pa: u32| -> (u32, u32, u32) {
+            let (r, g, b) = (p >> 16 & 0xFF, p >> 8 & 0xFF, p & 0xFF);
+            match pa {
+                255 => (r, g, b),
+                0 => (0, 0, 0),
+                _ => {
+                    let rec = |c: u32| ((c * 255 + pa / 2) / pa).min(255);
+                    (rec(r), rec(g), rec(b))
+                }
+            }
+        };
+        let (sr, sg, sb) = straight(full, fa);
+        let (dr, dg, db) = straight(d, da);
         let mix = |s: u32, ds: u32| -> u32 {
-            dec[s as usize] as u32 * sa + dec[ds as usize] as u32 * wd
+            dec[s as usize] as u32 * wf + dec[ds as usize] as u32 * wd
         };
         let index = |l: u32| (l / oa).min(65535) as usize;
         let (lr, lg, lb) = (

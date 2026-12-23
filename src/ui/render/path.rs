@@ -1440,6 +1440,51 @@ mod tests {
     }
 
     #[test]
+    fn translucent_circle_rim_stays_between_centre_and_ground() {
+        let dark = [27u8, 27, 28];
+        let light = [224u8, 224, 226];
+        for (ground, ink) in [(dark, light), (light, dark)] {
+            for alpha in [20u8, 89, 128, 200, 254] {
+                for d in [5u32, 6, 7, 8, 32] {
+                    for border in [None, Some(2.0)] {
+                        let mut fb = Framebuf::new(d, d);
+                        let bg = premul([ground[0], ground[1], ground[2], 255]);
+                        fb.view().fill(bg);
+                        let color = [ink[0], ink[1], ink[2], alpha];
+                        let r = Rect::new(0, 0, d, d);
+                        match border {
+                            None => fill_round_rect(&mut fb.view(), r, [9999.0; 4], color),
+                            Some(w) => {
+                                fill_round_rect_border(&mut fb.view(), r, [9999.0; 4], w, color)
+                            }
+                        }
+                        // What a fully covered pixel comes out as.
+                        let mut solid = Framebuf::new(1, 1);
+                        solid.view().fill(bg);
+                        solid.view().blend_cov(0, 0, premul(color), 255);
+                        let full = solid.pixel(0, 0);
+                        for y in 0..d {
+                            for x in 0..d {
+                                let p = fb.pixel(x, y);
+                                for sh in [16, 8, 0] {
+                                    let ch = |v: u32| (v >> sh) & 0xFF;
+                                    let (lo, hi) =
+                                        (ch(bg).min(ch(full)), ch(bg).max(ch(full)));
+                                    assert!(
+                                        (lo..=hi).contains(&ch(p)),
+                                        "{d} px alpha {alpha} border {border:?} ({x},{y}): {} outside {lo}..={hi}",
+                                        ch(p)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn full_circle_is_symmetric() {
         let mut fb = Framebuf::new(48, 48);
         fb.view().fill(0);
