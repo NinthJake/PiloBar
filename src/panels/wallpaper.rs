@@ -39,6 +39,8 @@ const CARD_W: f32 = 0.52;
 const SLANT: f32 = 0.07;
 /// The controls' tray.
 const CONTROLS_H: u32 = 56;
+/// The longest piece of a card's slanted side, px.
+const SIDE_PIECE: f32 = 96.0;
 
 /// The picker's places on an output of `sw` x `sh` logical pixels.
 #[derive(Clone, Copy, Debug)]
@@ -467,17 +469,29 @@ fn edge(items: &mut Vec<Item>, rect: Rect, skew: f32, t: f32, color: Rgba) {
         ],
         color,
     ));
+    // A slanted side is drawn in short pieces: a shape costs its bounding box
+    // in every band of rows it crosses, and a whole side's box is tall and
+    // wide. They are cut on whole rows, so the joins do not show.
+    let pieces = (h / SIDE_PIECE).ceil().max(1.0) as u32;
+    let cut = |i: u32| match i {
+        0 => inner_top,
+        i if i == pieces => inner_bottom,
+        i => (inner_top + (inner_bottom - inner_top) * i as f32 / pieces as f32).round(),
+    };
     for (side, out) in [(true, t), (false, -t)] {
         let at = |yy: f32, o: f32| if side { left(yy, o) } else { right(yy, -o) };
-        items.push(polygon(
-            [
-                (at(inner_top, out), inner_top),
-                (at(inner_top, -out), inner_top),
-                (at(inner_bottom, -out), inner_bottom),
-                (at(inner_bottom, out), inner_bottom),
-            ],
-            color,
-        ));
+        for i in 0..pieces {
+            let (from, to) = (cut(i), cut(i + 1));
+            items.push(polygon(
+                [
+                    (at(from, out), from),
+                    (at(from, -out), from),
+                    (at(to, -out), to),
+                    (at(to, out), to),
+                ],
+                color,
+            ));
+        }
     }
 }
 

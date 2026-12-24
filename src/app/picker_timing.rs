@@ -146,7 +146,7 @@ fn picker_frame_times() {
                     backdrop: Some(Backdrop {
                         from: backdrops[from].clone(),
                         to: backdrops[to].clone(),
-                        t: turn,
+                        t: super::gallery::stepped(turn),
                         opacity: 1.0,
                     }),
                     controls: Controls::default(),

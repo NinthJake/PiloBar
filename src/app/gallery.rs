@@ -21,6 +21,10 @@ const KEEP: isize = 5;
 const SHARP_S: f32 = 0.16;
 /// The background turning into the next selection's.
 const BACKDROP_S: f32 = 0.25;
+/// The background's turn is shown in this many steps (about 30 a second): a
+/// step repaints the whole output, so the cards' frames between them stay
+/// cheap, and on a blurred picture the steps do not show.
+const BACKDROP_STEPS: f32 = 8.0;
 const CONTROLS_S: f32 = 0.18;
 /// How long the controls stay after the mouse last moved.
 const CONTROLS_HOLD: Duration = Duration::from_millis(2200);
@@ -76,6 +80,10 @@ impl Default for Gallery {
     }
 }
 
+pub(super) fn stepped(t: f32) -> f32 {
+    (t * BACKDROP_STEPS).floor() / BACKDROP_STEPS
+}
+
 fn tween(dur: f32) -> Tween {
     let mut t = Tween::eased(0.0, dur * config::motion_scale(), Ease::OutCubic);
     if config::motion_on() {
@@ -106,8 +114,8 @@ impl Gallery {
         self.turn.as_ref().map(|turn| Backdrop {
             from: turn.from.1.clone(),
             to: turn.to.1.clone(),
-            t: turn.t.value(),
-            opacity: self.arrive.value(),
+            t: stepped(turn.t.value()),
+            opacity: stepped(self.arrive.value()),
         })
     }
 
