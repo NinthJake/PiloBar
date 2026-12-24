@@ -29,7 +29,6 @@
 //! damage at all is not published), and what saves the work on this one is
 //! that no copy is answered while nothing on the output moves.
 
-use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -93,7 +92,7 @@ struct Shared {
     cache_rev: Vec<u64>,
     /// Per output, by window rectangle and address: the output pixels it was
     /// cropped from, and the tile (none when the window is off this output).
-    previews: Vec<HashMap<([i32; 4], String), (Option<(u32, u32, u32, u32)>, Option<IconPx>)>>,
+    previews: Vec<Vec<(([i32; 4], String), (Option<(u32, u32, u32, u32)>, Option<IconPx>))>>,
 }
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
@@ -118,7 +117,7 @@ fn grow(s: &mut Shared, n: usize) {
     s.frames.resize_with(n, Vec::new);
     s.rev.resize(n, 0);
     s.cache_rev.resize(n, u64::MAX);
-    s.previews.resize_with(n, HashMap::new);
+    s.previews.resize_with(n, Vec::new);
 }
 
 /// Whether a start was asked for and not yet stopped.
@@ -185,12 +184,14 @@ pub fn preview(out: usize, win: &Client) -> Option<IconPx> {
         return None;
     }
     let rect = [win.x, win.y, win.w, win.h];
-    let key = (rect, win.address.clone());
+    // A short list, searched without building a key: a lookup allocates
+    // nothing.
     if s.cache_rev[out] == s.rev[out] {
-        if let Some((_, p)) = s.previews[out].get(&key) {
+        if let Some((_, (_, p))) = s.previews[out].iter().find(|((r, a), _)| *r == rect && a == &win.address) {
             return p.clone();
         }
     }
+    let key = (rect, win.address.clone());
     let info = s.info[out];
     let frame = s.frames[out].last();
     let cut = frame.and_then(|f| crop(rect, (info.x, info.y, info.scale), (f.w, f.h)));
@@ -207,7 +208,11 @@ pub fn preview(out: usize, win: &Client) -> Option<IconPx> {
             px: Arc::new(px),
         })
     })();
-    s.previews[out].insert(key, (cut, made.clone()));
+    let list = &mut s.previews[out];
+    if let Some(i) = list.iter().position(|(k, _)| *k == key) {
+        list.remove(i);
+    }
+    list.push((key, (cut, made.clone())));
     made
 }
 
@@ -1082,18 +1087,24 @@ fn publish(
     // A window whose pixels did not change keeps its tile: the compositor
     // reports the whole output as damaged on every frame, so the service
     // compares each cached window's pixels itself and filters only what moved.
-    let was = std::mem::take(&mut s.previews[out]);
     if has {
+        // (the frame on display is read, the list is edited: neither moves)
         let cur = &s.frames[out][s.frames[out].len() - 1];
-        for (key, (cut, tile)) in was {
-            let keep = match cut {
+        let previews = &mut s.previews[out];
+        let mut i = 0;
+        while i < previews.len() {
+            let keep = match previews[i].1 .0 {
                 Some((x0, y0, cw, ch)) => same_rows([x0 as i32, y0 as i32, cw as i32, ch as i32], cur),
                 None => true,
             };
-            if keep {
-                s.previews[out].insert(key, (cut, tile));
+            if !keep {
+                previews.swap_remove(i);
+            } else {
+                i += 1;
             }
         }
+    } else {
+        s.previews[out].clear();
     }
     let whole_fill = [all];
     let write = |frame: &mut Frame| {
@@ -1191,8 +1202,8 @@ mod tests {
         ALPHA | r << 16 | g << 8 | b
     }
 
-    /// A fresh capture state for output 0 at `w`×`h`, reset before and after.
-    fn with_state(w: u32, h: u32, f: impl FnOnce(&mut Shared)) {
+    /// A switched-on capture state for output 0, reset before and after.
+    fn with_state(f: impl FnOnce(&mut Shared)) {
         let mut s = shared().lock().unwrap();
         grow(&mut s, 1);
         s.on = true;
@@ -1213,7 +1224,7 @@ mod tests {
         let one: &[[i32; 4]] = &[[0, 0, 1, 1]];
         let two: &[[i32; 4]] = &[[0, 0, 2, 1]];
         // No frame yet: the first copy is published.
-        with_state(w, h, |s| {
+        with_state(|s| {
             assert!(publish(s, 0, w, h, &px, w, whole, true));
             let rev = s.rev[0];
             // The same pixels again: nothing, and no revision.
