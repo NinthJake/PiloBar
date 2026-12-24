@@ -45,7 +45,7 @@ pub fn handle(app: &mut AppState, line: &str) -> String {
                 };
             }
             if panel == Panel::Workspaces {
-                if app.model.panel == Some(Panel::Workspaces) {
+                if app.model.panel == Some(Panel::Workspaces) && !app.panel_closing {
                     app.close_panel();
                 } else {
                     app.open_workspaces();

@@ -591,7 +591,12 @@ impl AppState {
             return;
         }
         if self.model.panel == Some(Panel::Workspaces) {
-            self.ws_nav(if up { -1 } else { 1 });
+            let nav = if up {
+                crate::panels::workspaces::Nav::Up
+            } else {
+                crate::panels::workspaces::Nav::Down
+            };
+            self.ws_nav(nav);
             return;
         }
         let history_hover = matches!(
@@ -1002,8 +1007,14 @@ impl AppState {
             }
             Target::Workspace(id) => compositor::focus_workspace(id),
             Target::WsSelect(i) => {
-                if i < self.model.ws_cards.len() {
+                if i < self.model.ws_tiles.len() {
                     self.model.ws_sel = i;
+                    self.apply_workspace_selection();
+                }
+            }
+            Target::WsWindow(ti, _) => {
+                if ti < self.model.ws_tiles.len() {
+                    self.model.ws_sel = ti;
                     self.apply_workspace_selection();
                 }
             }
@@ -1631,22 +1642,25 @@ impl AppState {
     }
 
     fn workspaces_key(&mut self, key: Key) {
-        match key {
-            Key::Left | Key::Up | Key::BackTab => self.ws_nav(-1),
-            Key::Right | Key::Down | Key::Tab => self.ws_nav(1),
-            Key::PageUp => self.ws_nav(-2),
-            Key::PageDown => self.ws_nav(2),
-            Key::Home => {
-                self.model.ws_sel = 0;
-                self.dirty_all();
+        use crate::panels::workspaces::Nav;
+        let nav = match key {
+            Key::Left => Nav::Left,
+            Key::Right => Nav::Right,
+            Key::Up => Nav::Up,
+            Key::Down => Nav::Down,
+            Key::BackTab => Nav::Left,
+            Key::Tab => Nav::Right,
+            Key::PageUp => Nav::PageUp,
+            Key::PageDown => Nav::PageDown,
+            Key::Home => Nav::Home,
+            Key::End => Nav::End,
+            Key::Enter => {
+                self.apply_workspace_selection();
+                return;
             }
-            Key::End => {
-                self.model.ws_sel = self.model.ws_cards.len().saturating_sub(1);
-                self.dirty_all();
-            }
-            Key::Enter => self.apply_workspace_selection(),
-            _ => {}
-        }
+            _ => return,
+        };
+        self.ws_nav(nav);
     }
 
     fn wallpaper_key(&mut self, key: Key) {
