@@ -376,7 +376,12 @@ fn run(stream: UnixStream, state: Arc<Mutex<CompState>>, wake: OwnedFd) {
                     s.urgency_event(&String::from_utf8_lossy(&line));
                 }
                 line.clear();
-                pending.event(Instant::now());
+                // Every screencopy capture is one `screencast>>` event, so
+                // at ~30 a second per output they would keep the query
+                // running; they say nothing about windows or workspaces.
+                if !line.starts_with(b"screencast>>") {
+                    pending.event(Instant::now());
+                }
             }
             Err(e)
                 if matches!(

@@ -89,6 +89,10 @@ impl AppState {
                     self.outs[idx].connect(output, name, ver);
                 }
             }
+            "zwlr_screencopy_manager_v1" => {
+                let qh = qh.clone();
+                self.cap.bind(registry, name, version, &qh);
+            }
             _ => {}
         }
     }
