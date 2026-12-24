@@ -419,8 +419,6 @@ impl AppState {
                         self.begin_wall_fade(out);
                     }
                 }
-                // The picker makes its own pictures now.
-                Done::Thumb { .. } => {}
             }
         }
     }

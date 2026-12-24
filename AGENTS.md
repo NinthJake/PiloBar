@@ -286,13 +286,22 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   (an IPC next, the rotation) cancels it the same way; motion off does the
   whole thing in one frame.
   The open picker's pictures are `app::gallery::Gallery`: for each picture
-  within 5 of the selection a soft copy (a fifth of the card) and a sharp one
-  (the card's size, fading in over the soft), and backgrounds next to the
-  selection, all from `services::wallpaper::Pictures`, whose fd the main loop
-  polls. It is made on open and dropped on close. Once everything near is there
-  and the camera rests, it asks for the rest of the folder's soft copies,
-  `SWEEP` at a time, nearest first, and keeps none: they land in the disk cache,
-  so a later long scroll shows no blank card. Scrolling replaces that queue.
+  within 5 of the selection a soft copy (a fifth of the card), for those within
+  4 a sharp one (the card's size), and backgrounds next to the selection, all
+  from `services::wallpaper::Pictures`, whose fd the main loop polls. It is
+  made on open and dropped on close. Once everything near is there and the
+  camera rests, it asks for the soft copy of each picture it has no tiny copy
+  of, `SWEEP` at a time, nearest first, and keeps only that. Scrolling replaces
+  that queue.
+  - A card is never blank: until its soft copy is there it shows the tiny copy
+    (48 px wide, `Gallery::tiny`, kept for as long as pilo runs), or with none
+    a tonal fill with a picture mark; soft and sharp each fade in over it.
+  - Soft and sharp copies are kept in `~/.cache/pilo/thumbs`, so a warm open
+    decodes no picture; sharp ones are a few MB each and trimmed on open to
+    `SHARP_CACHE_BYTES`, the longest unused first.
+  - The threads decode at most `DECODE_PIXELS` at once (a larger picture goes
+    alone), and PNGs are read row by row: 4 large decodes side by side, or one
+    16-bit 8K PNG read whole, cost hundreds of MB.
   The soft and sharp copies of a see-through slice share its opacity
   (`panels::wallpaper::crossfade`), entrance alpha included, so the fade
   between them does not change its brightness. The controls only react to

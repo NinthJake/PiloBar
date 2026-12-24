@@ -10,13 +10,19 @@ use std::time::{Duration, Instant};
 use crate::config;
 use crate::model::{IconPx, Panel};
 use crate::panels::wallpaper::{layout, Backdrop, Geometry, Picture};
-use crate::services::wallpaper::{soft_size, Kind, Pictures, Ready, Sizes, Want};
+use crate::services::wallpaper::{cover_px, soft_size, Kind, Pictures, Ready, Sizes, Want};
 use crate::ui::anim::{Ease, Tween};
 
 use super::{AppState, Change};
 
 /// Pictures kept (and asked for) either side of the selection.
 const KEEP: isize = 5;
+/// How far from the selection sharp copies are made: what is on screen and one
+/// more. Those are the costly ones.
+const SHARP: isize = 4;
+/// Width of the copy of each picture kept for as long as pilo runs, shown
+/// until the soft one is there (about 5 KB each).
+const TINY_W: u32 = 48;
 /// Far pictures asked for at once when everything near is there.
 const SWEEP: usize = 4;
 /// The sharp copy fading in over the soft one.
@@ -39,6 +45,11 @@ const BACKDROP_DIV: u32 = 8;
 #[derive(Default)]
 struct Entry {
     soft: Option<IconPx>,
+    /// The soft copy coming in over what stood for it.
+    soft_fade: Option<Tween>,
+    /// What stood for it when it landed: the tiny copy made from it then is
+    /// not to take that place under its own fade.
+    under: Option<IconPx>,
     sharp: Option<IconPx>,
     fade: Option<Tween>,
     backdrop: Option<IconPx>,
@@ -66,9 +77,10 @@ pub struct Gallery {
     asked: Vec<(PathBuf, bool, bool, bool)>,
     /// The pictures kept in memory, as of the last request.
     keep: HashSet<PathBuf>,
-    /// Pictures whose soft copy has been made since opening, so it is in the
-    /// disk cache and scrolling there later shows it at once.
-    swept: HashSet<PathBuf>,
+    /// A tiny copy of every picture whose soft copy has been made, `None` for
+    /// one that cannot be read. Outlives the picker: a card is this until its
+    /// soft copy is back, and the sweep has nothing left to do.
+    tiny: HashMap<PathBuf, Option<IconPx>>,
 }
 
 impl Default for Gallery {
@@ -84,9 +96,20 @@ impl Default for Gallery {
             pointer: None,
             asked: Vec::new(),
             keep: HashSet::new(),
-            swept: HashSet::new(),
+            tiny: HashMap::new(),
         }
     }
+}
+
+fn tiny(r: &Ready) -> Option<IconPx> {
+    let src = r.px.as_ref()?;
+    let h = (TINY_W * r.h / r.w.max(1)).max(1);
+    let px = cover_px(src, r.w, r.h, TINY_W, h);
+    (!px.is_empty()).then(|| IconPx {
+        w: TINY_W,
+        h,
+        px: px.into(),
+    })
 }
 
 pub(super) fn stepped(t: f32) -> f32 {
@@ -109,14 +132,19 @@ impl Gallery {
     }
 
     pub fn picture(&self, path: &std::path::Path) -> Picture {
-        self.entries
-            .get(path)
-            .map(|e| Picture {
-                soft: e.soft.clone(),
-                sharp: e.sharp.clone(),
-                sharp_t: e.fade.as_ref().map_or(1.0, |f| f.value()),
-            })
-            .unwrap_or_default()
+        let e = self.entries.get(path);
+        let done = |f: &Option<Tween>| f.as_ref().map_or(1.0, |f| f.value());
+        let tiny = match e {
+            Some(e) if e.soft.is_some() => e.under.clone(),
+            _ => self.tiny.get(path).cloned().flatten(),
+        };
+        Picture {
+            tiny,
+            soft: e.and_then(|e| e.soft.clone()),
+            soft_t: e.map_or(1.0, |e| done(&e.soft_fade)),
+            sharp: e.and_then(|e| e.sharp.clone()),
+            sharp_t: e.map_or(1.0, |e| done(&e.fade)),
+        }
     }
 
     /// The sharp copy cannot be read, so none is coming.
@@ -144,7 +172,8 @@ impl Gallery {
             || self
                 .entries
                 .values()
-                .any(|e| e.fade.as_ref().is_some_and(|f| f.is_active()))
+                .flat_map(|e| [&e.fade, &e.soft_fade])
+                .any(|f| f.as_ref().is_some_and(|f| f.is_active()))
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -153,7 +182,11 @@ impl Gallery {
 
     /// Forget everything: the pictures' memory goes with it.
     pub fn close(&mut self) {
-        *self = Self::default();
+        let tiny = std::mem::take(&mut self.tiny);
+        *self = Self {
+            tiny,
+            ..Self::default()
+        };
     }
 
     /// Start for an output whose card is `sizes.card` physical pixels. A change
@@ -235,7 +268,11 @@ impl Gallery {
         if let Some(turn) = self.turn.as_mut() {
             advance(&mut turn.t);
         }
-        for fade in self.entries.values_mut().filter_map(|e| e.fade.as_mut()) {
+        let fades = self
+            .entries
+            .values_mut()
+            .flat_map(|e| [e.fade.as_mut(), e.soft_fade.as_mut()]);
+        for fade in fades.flatten() {
             advance(fade);
         }
         moved
@@ -295,10 +332,11 @@ impl Gallery {
             let e = self.entries.get(p);
             let have = |i: usize, some: bool| some || e.is_some_and(|e| e.failed[i]);
             let soft = !have(0, e.is_some_and(|e| e.soft.is_some()));
-            let sharp = !have(1, e.is_some_and(|e| e.sharp.is_some()));
+            let by_base = (-SHARP..=SHARP).any(|j| at(base + j) == p);
+            let sharp = by_base && !have(1, e.is_some_and(|e| e.sharp.is_some()));
             // Backgrounds only for where the selection is or may go next.
-            let by_sel = (-1..=1).any(|j| at(sel as isize + j) == p)
-                || (-1..=1).any(|j| at(base + j) == p);
+            let by_sel =
+                (-1..=1).any(|j| at(sel as isize + j) == p) || (-1..=1).any(|j| at(base + j) == p);
             let backdrop = by_sel && !have(2, e.is_some_and(|e| e.backdrop.is_some()));
             if soft || sharp || backdrop {
                 list.push((p.clone(), soft, sharp, backdrop));
@@ -308,13 +346,16 @@ impl Gallery {
             list = (KEEP..=n / 2 + 1)
                 .flat_map(|j| [base + j, base - j])
                 .map(at)
-                .filter(|p| !self.keep.contains(*p) && !self.swept.contains(*p))
-                .fold(Vec::new(), |mut far: Vec<(PathBuf, bool, bool, bool)>, p| {
-                    if far.len() < SWEEP && far.iter().all(|f| &f.0 != p) {
-                        far.push((p.clone(), true, false, false));
-                    }
-                    far
-                });
+                .filter(|p| !self.keep.contains(*p) && !self.tiny.contains_key(*p))
+                .fold(
+                    Vec::new(),
+                    |mut far: Vec<(PathBuf, bool, bool, bool)>, p| {
+                        if far.len() < SWEEP && far.iter().all(|f| &f.0 != p) {
+                            far.push((p.clone(), true, false, false));
+                        }
+                        far
+                    },
+                );
         }
         if list == self.asked {
             return;
@@ -341,18 +382,28 @@ impl Gallery {
         };
         let mut any = false;
         for r in pictures.take() {
-            if r.kind == Kind::Soft {
-                self.swept.insert(r.path.clone());
-            }
-            if self.keep.contains(&r.path) {
-                self.put(r);
-                any = true;
-            }
+            any |= self.receive(r);
         }
         any
     }
 
+    /// One picture from the worker; true when it is kept.
+    fn receive(&mut self, r: Ready) -> bool {
+        let small = (r.kind == Kind::Soft && !self.tiny.contains_key(&r.path))
+            .then(|| (r.path.clone(), tiny(&r)));
+        let kept = self.keep.contains(&r.path);
+        if kept {
+            self.put(r);
+        }
+        // After `put`, which notes what stands for the picture until now.
+        if let Some((path, small)) = small {
+            self.tiny.insert(path, small);
+        }
+        kept
+    }
+
     fn put(&mut self, r: Ready) {
+        let stood = self.tiny.get(&r.path).cloned().flatten();
         let i = match r.kind {
             Kind::Soft => 0,
             Kind::Sharp => 1,
@@ -365,11 +416,16 @@ impl Gallery {
         };
         let px = IconPx { w: r.w, h: r.h, px };
         match r.kind {
-            Kind::Soft => e.soft = Some(px),
+            Kind::Soft => {
+                // Unless the sharp copy already covers it.
+                let covered = e.sharp.is_some() && !e.fade.as_ref().is_some_and(|f| f.is_active());
+                e.soft_fade = (e.soft.is_none() && !covered).then(|| tween(SHARP_S));
+                e.under = stood;
+                e.soft = Some(px);
+            }
             Kind::Sharp => {
-                // Over a soft copy it fades in; with nothing to cover there
-                // is nothing to fade from.
-                e.fade = (e.soft.is_some() && e.sharp.is_none()).then(|| tween(SHARP_S));
+                // It fades in over whatever stands for it now.
+                e.fade = e.sharp.is_none().then(|| tween(SHARP_S));
                 e.sharp = Some(px);
             }
             Kind::Backdrop => e.backdrop = Some(px),
@@ -394,10 +450,7 @@ impl AppState {
         debug_assert!(soft_size(card).0 > 0);
         self.gallery.open(Sizes {
             card,
-            backdrop: (
-                (pw / BACKDROP_DIV).max(1),
-                (ph / BACKDROP_DIV).max(1),
-            ),
+            backdrop: ((pw / BACKDROP_DIV).max(1), (ph / BACKDROP_DIV).max(1)),
             shade: SHADE,
         });
         self.gallery_request();
@@ -407,8 +460,13 @@ impl AppState {
         let base = self.wall_scroll.target().round() as isize;
         let seen = self.wall_scroll.value().round() as isize;
         let rest = !self.wall_scroll.is_active() && self.picker_fill.is_none();
-        self.gallery
-            .request(&self.model.wallpapers, base, seen, self.model.wall_sel, rest);
+        self.gallery.request(
+            &self.model.wallpapers,
+            base,
+            seen,
+            self.model.wall_sel,
+            rest,
+        );
     }
 
     pub fn gallery_fd(&self) -> Option<RawFd> {
@@ -466,5 +524,113 @@ impl AppState {
         {
             self.gallery_mark();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_stood_for_a_picture_stays_under_its_soft_copy() {
+        let path = PathBuf::from("a.png");
+        let mut gallery = Gallery::default();
+        gallery.keep.insert(path.clone());
+        let soft = || Ready {
+            path: path.clone(),
+            kind: Kind::Soft,
+            px: Some(vec![0xffc0_c0c0; 64 * 36].into()),
+            w: 64,
+            h: 36,
+        };
+        assert!(gallery.receive(soft()));
+        // It was the stand-in, so the stand-in is what it fades in over.
+        let picture = gallery.picture(&path);
+        assert!(picture.soft.is_some() && picture.tiny.is_none());
+        assert!(!config::motion_on() || picture.soft_t < 1.0);
+        // Scrolled away and back: the tiny copy stands for it, then stays.
+        gallery.entries.clear();
+        assert!(gallery.picture(&path).tiny.is_some());
+        assert!(gallery.receive(soft()));
+        assert!(gallery.picture(&path).tiny.is_some());
+    }
+}
+
+#[cfg(test)]
+mod measure {
+    use super::*;
+
+    fn status(key: &str) -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = s.lines().find(|l| l.starts_with(key)).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            / 1024
+    }
+
+    fn cpu() -> f64 {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+        let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+        s(u.ru_utime) + s(u.ru_stime)
+    }
+
+    /// `XDG_CACHE_HOME=<empty dir> PILO_WALLS=<folder> cargo test --release
+    /// picker_open_cost -- --ignored --nocapture`, twice for cold and warm.
+    #[test]
+    #[ignore = "a measurement, run by name"]
+    fn picker_open_cost() {
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        }
+        let dir = PathBuf::from(std::env::var_os("PILO_WALLS").expect("PILO_WALLS"));
+        let paths = crate::services::wallpaper::list(&dir);
+        let g = layout(2560, 1440);
+        let (start, cpu0) = (Instant::now(), cpu());
+        let mut gallery = Gallery::default();
+        gallery.open(Sizes {
+            card: (g.card_w as u32, g.card_h as u32),
+            backdrop: (320, 180),
+            shade: SHADE,
+        });
+        let mut near = None;
+        loop {
+            gallery.request(&paths, 0, 0, 0, true);
+            if near.is_none()
+                && gallery
+                    .entries
+                    .values()
+                    .filter(|e| e.sharp.is_some())
+                    .count()
+                    >= 9
+            {
+                near = Some((start.elapsed(), cpu() - cpu0));
+            }
+            if gallery.asked.is_empty() && near.is_some() {
+                break;
+            }
+            let mut p = libc::pollfd {
+                fd: gallery.fd().unwrap(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut p, 1, 200) };
+            gallery.take();
+            assert!(start.elapsed().as_secs() < 120);
+        }
+        println!(
+            "{} pictures, card {}x{}: near {near:?}; all {:?}, cpu {:.2} s, peak {} MB, now {} MB",
+            paths.len(),
+            g.card_w,
+            g.card_h,
+            start.elapsed(),
+            cpu() - cpu0,
+            status("VmHWM"),
+            status("VmRSS"),
+        );
     }
 }
