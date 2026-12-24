@@ -119,6 +119,11 @@ impl Gallery {
             .unwrap_or_default()
     }
 
+    /// The sharp copy cannot be read, so none is coming.
+    pub fn sharp_failed(&self, path: &std::path::Path) -> bool {
+        self.entries.get(path).is_some_and(|e| e.failed[1])
+    }
+
     pub fn backdrop(&self) -> Option<Backdrop> {
         self.turn.as_ref().map(|turn| Backdrop {
             from: turn.from.1.clone(),

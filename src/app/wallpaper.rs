@@ -1172,7 +1172,8 @@ impl AppState {
         let current = self.wall.current_for(&name);
         self.model.wallpapers = paths;
         self.model.wall_sel = current
-            .and_then(|c| self.model.wallpapers.iter().position(|p| *p == c))
+            .as_ref()
+            .and_then(|c| self.model.wallpapers.iter().position(|p| p == c))
             .unwrap_or(0);
         self.wall_scroll.set(self.model.wall_sel as f32);
         if self.model.panel != Some(Panel::Wallpaper) {
@@ -1202,6 +1203,7 @@ impl AppState {
                 }
                 self.apply_zones();
             }
+            self.start_picker_open(out, current);
         }
         self.gallery_open(self.model.panel_out);
         Ok(())
@@ -1214,10 +1216,14 @@ impl AppState {
     fn reopen_wallpaper_picker(&mut self) {
         self.panel_closing = false;
         self.hide_after_panel = false;
-        self.panel_t.set_ease(Ease::OutCubic);
-        self.panel_t
-            .set_duration(config::motion_scale() * config::DUR_GLIDE);
-        self.panel_t.to(1.0);
+        if let Some(open) = self.picker_open.as_mut() {
+            open.resume();
+        } else {
+            self.panel_t.set_ease(Ease::OutCubic);
+            self.panel_t
+                .set_duration(config::motion_scale() * config::DUR_GLIDE);
+            self.panel_t.to(1.0);
+        }
         // A close takes the keyboard away from the overlay for the fade; the
         // picker is the panel again, so it takes it back (Escape, the arrows
         // and the wheel are the picker's).
