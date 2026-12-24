@@ -653,6 +653,14 @@ pub fn focus_window(addr: &str) {
     dispatch(format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"));
 }
 
+/// Move one window to workspace `selector` without following it: the focused
+/// workspace, the active window and the monitor layout stay as they are.
+pub fn move_window_to_workspace(addr: &str, selector: &str) {
+    dispatch(format!(
+        "hl.dsp.window.move({{ window = \"address:{addr}\", workspace = {selector:?}, follow = false }})"
+    ));
+}
+
 /// Log out of Hyprland (the Lua dispatcher; the classic form is rejected).
 pub fn exit_session() {
     dispatch("hl.dsp.exit()".into());

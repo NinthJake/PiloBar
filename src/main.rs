@@ -297,6 +297,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             let _ = evq.roundtrip(&mut app);
             services::compositor::focus_window(&window);
         }
+        if let Some(dropped) = app.pending_window_drop.take() {
+            let _ = evq.roundtrip(&mut app);
+            dropped.dispatch();
+        }
     }
 
     services::quick::shutdown();

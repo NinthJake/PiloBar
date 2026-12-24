@@ -400,6 +400,11 @@ impl AppState {
             if self.input.dragging_set.take().is_some() {
                 crate::settings::save_now();
             }
+            if kind == Kind::Overlay {
+                // The pointer left the overview with a card held: cancel the
+                // drag instead of leaving its ghost behind.
+                self.cancel_ws_drag();
+            }
         }
         match kind {
             Kind::Bar => self.schedule_hide(),
@@ -466,6 +471,9 @@ impl AppState {
         if self.arrange_drag.is_some() {
             self.arrange_motion(x as f32, y as f32);
         }
+        if self.ws_drag.is_some() {
+            self.ws_drag_motion(x as f32, y as f32);
+        }
         self.update_hover();
     }
 
@@ -511,6 +519,19 @@ impl AppState {
                 }
             }
             self.input.pressed = Some((hit.target.clone(), hit.rect, button, self.input.pos));
+            if button == 0x110 {
+                if let Target::WsWindow(ti, wi) = &hit.target {
+                    if self.model.panel == Some(Panel::Workspaces) && !self.panel_closing {
+                        self.ws_drag = crate::panels::workspaces::begin_drag(
+                            self,
+                            *ti,
+                            *wi,
+                            self.input.pos.0,
+                            self.input.pos.1,
+                        );
+                    }
+                }
+            }
             self.input.dragging_volume = matches!(hit.target, Target::VolSlider);
             self.input.dragging_mic = matches!(hit.target, Target::MicSlider);
             self.input.dragging_brightness = matches!(hit.target, Target::DashBright);
@@ -549,15 +570,21 @@ impl AppState {
         }
     }
 
-    pub fn on_release(&mut self) {
+    pub fn on_release(&mut self, button: u32) {
         if self.input.settings {
             if let Some(mut w) = self.settings_win.take() {
-                w.on_release(self, self.input.pos.0, self.input.pos.1, 0);
+                w.on_release(self, self.input.pos.0, self.input.pos.1, button);
                 self.settings_win = Some(w);
             }
             return;
         }
         if self.arrange_release() {
+            self.input.pressed = None;
+            return;
+        }
+        // Only the left button ends a card drag; another button's release
+        // leaves it held until the left button comes up.
+        if button == 0x110 && self.ws_drag_release() {
             self.input.pressed = None;
             return;
         }
@@ -1485,6 +1512,10 @@ impl AppState {
                 return;
             }
             if self.arrange_cancel() {
+                return;
+            }
+            if self.ws_drag.is_some() {
+                self.cancel_ws_drag();
                 return;
             }
             // The launcher's power confirm goes first: it covers the rest.
