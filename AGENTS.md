@@ -64,13 +64,29 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     hits and all.
   - Power buttons sit on the left and the confirm's Yes on the right, so a
     double click cannot confirm.
-- The workspace switcher (`Panel::Workspaces`, `src/panels/workspaces.rs`,
-  `pilo toggle workspaces`) snapshots every normal non-empty workspace at
-  open, ordered by id, and marks the one active on the compositor-focused
-  output. Selecting moves that workspace there and focuses it; the invoking
-  monitor's workspace is moved back so the two swap. Hyprland's Lua
-  `hl.dsp.workspace.move` only moves (and does not swap), so
-  `compositor::swap_workspace_into` issues move, move-back, focus, focus.
+- The workspace overview (`Panel::Workspaces`, `src/panels/workspaces.rs`,
+  `pilo toggle workspaces`) is a full-screen panel on the invoking output: a
+  grid of tiles, one per normal non-empty workspace ordered by id, each tile
+  a scaled picture of its workspace (every window a card at its tiled
+  position, scaled from its monitor's logical size with a 1 px seam; the
+  focused window's card is highlighted). The tile grid, card rects, hit
+  testing and keyboard selection are pure functions with unit tests in
+  `workspaces.rs` (`tile_grid`, `overview_layout`, `window_rect`,
+  `hit_test`, `select_nav`, `decide`). Arrows move the selection across the
+  grid, Enter or a click on a tile/window opens it, Escape closes. Selecting
+  moves that workspace to the invoking monitor and focuses it; when it is
+  active on another monitor the invoking monitor's workspace is moved back so
+  the two swap. Hyprland's Lua `hl.dsp.workspace.move` only moves (and does
+  not swap), so `compositor::swap_workspace_into` issues move, move-back,
+  focus, focus. While open the tiles follow the live compositor state
+  (`refresh_workspaces`), and each card draws the live capture preview from
+  `services/capture` (window icon + title over it, a plain themed rect until
+  the first frame). `capture::start` runs on open, `stop` once the close fade
+  is over (or on an instant close/replacement), `set_tile` gets the tile
+  picture size, and `capture::revision` is polled in `step` so the overlay is
+  dirtied only when a new capture frame lands or compositor state changes;
+  the item sequence per tile/card is fixed so a landing preview damages only
+  that card.
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
   sidebar, laid out like a phone's quick settings. Its root page, top to

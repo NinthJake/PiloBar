@@ -35,7 +35,7 @@ pub fn inner_width(panel: Panel) -> u32 {
         Panel::Windows => 320,
         Panel::Launcher => 460,
         Panel::Wallpaper => 846,
-        Panel::Workspaces => workspaces::CARD_W * 2 + 10 + 32,
+        Panel::Workspaces => 0, // the overview builds its own full-screen scene
         Panel::Dashboard => config::DASH_W,
         Panel::Arrange => 0,
     }
@@ -177,6 +177,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     if panel == Panel::Launcher {
         return launcher::scene(app, out_idx);
     }
+    if panel == Panel::Workspaces {
+        return workspaces::build(app, out_idx);
+    }
     if panel == Panel::Dashboard {
         // The dashboard draws on its own right-edge surface; the overlay is
         // only the full-screen click-outside backdrop beneath it. Layer-shell
@@ -206,7 +209,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         Panel::Windows => windows::build(app, inner),
         Panel::Launcher => unreachable!("the launcher is built above"),
         Panel::Wallpaper => unreachable!("the carousel is built above"),
-        Panel::Workspaces => workspaces::build(app, inner),
+        Panel::Workspaces => unreachable!("the overview is built above"),
         Panel::Dashboard => unreachable!("the dashboard has its own surface"),
         Panel::Arrange => unreachable!("the arrange canvas is built above"),
     };
@@ -222,14 +225,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let ctx = Ctx { fonts: &app.fonts };
     let measured = card.measure(&ctx);
     let h = measured.h.min(screen_h.saturating_sub(20)).max(40);
-    let (x, y) = if panel == Panel::Workspaces {
-        // An Alt-Tab-like switcher: centred on the invoking screen.
-        let sw = out.screen_w.max(w + 16);
-        let sh = out.screen_h.max(h + 16);
-        ((sw - w) / 2, sh.saturating_sub(h) / 2)
-    } else {
-        app.panel_rect(out_idx, w, h)
-    };
+    let (x, y) = app.panel_rect(out_idx, w, h);
 
     let mut items: Vec<Item> = Vec::new();
     // Backdrop first: it is the click-outside target, drawn under the card.
@@ -240,7 +236,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     });
     let mut card_items = scene::layout(&card, Rect::new(x, y, w, h), &app.fonts);
 
-    entrance(app, &mut card_items, Rect::new(x, y, w, h), panel == Panel::Workspaces);
+    entrance(app, &mut card_items, Rect::new(x, y, w, h), false);
     items.append(&mut card_items);
 
     let mut hits = Vec::new();

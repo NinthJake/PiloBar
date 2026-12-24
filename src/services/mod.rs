@@ -6,6 +6,7 @@
 //! compositor loop through a pipe; nothing is polled by the renderer.
 
 pub mod brightness;
+pub mod capture;
 pub mod compositor;
 pub mod quick;
 pub mod wallpaper;

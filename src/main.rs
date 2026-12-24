@@ -286,8 +286,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         last = now;
         app.step(dt);
         app.render(&qh);
-        // A window the launcher switches to can only take the focus once the
-        // compositor has seen the launcher give the keyboard up.
+        // A window the launcher switches to, or the workspace chosen in the
+        // overview, can only take effect once the compositor has seen the
+        // panel give the keyboard up: both wait for a roundtrip first.
+        if let Some(action) = app.pending_workspace.take() {
+            let _ = evq.roundtrip(&mut app);
+            action.dispatch();
+        }
         if let Some(window) = app.pending_focus.take() {
             let _ = evq.roundtrip(&mut app);
             services::compositor::focus_window(&window);
