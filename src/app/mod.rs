@@ -2,15 +2,17 @@
 
 pub mod arrange_panel;
 pub mod control;
+pub mod gallery;
 pub mod input;
 pub mod outs;
+#[cfg(test)]
+mod picker_timing;
 pub mod picker_fill;
 pub mod picker_screen;
 pub mod render;
 pub mod surface;
 pub mod wallpaper;
 
-use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -124,13 +126,11 @@ pub struct AppState {
     pub wall_blend_token: u64,
     pub wall_next_at: Option<Instant>,
     pub wall_seeded: bool,
-    pub wall_thumbs: HashMap<PathBuf, crate::model::IconPx>,
-    pub wall_thumbs_pending: HashSet<PathBuf>,
+    /// The open picker's pictures, background and controls.
+    pub gallery: gallery::Gallery,
     /// Continuous carousel position (selected index, on a velocity-carrying
     /// spring: a wheel step mid-settle keeps its speed).
     pub wall_scroll: Anim,
-    /// The picker's seven cards, each following its own size, fade and pan.
-    pub wall_cards: crate::panels::wallpaper::Carousel,
     /// The monitor the picker took over, while it owns one: the empty
     /// workspace it put behind the picker and the bar it hid. Holding it in
     /// one place is what makes the restore run once.
@@ -209,10 +209,8 @@ impl AppState {
             wall_blend_token: 0,
             wall_next_at: None,
             wall_seeded: false,
-            wall_thumbs: HashMap::new(),
-            wall_thumbs_pending: HashSet::new(),
+            gallery: Default::default(),
             wall_scroll: crate::panels::wallpaper::camera(),
-            wall_cards: crate::panels::wallpaper::Carousel::default(),
             picker_screen: Takeover::default(),
             picker_fill: None,
             arrange_drag: None,
@@ -897,8 +895,7 @@ impl AppState {
             self.panel_closing = false;
             self.model.power_confirm = None;
             if panel == Panel::Wallpaper {
-                self.wall_thumbs.clear();
-                self.wall_thumbs_pending.clear();
+                self.gallery.close();
             }
             self.schedule_hide();
         }
@@ -934,7 +931,7 @@ impl AppState {
             || self.wall_scroll.is_active()
             || self.outs.iter().any(|o| o.picker_away.is_active())
             || self.outs.iter().any(|o| o.ws_pill.is_active())
-            || (self.model.panel == Some(Panel::Wallpaper) && self.wall_cards.is_active())
+            || (self.model.panel == Some(Panel::Wallpaper) && self.gallery.is_active())
             || self.model.dashboard.page_t.is_active()
             || self.dash_slider.iter().any(|a| a.is_active())
             || self.model.dashboard.quick_t.iter().any(|a| a.is_active())
@@ -977,6 +974,12 @@ impl AppState {
         if let Some(since) = self.model.dashboard.wifi_since {
             if self.model.panel == Some(Panel::Dashboard) {
                 let at = since + std::time::Duration::from_secs(12);
+                soon = Some(soon.map_or(at, |s| s.min(at)));
+            }
+        }
+        // Only while the picker is up: `step` acts on it nowhere else.
+        if let Some(at) = self.gallery.deadline() {
+            if self.model.panel == Some(Panel::Wallpaper) {
                 soon = Some(soon.map_or(at, |s| s.min(at)));
             }
         }
@@ -1067,27 +1070,12 @@ impl AppState {
         let cam_before = self.wall_scroll.value();
         let mut wall_moved = self.wall_scroll.step(dt);
         wall_moved |= self.wall_scroll.value() != cam_before;
-        // Each card follows its own size, fade and pan: a scroll or a resize
-        // only repaints while one of them is still catching up. Only the
-        // picker reads those looks, so with it closed they are left alone (and
-        // snapped again when it opens) instead of keeping the loop awake.
-        // During apply the neighbours stay in their captured poses.
-        if !filling && self.model.panel == Some(Panel::Wallpaper) {
-            let (sw, sh) = self
-                .outs
-                .get(self.model.panel_out)
-                .map(|o| (o.screen_w, o.screen_h))
-                .unwrap_or((0, 0));
-            let picker = crate::panels::wallpaper::layout(sw, sh);
-            wall_moved |=
-                self.wall_cards
-                    .advance(&picker, self.wall_scroll.value(), dt, config::motion_on());
-        }
         if wall_moved {
             if let Some(o) = self.outs.get_mut(self.model.panel_out) {
                 o.overlay.change = Change::Full;
             }
         }
+        self.gallery_step(dt);
         // The picker comes to rest on a picture: fetch its full-size decode
         // now, so Enter can grow the card at once (T30).
         self.step_wall_preview();
@@ -1167,8 +1155,7 @@ impl AppState {
             self.panel_closing = false;
             if was_wallpaper {
                 // The close fade has painted its last frame: the cards can go.
-                self.wall_thumbs.clear();
-                self.wall_thumbs_pending.clear();
+                self.gallery.close();
             }
             // The last step of the close restores the monitor in the same
             // frame the panel goes away, not on the next loop iteration
@@ -1459,8 +1446,7 @@ impl AppState {
         if self.model.panel == Some(Panel::Wallpaper) && panel != Panel::Wallpaper {
             // Another panel replaced the picker without a close fade: its
             // thumbnails are no longer used.
-            self.wall_thumbs.clear();
-            self.wall_thumbs_pending.clear();
+            self.gallery.close();
         }
         let reversing = self.panel_closing
             && self.model.panel == Some(panel)
@@ -1672,8 +1658,7 @@ impl AppState {
         // A fill freezes the panel tween at the entrance value it captured;
         // the panel is gone now, so settle it instead of leaving it active.
         self.panel_t.set(1.0);
-        self.wall_thumbs.clear();
-        self.wall_thumbs_pending.clear();
+        self.gallery.close();
         self.apply_dashboard_zone();
         self.dirty_all();
         if self.hide_after_panel {

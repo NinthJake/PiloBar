@@ -135,6 +135,9 @@ pub struct Surf {
     /// of buffers is then recognised as stale instead of landing in a slot
     /// that now means something else.
     pub gen: u64,
+    /// The next frame's scene starts with something opaque over the whole
+    /// surface, so `present` has nothing to clear.
+    pub opaque: bool,
 }
 
 impl std::fmt::Debug for Surf {
@@ -305,7 +308,7 @@ impl Surf {
         // The surface is transparent outside its shapes: clear the repaint
         // region before drawing, or pixels from the previous frame (an old
         // panel that moved or closed) stay visible.
-        {
+        if !std::mem::take(&mut self.opaque) {
             let mut clear = buffers.view(slot).with_scale(s);
             clear.clipped(clip).fill(0);
         }

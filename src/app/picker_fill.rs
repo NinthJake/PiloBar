@@ -374,11 +374,11 @@ impl AppState {
             .unwrap_or((0, 0));
         let picker = crate::panels::wallpaper::layout(sw, sh);
         let scroll = self.wall_scroll.value();
-        let live = motion
+        let window_index = motion
             .then(|| {
-                self.wall_cards.live_on_stage(
-                    sel as isize,
+                crate::panels::wallpaper::copy_on_stage(
                     self.model.wallpapers.len(),
+                    sel,
                     scroll,
                     preferred,
                 )
@@ -386,30 +386,13 @@ impl AppState {
             .flatten();
         // The picker may still be opening (or reopening): capture the card as
         // it is drawn at this panel-tween value, so the first fill frame is
-        // that card including its scale, fade, border and shadow.
+        // that card including its scale, fade and edge.
         let raw = if motion { self.panel_t.value() } else { 1.0 };
-        let (window_index, start) = match live {
-            Some((index, look)) => (
-                Some(index),
-                crate::panels::wallpaper::fill_start_entered(
-                    &picker,
-                    index,
-                    scroll,
-                    Some(look),
-                    raw,
-                ),
-            ),
-            None => (
-                None,
-                crate::panels::wallpaper::fill_start_entered(
-                    &picker,
-                    sel as isize,
-                    scroll,
-                    None,
-                    raw,
-                ),
-            ),
-        };
+        let start = crate::panels::wallpaper::fill_start(
+            &picker,
+            window_index.map(|i| i as f32 - scroll),
+            raw,
+        );
         self.model.wall_sel = sel;
         // Freeze the camera where it was when Enter was pressed (not snapped
         // to the slot): the other cards stay exactly where they were and fade
@@ -556,8 +539,7 @@ impl AppState {
         self.model.panel = None;
         self.panel_closing = false;
         self.model.power_confirm = None;
-        self.wall_thumbs.clear();
-        self.wall_thumbs_pending.clear();
+        self.gallery.close();
         for o in &mut self.outs {
             if let Some(layer) = &o.overlay.layer {
                 layer.set_keyboard_interactivity(KeyboardInteractivity::None);

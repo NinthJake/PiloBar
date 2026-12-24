@@ -203,15 +203,19 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   recursively. hyprpaper and `random-wallpaper.sh` must not run: two
   background layers would fight over the desktop. The picker is the
   `Panel::Wallpaper` carousel (`src/panels/wallpaper.rs`, SUPER+W or
-  `pilo wallpaper picker`): 3:5 portrait thumbnails from the worker, a large
-  stage of tall slanted panels with the selected picture centre, smaller
-  faded neighbours and a white parallelogram frame. Mouse wheel and arrows
-  move `wall_scroll`, a velocity-carrying spring (a second step mid-settle
-  keeps its speed); pictures pan inside their skewed masks for parallax, and
-  each card follows its own damped size, fade and pan
-  (`panels::wallpaper::Carousel`, seven slots keyed by picture index modulo
-  7) so the band stretches and gathers. At rest every card is exactly the
-  static layout again. While it is open the picker owns the invoking
+  `pilo wallpaper picker`): the whole output, no panel. Behind everything the
+  selected picture blurred and darkened (`Item::Backdrop`, turning to the next
+  one; the plain scrim until the first is ready), a wide slanted card with the
+  output's shape and three slim slices either side, the tidied name with
+  "folder · i / n" (counted within that folder) under it. One velocity-carrying
+  spring, `wall_scroll`, drives all of it: `Geometry::slot(d)` gives a card's
+  place, width, height and dimming from its distance alone, with widths linear
+  through the first slot so two neighbours always add up to the same and every
+  gap stays exact while they trade places. A small folder repeats; one picture
+  is shown once; an empty folder opens too and says so. Auto, interval and
+  shuffle appear on mouse movement, stay while the pointer is over them and go
+  again (`Gallery::moved`); keys do not bring them out. `panels::wallpaper::scene`
+  is pure (`View`), so stills and timing need no compositor. While it is open the picker owns the invoking
   monitor (`app::picker_screen`): that output shows a special workspace and
   sits on an empty named one under it, both named `pilo-picker-<pid>`
   (`config::PICKER_WORKSPACE` is the prefix, plus the process id, so no user
@@ -251,10 +255,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   Choosing a picture — Enter, a click on the selected card, or
   `pilo wallpaper next|set` while the picker is open — runs `app::picker_fill`:
   the change is committed to the layer first, then the selected card grows to
-  the output rect (`panels::wallpaper::fill_at`: chrome and scrim gone in the
-  first third, the slant closing, the cover zoom easing from the carousel's
-  1.12 to the exact cover), drawn from **the layer's own decode** — never the
-  3:5 thumbnail blown up. The picker prefetches the selected picture as soon
+  the output rect (`panels::wallpaper::fill_between`: edge, other cards, name and
+  controls gone in the first third, the slant closing, the background leaving,
+  the pan easing to none), drawn from **the layer's own decode** (the card's
+  copy only until it lands). The picker prefetches the selected picture as soon
   as the carousel comes to rest (`Job::Preview` into `WallOut::preview`), so
   Enter starts the grow at once; an applied preview becomes the change's
   `new_px` (no second decode) and is dropped with the picker. Applying the
@@ -269,13 +273,21 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   it to the ordinary instant close; a change that replaces the fill's picture
   (an IPC next, the rotation) cancels it the same way; motion off does the
   whole thing in one frame.
-  Only the nearest thumbnails are kept in memory (`~/.cache/pilo/thumbs`
-  holds the rest).
-  `panels::wallpaper::layout` sizes the card from the output's **logical**
-  size (80%, never more) and shrinks the 0.68-of-the-card stage to the band
-  between the header and the name/footer rows, so a small logical screen (a
-  5K panel at scale 4 is 1280x720; a 1280x720 one at scale 2 is 640x360)
-  still holds the whole card. A floor on the sizing size would overflow it.
+  The open picker's pictures are `app::gallery::Gallery`: for each picture
+  within 5 of the selection a soft copy (a fifth of the card) and a sharp one
+  (the card's size, fading in over the soft), and backgrounds next to the
+  selection, all from `services::wallpaper::Pictures`, whose fd the main loop
+  polls. It is made on open and dropped on close. Once everything near is there
+  and the camera rests, it asks for the rest of the folder's soft copies,
+  `SWEEP` at a time, nearest first, and keeps none: they land in the disk cache,
+  so a later long scroll shows no blank card. Scrolling replaces that queue.
+  The soft and sharp copies of a see-through slice share its opacity
+  (`panels::wallpaper::crossfade`), entrance alpha included, so the fade
+  between them does not change its brightness. The controls only react to
+  motion over the picker's own overlay.
+  `panels::wallpaper::layout` sizes everything from the output's **logical**
+  size, and on a small one the card gives up height so the controls still fit
+  under the name (640x360).
 - A wallpaper change decodes **one** picture, not two: `WallOut::shown_px`
   keeps what is on screen (one full-size buffer per output) and the fade
   blends from it. The crossfade is painted by the `pilo-blend` thread
@@ -377,15 +389,18 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   two-slot pool cannot leak.
 - **`pilo wallpaper` targets the compositor-focused output**, not the one
   under the pointer: IPC can run while the pointer is on another screen.
-- **Carousel pictures are `Item::Image` with `clip`, `pan` and `opacity`.**
-  `blit_cover` uses the **minimum** source/destination ratio (cover, never
-  `max`, which samples past the edge and smears the last column) divided by a
-  1.12 zoom; that leaves spare pixels for the pan. A positive `skew` shifts
-  each row's window right towards the top, making the parallelogram mask;
-  the white frame is a `Shape` polygon behind the picture. Panels are kept
-  entirely inside the card because `Shape` has no clip of its own. `wall_scroll` is an index in carousel space and
-  wraps by choosing the nearest copy of the index, so first/last are
-  neighbours instead of a long spin.
+- **Picker cards are `Item::Image` with `clip`, `pan` and `skew`** (`zoom`
+  1.0, so the selected card shows nearly all of the picture). The blit cuts the
+  slanted sides at whole pixels, so the anti-aliased edge (four thin `Shape`
+  quads, not one ring, which would rasterise the whole card) must cover them.
+  Cards are kept on screen: `Item` rects are unsigned, so a card past the last
+  slice narrows to nothing instead of sliding off. `wall_scroll` is an index in
+  carousel space and wraps by choosing the nearest copy of the index, so
+  first/last are neighbours instead of a long spin.
+- **Time the picker offscreen:**
+  `cargo test --release picker_frame_times -- --ignored --nocapture`, and
+  `picker_stills` with `PILO_PICKER_STILLS=<dir>` for pictures of it
+  (`src/app/picker_timing.rs`).
 - **Hyprland's exec PATH has no `~/.local/bin`.** Autostart/keybinds use
   `~/.local/bin/pilo` (a bare `pilo` prints "command not found").
 - **Layer namespaces must stay `pilo-bar`, `pilo-popup`,

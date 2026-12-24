@@ -145,8 +145,7 @@ impl AppState {
                             // frame in between (a visible cadence hole).
                             let spring_active = self.model.panel
                                 == Some(crate::model::Panel::Wallpaper)
-                                && (self.wall_scroll.is_active()
-                                    || self.wall_cards.is_active());
+                                && self.wall_scroll.is_active();
                             // The sidebar's backdrop leaves the bar clickable,
                             // so its icons can switch faces instead of just
                             // dismissing; empty stretches of the strip dismiss.
@@ -290,11 +289,17 @@ impl AppState {
         }
 
         let mut rehover = false;
+        let picker_up = self.model.panel == Some(crate::model::Panel::Wallpaper);
         for job in jobs {
             let dash_off = &mut self.dash_off;
             let committed = {
                 let out = &mut self.outs[job.idx];
                 let surf = out.surf_mut(job.kind);
+                let picker = job.kind == Kind::Overlay && picker_up;
+                // Once the picker's background has fully arrived it covers the
+                // whole surface.
+                surf.opaque = picker
+                    && matches!(job.items.first(), Some(Item::Backdrop { opacity, .. }) if *opacity >= 1.0);
                 surf.present(
                     &shm,
                     &comp,
@@ -305,7 +310,11 @@ impl AppState {
                     |buf, clip| {
                         let mut clipped = buf.clipped(clip);
                         let Some(sc) = job.scroll else {
-                            CpuRenderer::new(fonts).render(&job.items, &mut clipped);
+                            if picker {
+                                CpuRenderer::new(fonts).render_banded(&job.items, &mut clipped);
+                            } else {
+                                CpuRenderer::new(fonts).render(&job.items, &mut clipped);
+                            }
                             return;
                         };
                         // The section column scrolls: items[1..fixed_end] live

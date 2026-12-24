@@ -177,22 +177,26 @@ fn a_new_launcher_list_drops_the_old_hover_and_reads_it_again() {
 
 #[test]
 fn slanted_picker_corners_pass_clicks_to_the_visible_copy() {
-    use crate::panels::wallpaper::{card_box, layout, static_look};
-    let p = layout(1920, 1080);
+    use crate::panels::wallpaper::layout;
+    let g = layout(1920, 1080);
     let hits = [-1isize, 1, 0].map(|index| {
-        let d = index as f32;
-        let look = static_look(&p, d);
-        let card = card_box(&p, d, look.w, look.h);
+        let slot = g.slot(index as f32);
         Hit {
-            rect: card.rect(),
-            target: Target::WallPick(index.unsigned_abs(), index, (card.skew as f32).to_bits()),
+            rect: g.card_box(&slot),
+            target: Target::WallPick(index.unsigned_abs(), index, slot.skew.to_bits()),
         }
     });
-    assert!(contains(hits[2].rect, 770.0, 360.0));
+    // Inside the centre card's box but outside its slant: its top left and
+    // bottom right corners belong to the neighbours reaching under them.
+    let (centre, side) = (hits[2].rect, hits[0].rect);
+    let left = (centre.x as f32 + 8.0, side.y as f32 + 4.0);
+    let right = (centre.right() as f32 - 8.0, side.bottom() as f32 - 4.0);
+    assert!(contains(centre, left.0, left.1));
     for scale in [1.0, 2.0, 4.0] {
-        assert_eq!(pick_hit(&hits, 770.0, 360.0, scale), Some(&hits[0]));
-        assert_eq!(pick_hit(&hits, 1150.0, 720.0, scale), Some(&hits[1]));
-        assert_eq!(pick_hit(&hits, 820.0, 360.0, scale), Some(&hits[2]));
+        assert_eq!(pick_hit(&hits, left.0, left.1, scale), Some(&hits[0]));
+        assert_eq!(pick_hit(&hits, right.0, right.1, scale), Some(&hits[1]));
+        let inside = pick_hit(&hits, centre.x as f32 + 90.0, g.cy, scale);
+        assert_eq!(inside, Some(&hits[2]));
     }
     assert!(same_target(&hits[0].target, &Target::WallPick(1, -1, 0)));
     assert!(!same_target(&hits[0].target, &hits[1].target));
@@ -408,6 +412,9 @@ impl AppState {
                 self.schedule_hide();
             }
             Kind::Overlay => {
+                if idx == self.model.panel_out {
+                    self.gallery.left();
+                }
                 // Moving from the panel to the bar is normal; only schedule
                 // hiding when the pointer is really gone.
                 self.schedule_hide();
@@ -433,6 +440,7 @@ impl AppState {
             return;
         }
         self.input.pos = (x as f32, y as f32);
+        self.gallery_pointer(self.input.pos);
         if self.input.dragging_volume {
             if let Some((Target::VolSlider, rect, _, _)) = self.input.pressed {
                 let v = ((x as f32 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
