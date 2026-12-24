@@ -438,7 +438,7 @@ impl Dispatch<WlPointer, ()> for AppState {
                 }
                 match bs {
                     wl_pointer::ButtonState::Pressed => state.on_press(button),
-                    wl_pointer::ButtonState::Released => state.on_release(),
+                    wl_pointer::ButtonState::Released => state.on_release(button),
                     _ => {}
                 }
             }

@@ -4,10 +4,12 @@
 //! its tiled position with the live capture preview, its icon and its title.
 //! Choosing a tile (Enter or a click) focuses that workspace on the invoking
 //! monitor, swapping with the workspace it replaces when the chosen one is
-//! active on another monitor.
+//! active on another monitor. A window card can be dragged from its tile and
+//! dropped on another tile to move that window to the target workspace.
 //!
-//! All layout maths is pure (tile grid, card rects, hit testing, selection
-//! order) and unit tested below; [`build`] only draws the model.
+//! All layout and drag maths is pure (tile grid, card rects, hit testing,
+//! selection order, drag threshold, drop decision) and unit tested below;
+//! [`build`] only draws the model.
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
@@ -21,7 +23,7 @@ use crate::ui::scene::{self, Corners, HAlign, Item, Style, TextNode, VAlign};
 use crate::ui::theme;
 
 pub const TITLE: &str = "Workspaces";
-const HINT: &str = "Arrows select · Enter or click opens / swaps · Esc close";
+const HINT: &str = "Arrows select · Enter or click opens / swaps · Drag a card to move · Esc close";
 const DEFAULT_ASPECT: f32 = 16.0 / 10.0;
 const FALLBACK_MON: (u32, u32) = (1920, 1080);
 
@@ -175,6 +177,156 @@ pub fn decide(
             }
         }
     }
+}
+
+// -------------------------------------------------------------- drag maths --
+
+/// Pointer travel (logical pixels) before a press on a window card starts a
+/// drag; below it the release is still a click.
+pub const DRAG_THRESHOLD: f32 = 6.0;
+
+/// Whether the pointer has moved far enough from `start` to begin a drag.
+pub fn drag_started(start: (f32, f32), pos: (f32, f32)) -> bool {
+    let dx = pos.0 - start.0;
+    let dy = pos.1 - start.1;
+    dx * dx + dy * dy >= DRAG_THRESHOLD * DRAG_THRESHOLD
+}
+
+/// One window card being dragged in the overview.
+#[derive(Clone, Debug)]
+pub struct WsDrag {
+    /// The source tile's workspace selector: dropping back on it does nothing.
+    pub source_selector: String,
+    /// The dragged window as it looked when the drag began (the ghost card).
+    pub window: WsWindow,
+    pub address: String,
+    /// Press point inside the card, so the ghost keeps the grab offset.
+    pub grab: (f32, f32),
+    pub start: (f32, f32),
+    pub pos: (f32, f32),
+    /// Card size (the same as the card in its tile).
+    pub size: (u32, u32),
+    /// Threshold crossed: the ghost is drawn and the release is a drop.
+    pub started: bool,
+}
+
+/// What dropping a dragged window does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropDecision {
+    /// Released back on its own tile (or outside the tile grid): nothing.
+    Noop,
+    /// Move the window to `selector`. `focus` is set when the target is the
+    /// workspace active on the invoking monitor: the window is focused there
+    /// after the move.
+    Move { selector: String, focus: bool },
+}
+
+/// Pick the tile under `(x, y)` for a drop. Gaps between tiles are not
+/// targets.
+pub fn drop_target(tiles: &[Rect], x: f32, y: f32) -> Option<usize> {
+    tiles.iter().position(|r| contains(*r, x, y))
+}
+
+/// Decide what a drop onto a tile does. `target_selector` is `None` outside
+/// the tile grid; `target_active_on` is the monitor showing the target
+/// workspace right now (`None` when it is not active). A tile active on
+/// another monitor only receives the window: workspaces never swap here.
+pub fn decide_drop(
+    source_selector: &str,
+    target_selector: Option<&str>,
+    target_active_on: Option<&str>,
+    invoking: &str,
+) -> DropDecision {
+    let Some(target) = target_selector else {
+        return DropDecision::Noop;
+    };
+    if target == source_selector {
+        return DropDecision::Noop;
+    }
+    let focus = !invoking.is_empty() && target_active_on == Some(invoking);
+    DropDecision::Move {
+        selector: target.to_string(),
+        focus,
+    }
+}
+
+/// The tile highlighted under a drag: `None` until the threshold is crossed,
+/// outside the tiles, or over the source tile.
+pub fn hovered_drop_target(
+    drag: &WsDrag,
+    tiles: &[WsTile],
+    tile_rects: &[Rect],
+    invoking: &str,
+) -> Option<usize> {
+    if !drag.started {
+        return None;
+    }
+    let ti = drop_target(tile_rects, drag.pos.0, drag.pos.1)?;
+    let tile = tiles.get(ti)?;
+    match decide_drop(
+        &drag.source_selector,
+        Some(&tile.selector),
+        tile.on.as_deref(),
+        invoking,
+    ) {
+        DropDecision::Move { .. } => Some(ti),
+        DropDecision::Noop => None,
+    }
+}
+
+/// Whether the pointer is inside the overlay surface `w` x `h`. With a
+/// button held the compositor keeps pointer focus on the surface and sends
+/// motion past its edge instead of `wl_pointer.leave`, so a drag treats
+/// out-of-bounds motion as leaving and cancels there.
+pub fn pointer_in_surface(pos: (f32, f32), w: u32, h: u32) -> bool {
+    pos.0 >= 0.0 && pos.1 >= 0.0 && pos.0 < w as f32 && pos.1 < h as f32
+}
+
+/// The floating card's rect at the pointer: the original card size with the
+/// press offset kept, clamped inside the screen.
+pub fn ghost_rect(
+    pos: (f32, f32),
+    grab: (f32, f32),
+    size: (u32, u32),
+    sw: u32,
+    sh: u32,
+) -> Rect {
+    let x = (pos.0 - grab.0).round().max(0.0) as u32;
+    let y = (pos.1 - grab.1).round().max(0.0) as u32;
+    Rect::new(
+        x.min(sw.saturating_sub(size.0)),
+        y.min(sh.saturating_sub(size.1)),
+        size.0,
+        size.1,
+    )
+}
+
+/// Snapshot a card for a drag from the current overview layout: which
+/// workspace it leaves, the window as drawn, its card size and where inside
+/// the card the pointer pressed. `None` when the card is not drawn.
+pub fn begin_drag(app: &AppState, ti: usize, wi: usize, x: f32, y: f32) -> Option<WsDrag> {
+    let out = app.outs.get(app.model.panel_out)?;
+    let (sw, sh) = (out.screen_w.max(1), out.screen_h.max(1));
+    let tiles = &app.model.ws_tiles;
+    let aspect = monitor_aspect(&app.model.comp, &app.model.ws_monitor);
+    let layout = overview_layout(sw, sh, tiles.len(), aspect);
+    let tr = *layout.tiles.get(ti)?;
+    let tile = tiles.get(ti)?;
+    let w = tile.windows.get(wi)?;
+    let card = window_rect(w, tr, tile.mon_w, tile.mon_h);
+    if card.w == 0 || card.h == 0 {
+        return None;
+    }
+    Some(WsDrag {
+        source_selector: tile.selector.clone(),
+        window: w.clone(),
+        address: w.address.clone(),
+        size: (card.w, card.h),
+        grab: (x - card.x as f32, y - card.y as f32),
+        start: (x, y),
+        pos: (x, y),
+        started: false,
+    })
 }
 
 // ------------------------------------------------------------ layout maths --
@@ -461,15 +613,16 @@ fn window_card(
     app: &AppState,
     w: &WsWindow,
     rect: Rect,
-    ti: usize,
-    wi: usize,
+    target: Option<Target>,
     t: &theme::Tokens,
 ) {
     if rect.w == 0 || rect.h == 0 {
         return;
     }
-    let target = Target::WsWindow(ti, wi);
-    let feedback = app.panel_feedback(&target);
+    let feedback = target
+        .as_ref()
+        .map(|t| app.panel_feedback(t))
+        .unwrap_or_default();
     let radius = theme::SHAPE_SM.min(rect.h as f32 / 3.0).min(rect.w as f32 / 3.0);
     let fill = feedback.over(
         if w.focused {
@@ -484,7 +637,7 @@ fn window_card(
     body.push(Item::Rect {
         rect,
         style: Style::default().bg(fill).radius(radius),
-        tag: Some(target.clone()),
+        tag: target.clone(),
     });
 
     // 2. Preview blit, or the plain themed rect standing in for it — always
@@ -664,7 +817,7 @@ fn tile(
 
     for (wi, w) in tile.windows.iter().enumerate() {
         let r = window_rect(w, rect, tile.mon_w, tile.mon_h);
-        window_card(body, app, w, r, ti, wi, t);
+        window_card(body, app, w, r, Some(Target::WsWindow(ti, wi)), t);
     }
 
     // Chips sit above the picture so the label stays readable over previews.
@@ -875,6 +1028,39 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     for (ti, tile_model) in tiles.iter().enumerate() {
         if let Some(&rect) = layout.tiles.get(ti) {
             tile(&mut body, app, tile_model, rect, ti, ti == sel, &t);
+        }
+    }
+    // The drop highlight and the dragged card go after every tile, so the
+    // ghost is drawn over everything else and the fixed item sequence below
+    // it never shifts while dragging. Both carry no hit target.
+    if let Some(drag) = app.ws_drag.as_ref().filter(|d| d.started) {
+        let target = hovered_drop_target(drag, tiles, &layout.tiles, &app.model.ws_monitor);
+        let hi = target
+            .and_then(|ti| layout.tiles.get(ti).copied())
+            .unwrap_or_else(|| Rect::new(0, 0, 0, 0));
+        body.push(Item::Rect {
+            rect: hi,
+            style: if target.is_some() {
+                Style::default()
+                    .bg(config::alpha(t.primary, 0.14))
+                    .radius(theme::SHAPE_LG)
+                    .border(3.0, t.primary)
+            } else {
+                Style::default()
+            },
+            tag: None,
+        });
+        let ghost = ghost_rect(drag.pos, drag.grab, drag.size, sw, sh);
+        window_card(&mut body, app, &drag.window, ghost, None, &t);
+        if ghost.w > 0 && ghost.h > 0 {
+            let radius = theme::SHAPE_SM
+                .min(ghost.h as f32 / 3.0)
+                .min(ghost.w as f32 / 3.0);
+            body.push(Item::Rect {
+                rect: ghost,
+                style: Style::default().radius(radius).border(2.0, t.primary),
+                tag: None,
+            });
         }
     }
     super::entrance(app, &mut body, layout.card, true);
@@ -1383,5 +1569,193 @@ mod tests {
         assert_eq!(select_nav(0, Nav::End, cols, n), 4);
         assert_eq!(select_nav(0, Nav::Right, 1, 1), 0, "a single tile stays");
         assert_eq!(select_nav(2, Nav::Right, cols, 0), 0, "empty selects nothing");
+    }
+
+    #[test]
+    fn a_drag_starts_only_after_the_threshold() {
+        let start = (100.0, 100.0);
+        assert!(!drag_started(start, (100.0, 100.0)));
+        assert!(!drag_started(start, (102.0, 102.0)));
+        assert!(!drag_started(start, (105.5, 100.0)), "still a click just below");
+        assert!(drag_started(start, (106.0, 100.0)), "exactly the threshold starts");
+        assert!(drag_started(start, (100.0, 93.0)), "negative direction counts");
+        assert!(!drag_started(start, (104.0, 104.0)), "diagonal is Euclidean");
+        assert!(drag_started(start, (105.0, 105.0)), "diagonal distance counts");
+    }
+
+    #[test]
+    fn dropping_picks_the_tile_under_the_pointer() {
+        let tiles = vec![
+            Rect::new(10, 20, 100, 80),
+            Rect::new(120, 20, 100, 80),
+            Rect::new(10, 110, 100, 80),
+        ];
+        assert_eq!(drop_target(&tiles, 10.0, 20.0), Some(0), "top-left edge is inside");
+        assert_eq!(drop_target(&tiles, 109.0, 99.0), Some(0), "inside a tile");
+        assert_eq!(drop_target(&tiles, 120.0, 20.0), Some(1));
+        assert_eq!(drop_target(&tiles, 50.0, 150.0), Some(2));
+        assert_eq!(drop_target(&tiles, 110.0, 50.0), None, "the gap is not a target");
+        assert_eq!(drop_target(&tiles, 250.0, 50.0), None, "outside every tile");
+        assert_eq!(drop_target(&[], 10.0, 20.0), None);
+    }
+
+    #[test]
+    fn the_drop_decision_moves_without_swapping_and_focuses_only_the_invoking_tiles() {
+        // Dropped back where it came from: nothing.
+        assert_eq!(
+            decide_drop("2", Some("2"), Some("DP-1"), "DP-1"),
+            DropDecision::Noop
+        );
+        // Dropped outside every tile: nothing.
+        assert_eq!(
+            decide_drop("2", None, None, "DP-1"),
+            DropDecision::Noop
+        );
+        // Dropped on the workspace active on the invoking monitor: move and
+        // focus the window there.
+        assert_eq!(
+            decide_drop("2", Some("1"), Some("DP-1"), "DP-1"),
+            DropDecision::Move {
+                selector: "1".into(),
+                focus: true
+            }
+        );
+        // Dropped on a workspace active on another monitor: just move it
+        // (no swap, no focus).
+        assert_eq!(
+            decide_drop("1", Some("3"), Some("HDMI-A-1"), "DP-1"),
+            DropDecision::Move {
+                selector: "3".into(),
+                focus: false
+            }
+        );
+        // Dropped on an inactive workspace: just move it.
+        assert_eq!(
+            decide_drop("1", Some("5"), None, "DP-1"),
+            DropDecision::Move {
+                selector: "5".into(),
+                focus: false
+            }
+        );
+        // Named workspace selectors compare and move like numbered ones.
+        assert_eq!(
+            decide_drop("name:code", Some("name:code"), Some("DP-1"), "DP-1"),
+            DropDecision::Noop
+        );
+        assert_eq!(
+            decide_drop("name:code", Some("1"), Some("DP-1"), "DP-1"),
+            DropDecision::Move {
+                selector: "1".into(),
+                focus: true
+            }
+        );
+        // No invoking monitor to recognise: only move.
+        assert_eq!(
+            decide_drop("2", Some("1"), Some("DP-1"), ""),
+            DropDecision::Move {
+                selector: "1".into(),
+                focus: false
+            }
+        );
+    }
+
+    #[test]
+    fn the_hovered_drop_target_skips_the_source_and_pre_threshold_drags() {
+        let tiles = vec![
+            WsTile {
+                selector: "1".into(),
+                on: Some("DP-1".into()),
+                ..WsTile::default()
+            },
+            WsTile {
+                selector: "2".into(),
+                on: None,
+                ..WsTile::default()
+            },
+            WsTile {
+                selector: "3".into(),
+                on: Some("HDMI-A-1".into()),
+                ..WsTile::default()
+            },
+        ];
+        let rects = vec![
+            Rect::new(0, 0, 100, 100),
+            Rect::new(110, 0, 100, 100),
+            Rect::new(220, 0, 100, 100),
+        ];
+        let mut drag = WsDrag {
+            source_selector: "2".into(),
+            window: WsWindow::default(),
+            address: "0xa".into(),
+            grab: (10.0, 10.0),
+            start: (160.0, 50.0),
+            pos: (50.0, 50.0),
+            size: (50, 50),
+            started: false,
+        };
+        assert_eq!(
+            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
+            None,
+            "not dragged past the threshold yet"
+        );
+        drag.started = true;
+        assert_eq!(
+            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
+            Some(0),
+            "the invoking monitor's tile is a target"
+        );
+        drag.pos = (160.0, 50.0);
+        assert_eq!(
+            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
+            None,
+            "the source tile is not highlighted"
+        );
+        drag.pos = (270.0, 50.0);
+        assert_eq!(
+            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
+            Some(2),
+            "a tile active on another monitor is a target"
+        );
+        drag.pos = (105.0, 50.0);
+        assert_eq!(
+            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
+            None,
+            "the gap is no target"
+        );
+    }
+
+    #[test]
+    fn the_ghost_follows_the_pointer_inside_the_screen() {
+        let size = (80, 60);
+        let grab = (20.0, 15.0);
+        let r = ghost_rect((200.0, 150.0), grab, size, 1000, 800);
+        assert_eq!(r, Rect::new(180, 135, 80, 60));
+        let moved = ghost_rect((250.0, 185.0), grab, size, 1000, 800);
+        assert_eq!((moved.x, moved.y), (r.x + 50, r.y + 35));
+        assert_eq!((moved.w, moved.h), size);
+        // Kept inside the output at the edges.
+        assert_eq!(
+            ghost_rect((5.0, 5.0), grab, size, 1000, 800),
+            Rect::new(0, 0, 80, 60)
+        );
+        assert_eq!(
+            ghost_rect((995.0, 795.0), grab, size, 1000, 800),
+            Rect::new(920, 740, 80, 60)
+        );
+    }
+
+    #[test]
+    fn drag_motion_outside_the_surface_cancels_like_a_leave() {
+        // The logical 640 x 360 nested output; a held button keeps sending
+        // motion at x up to 760 instead of a leave.
+        assert!(pointer_in_surface((0.0, 0.0), 640, 360));
+        assert!(pointer_in_surface((639.9, 359.9), 640, 360));
+        assert!(pointer_in_surface((320.0, 180.0), 640, 360));
+        assert!(!pointer_in_surface((640.0, 180.0), 640, 360), "right edge is out");
+        assert!(!pointer_in_surface((760.0, 180.0), 640, 360), "far past the edge");
+        assert!(!pointer_in_surface((100.0, 360.0), 640, 360), "bottom edge is out");
+        assert!(!pointer_in_surface((-0.1, 100.0), 640, 360), "left is out");
+        assert!(!pointer_in_surface((100.0, -1.0), 640, 360), "top is out");
+        assert!(!pointer_in_surface((320.0, 180.0), 0, 0), "no surface");
     }
 }

@@ -81,6 +81,26 @@ impl PendingWorkspace {
     }
 }
 
+/// A window move from dropping its overview card on a workspace tile: one
+/// dispatch moves the window by address; when the drop is on the invoking
+/// monitor's own workspace tile the window is focused there after the move.
+/// The dispatch waits for a roundtrip after the frame (and, for a focusing
+/// drop, after the overview releases the keyboard by closing).
+pub struct PendingWindowDrop {
+    pub address: String,
+    pub selector: String,
+    pub focus: bool,
+}
+
+impl PendingWindowDrop {
+    pub fn dispatch(&self) {
+        compositor::move_window_to_workspace(&self.address, &self.selector);
+        if self.focus {
+            compositor::focus_window(&self.address);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToastView {
     pub id: u32,
@@ -148,6 +168,10 @@ pub struct AppState {
     pub pending_focus: Option<String>,
     /// A workspace dispatch waiting for the overview's keyboard release.
     pub pending_workspace: Option<PendingWorkspace>,
+    /// A window dropped from the overview, waiting for its roundtrip.
+    pub pending_window_drop: Option<PendingWindowDrop>,
+    /// A window card being dragged in the overview.
+    pub ws_drag: Option<crate::panels::workspaces::WsDrag>,
     pub wall: wallpaper::WallSettings,
     pub wall_loader: Option<crate::services::wallpaper::Loader>,
     /// The fade painter: blends run there, the frame loop only commits.
@@ -239,6 +263,8 @@ impl AppState {
             file_search: crate::file_search::FileSearch::new(),
             pending_focus: None,
             pending_workspace: None,
+            pending_window_drop: None,
+            ws_drag: None,
             wall: wallpaper::WallSettings::load(),
             wall_loader: crate::services::wallpaper::Loader::spawn(),
             wall_blend: crate::services::wallpaper::Blender::spawn(),
@@ -620,6 +646,7 @@ impl AppState {
         let was_open = self.model.panel == Some(Panel::Workspaces);
         if !was_open {
             crate::services::capture::start();
+            self.ws_drag = None;
             self.ws_tile.clear();
             self.ws_capture_rev = crate::services::capture::revision();
             self.model.ws_monitor = name.clone();
@@ -766,6 +793,7 @@ impl AppState {
         }
         self.model.ws_tiles.clear();
         self.model.ws_sel = 0;
+        self.ws_drag = None;
     }
 
     /// Move the overview's selection across the tile grid and redraw.
@@ -786,6 +814,105 @@ impl AppState {
         if sel != self.model.ws_sel {
             self.model.ws_sel = sel;
             self.dirty_overlay();
+        }
+    }
+
+    /// Cancel an in-progress card drag (Escape, closing the overview, the
+    /// pointer leaving the surface) and repaint the ghost/highlight away.
+    pub fn cancel_ws_drag(&mut self) {
+        if self.ws_drag.take().is_some() {
+            // The press that began the drag must not turn the next release
+            // into a click on the stale card target.
+            self.input.pressed = None;
+            self.dirty_overlay();
+        }
+    }
+
+    /// A drag motion: after the threshold the ghost follows the pointer and
+    /// the overlay repaints; below it nothing is drawn yet. Motion past the
+    /// overlay's bounds cancels the drag like a pointer leave (a held button
+    /// keeps pointer focus on the surface, so no leave arrives).
+    pub fn ws_drag_motion(&mut self, x: f32, y: f32) {
+        if self.ws_drag.is_none() {
+            return;
+        }
+        let Some((sw, sh)) = self
+            .outs
+            .get(self.model.panel_out)
+            .map(|o| (o.screen_w.max(1), o.screen_h.max(1)))
+        else {
+            self.cancel_ws_drag();
+            return;
+        };
+        if !crate::panels::workspaces::pointer_in_surface((x, y), sw, sh) {
+            self.cancel_ws_drag();
+            return;
+        }
+        let Some(d) = self.ws_drag.as_mut() else {
+            return;
+        };
+        d.pos = (x, y);
+        if !d.started && crate::panels::workspaces::drag_started(d.start, d.pos) {
+            d.started = true;
+        }
+        if d.started {
+            self.dirty_overlay();
+        }
+    }
+
+    /// A release ending a drag candidate. Returns `true` when the threshold
+    /// was crossed (the release is a drop); `false` leaves an unmoved press
+    /// to the ordinary click path.
+    pub fn ws_drag_release(&mut self) -> bool {
+        let Some(drag) = self.ws_drag.take() else {
+            return false;
+        };
+        if !drag.started {
+            return false;
+        }
+        self.dirty_overlay();
+        self.finish_ws_drop(&drag);
+        true
+    }
+
+    /// Run the move decision for a dropped card from the live compositor
+    /// state. Dropping back on the source tile or outside the tiles does
+    /// nothing; a move to the invoking monitor's active workspace closes the
+    /// overview so the window can be focused there after the move.
+    fn finish_ws_drop(&mut self, drag: &crate::panels::workspaces::WsDrag) {
+        self.sync_comp();
+        let out_idx = self.model.panel_out;
+        let Some((sw, sh)) = self
+            .outs
+            .get(out_idx)
+            .map(|o| (o.screen_w.max(1), o.screen_h.max(1)))
+        else {
+            return;
+        };
+        let tiles = &self.model.ws_tiles;
+        let aspect =
+            crate::panels::workspaces::monitor_aspect(&self.model.comp, &self.model.ws_monitor);
+        let layout = crate::panels::workspaces::overview_layout(sw, sh, tiles.len(), aspect);
+        let ti = crate::panels::workspaces::drop_target(&layout.tiles, drag.pos.0, drag.pos.1);
+        let target = ti.and_then(|i| tiles.get(i));
+        let decision = crate::panels::workspaces::decide_drop(
+            &drag.source_selector,
+            target.map(|t| t.selector.as_str()),
+            target.and_then(|t| t.on.as_deref()),
+            &self.model.ws_monitor,
+        );
+        match decision {
+            crate::panels::workspaces::DropDecision::Noop => {}
+            crate::panels::workspaces::DropDecision::Move { selector, focus } => {
+                self.pending_window_drop = Some(PendingWindowDrop {
+                    address: drag.address.clone(),
+                    selector,
+                    focus,
+                });
+                if focus {
+                    self.close_panel();
+                }
+            }
         }
     }
 
@@ -1818,6 +1945,7 @@ impl AppState {
         if self.model.panel.is_none() {
             return;
         }
+        self.ws_drag = None;
         // A close during the fill's sequence cancels it: the picker goes now
         // and the committed wallpaper lands when it lands (no grow, no bar
         // reveal) — the same instant close any other path gets.
@@ -1881,6 +2009,7 @@ impl AppState {
     /// wallpaper and must not be faded out over the old one.
     pub(crate) fn close_panel_now(&mut self) {
         let was_workspaces = self.model.panel == Some(Panel::Workspaces);
+        self.ws_drag = None;
         self.model.panel = None;
         self.panel_closing = false;
         if was_workspaces {
