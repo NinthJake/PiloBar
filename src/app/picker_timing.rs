@@ -201,3 +201,123 @@ fn picker_frame_times() {
         );
     }
 }
+
+fn real(path: &Path, w: u32, h: u32) -> IconPx {
+    use crate::services::wallpaper as walls;
+    let data = std::fs::read(path).expect("read wallpaper");
+    let img = walls::decode(&data).expect("decode wallpaper");
+    IconPx {
+        w,
+        h,
+        px: Arc::new(walls::cover_scale(&img.rgba, img.w, img.h, w, h)),
+    }
+}
+
+/// A rough stand-in for the prepared background: shrink, average, darken.
+fn soft_background(path: &Path, w: u32, h: u32) -> IconPx {
+    let tiny = real(path, w / 4, h / 4);
+    let (tw, th) = (tiny.w as i64, tiny.h as i64);
+    let px = (0..h as i64)
+        .flat_map(|y| (0..w as i64).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let mut sum = [0u32; 3];
+            for dy in -6..=6 {
+                for dx in -6..=6 {
+                    let at = (y / 4 + dy).clamp(0, th - 1) * tw + (x / 4 + dx).clamp(0, tw - 1);
+                    let p = tiny.px[at as usize];
+                    for (c, s) in sum.iter_mut().enumerate() {
+                        *s += (p >> (c * 8)) & 0xff;
+                    }
+                }
+            }
+            sum.iter()
+                .enumerate()
+                .fold(0xff00_0000, |p, (c, s)| p | ((s * 115 / 255 / 169) << (c * 8)))
+        })
+        .collect();
+    IconPx {
+        w,
+        h,
+        px: Arc::new(px),
+    }
+}
+
+/// Offscreen stills of the picker over the user's wallpapers, into
+/// `$PILO_PICKER_STILLS`.
+#[test]
+#[ignore = "writes stills; needs the wallpaper folder"]
+fn picker_stills() {
+    let out = PathBuf::from(std::env::var_os("PILO_PICKER_STILLS").expect("PILO_PICKER_STILLS"));
+    std::fs::create_dir_all(&out).unwrap();
+    let root = PathBuf::from(std::env::var_os("HOME").unwrap()).join("Pictures/Wallpapers");
+    let list = crate::services::wallpaper::list(&root);
+    let fonts = fonts();
+    for (file, sw, sh, count, sel, controls) in [
+        ("rest.png", 2560, 1440, list.len(), 90, 0.0),
+        ("controls.png", 2560, 1440, list.len(), 12, 1.0),
+        ("mid.png", 2560, 1440, list.len(), 40, 0.0),
+        ("720.png", 1280, 720, list.len(), 90, 1.0),
+        ("360.png", 640, 360, list.len(), 90, 1.0),
+        ("wide.png", 3440, 1440, list.len(), 5, 0.0),
+        ("two.png", 1280, 720, 2, 0, 0.0),
+        ("none.png", 1280, 720, 0, 0, 0.0),
+    ] {
+        let paths = &list[..count];
+        let g = layout(sw, sh);
+        let card = (g.card_w as u32, g.card_h as u32);
+        let cache = std::cell::RefCell::new(std::collections::HashMap::new());
+        let picture = |i: usize| {
+            let sharp = cache
+                .borrow_mut()
+                .entry(i)
+                .or_insert_with(|| real(&paths[i], card.0, card.1))
+                .clone();
+            Picture {
+                soft: None,
+                sharp: Some(sharp),
+                sharp_t: 1.0,
+            }
+        };
+        let backdrop = (count > 0).then(|| {
+            let px = soft_background(&paths[sel], sw / 8, sh / 8);
+            Backdrop {
+                from: px.clone(),
+                to: px,
+                t: 1.0,
+                opacity: 1.0,
+            }
+        });
+        let built = scene(&View {
+            fonts: &fonts,
+            sw,
+            sh,
+            paths,
+            root: &root,
+            sel,
+            scroll: sel as f32 + if file == "mid.png" { 0.5 } else { 0.0 },
+            raw: 1.0,
+            picture: &picture,
+            backdrop,
+            controls: Controls {
+                t: controls,
+                auto: true,
+                minutes: 5,
+                ..Controls::default()
+            },
+            applying: None,
+        });
+        let mut px = vec![0xff00_0000u32; (sw * sh) as usize];
+        CpuRenderer::new(&fonts).render(&built.items, &mut Buf::new(&mut px, sw, sh, sw));
+        let rgb: Vec<u8> = px
+            .iter()
+            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+            .collect();
+        let file = std::fs::File::create(out.join(file)).expect("create png");
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), sw, sh);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()
+            .and_then(|mut w| w.write_image_data(&rgb))
+            .expect("write png");
+    }
+}

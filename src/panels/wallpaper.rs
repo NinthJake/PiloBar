@@ -37,6 +37,8 @@ const CARD_H: f32 = 0.56;
 const CARD_W: f32 = 0.52;
 /// The slant's horizontal run per pixel of height.
 const SLANT: f32 = 0.07;
+/// The controls' tray.
+const CONTROLS_H: u32 = 48;
 
 /// The picker's places on an output of `sw` x `sh` logical pixels.
 #[derive(Clone, Copy, Debug)]
@@ -62,15 +64,17 @@ pub fn layout(sw: u32, sh: u32) -> Geometry {
     let (sw, sh) = (sw.max(320), sh.max(240));
     let (w, h) = (sw as f32, sh as f32);
     let aspect = (w / h).clamp(ASPECT.0, ASPECT.1);
-    let card_h = (h * CARD_H).min(w * CARD_W / aspect).round();
+    let caption_h = if sh < 500 { 48 } else { 64 };
+    let under = (h * 0.012).round().max(8.0) as u32;
+    // Room below the name for the controls, on a small screen too.
+    let fits = h - (caption_h + under + 2 * (under + CONTROLS_H + 4)) as f32;
+    let card_h = (h * CARD_H).min(w * CARD_W / aspect).min(fits).round();
     let card_w = (card_h * aspect).round();
     let gap = (w * 0.007).round().max(3.0);
     let margin = (w * 0.012).round();
     let skew = card_h * SLANT;
     let slice_w =
         ((w / 2.0 - margin - skew / 2.0 - card_w / 2.0) / SLICES - gap).floor().max(8.0);
-    let caption_h = if sh < 500 { 48 } else { 64 };
-    let under = (h * 0.012).round().max(8.0) as u32;
     // The stage and the name are balanced on the screen; the controls, which
     // come and go, use the room below.
     let group = card_h as u32 + under + caption_h;
@@ -952,7 +956,7 @@ mod tests {
             }
             assert!(g.slice_w >= 30.0, "{sw}x{sh}: a slice of {}", g.slice_w);
             assert!(g.caption_y + g.caption_h < sh);
-            assert!(g.controls_y + 40 <= sh, "{sw}x{sh}: no room for controls");
+            assert!(g.controls_y + CONTROLS_H + 4 <= sh, "{sw}x{sh}: no room for controls");
             // Stage and name, balanced.
             let above = g.cy - g.card_h / 2.0;
             let below = (sh - g.caption_y - g.caption_h) as f32;
