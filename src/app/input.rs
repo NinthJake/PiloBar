@@ -412,6 +412,9 @@ impl AppState {
                 self.schedule_hide();
             }
             Kind::Overlay => {
+                if idx == self.model.panel_out {
+                    self.gallery.left();
+                }
                 // Moving from the panel to the bar is normal; only schedule
                 // hiding when the pointer is really gone.
                 self.schedule_hide();

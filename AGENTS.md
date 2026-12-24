@@ -277,7 +277,14 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   within 5 of the selection a soft copy (a fifth of the card) and a sharp one
   (the card's size, fading in over the soft), and backgrounds next to the
   selection, all from `services::wallpaper::Pictures`, whose fd the main loop
-  polls. It is made on open and dropped on close.
+  polls. It is made on open and dropped on close. Once everything near is there
+  and the camera rests, it asks for the rest of the folder's soft copies,
+  `SWEEP` at a time, nearest first, and keeps none: they land in the disk cache,
+  so a later long scroll shows no blank card. Scrolling replaces that queue.
+  The soft and sharp copies of a see-through slice share its opacity
+  (`panels::wallpaper::crossfade`), entrance alpha included, so the fade
+  between them does not change its brightness. The controls only react to
+  motion over the picker's own overlay.
   `panels::wallpaper::layout` sizes everything from the output's **logical**
   size, and on a small one the card gives up height so the controls still fit
   under the name (640x360).

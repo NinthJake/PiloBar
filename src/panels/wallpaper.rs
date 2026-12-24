@@ -513,18 +513,43 @@ fn edge_look(accent: f32, unit: f32) -> (f32, Rgba) {
     (t, theme::mix(thin, tk.primary, accent))
 }
 
-fn card(items: &mut Vec<Item>, g: &Geometry, s: &Slot, d: f32, picture: Picture) {
+/// The opacities of a soft copy under its sharp one at `t` of the fade, for a
+/// card of opacity `op`: together they cover exactly `op` of the background,
+/// so a see-through slice keeps its brightness while one becomes the other.
+fn crossfade(op: f32, t: f32) -> (f32, f32) {
+    let sharp = op * t;
+    (op * (1.0 - t) / (1.0 - sharp).max(1e-6), sharp)
+}
+
+/// `alpha` is the card's entrance, taken into the pictures' opacity here: a
+/// fade laid over both layers afterwards would break [`crossfade`]'s sum.
+fn card(
+    items: &mut Vec<Item>,
+    g: &Geometry,
+    s: &Slot,
+    d: f32,
+    picture: Picture,
+    alpha: f32,
+) {
     let rect = g.card_box(s);
     if rect.w == 0 {
         return;
     }
     let unit = g.unit();
+    let from = items.len();
     items.push(shadow(rect, s.skew, unit, 0.34 + 0.2 * s.accent));
+    scene::fade_items(&mut items[from..], alpha);
     let pan = pan_at(d);
     let sharp_done = picture.sharp.is_some() && picture.sharp_t >= 1.0;
+    let op = s.opacity * alpha;
+    let t = picture.sharp_t.clamp(0.0, 1.0);
+    let (soft_op, sharp_op) = match (&picture.soft, &picture.sharp) {
+        (Some(_), Some(_)) => crossfade(op, t),
+        _ => (op, op * t),
+    };
     match (&picture.soft, &picture.sharp) {
         (Some(soft), _) if !sharp_done => {
-            items.push(image(soft.clone(), rect, pan, s.skew, s.opacity));
+            items.push(image(soft.clone(), rect, pan, s.skew, soft_op));
         }
         (None, None) => {
             // Nothing decoded yet: the card's own shape in a tonal fill.
@@ -538,15 +563,18 @@ fn card(items: &mut Vec<Item>, g: &Geometry, s: &Slot, d: f32, picture: Picture)
                 ],
                 theme::t().surface_container_high,
             ));
+            let last = items.len() - 1;
+            scene::fade_items(&mut items[last..], alpha);
         }
         _ => {}
     }
     if let Some(sharp) = picture.sharp {
-        let t = picture.sharp_t.clamp(0.0, 1.0);
-        items.push(image(sharp, rect, pan, s.skew, s.opacity * t));
+        items.push(image(sharp, rect, pan, s.skew, sharp_op));
     }
     let (t, color) = edge_look(s.accent, unit);
+    let from = items.len();
     edge(items, rect, s.skew, t, color);
+    scene::fade_items(&mut items[from..], alpha);
 }
 
 // ---------------------------------------------------------------- view --
@@ -682,7 +710,7 @@ pub fn scene(v: &View) -> PanelScene {
             continue;
         }
         let from = cards.len();
-        card(&mut cards, &g, &s, d, (v.picture)(i));
+        card(&mut cards, &g, &s, d, (v.picture)(i), entrance.alpha);
         if cards.len() == from {
             continue;
         }
@@ -694,7 +722,6 @@ pub fn scene(v: &View) -> PanelScene {
             let own = &mut cards[from..];
             scene::scale_items_about(own, entrance.sc, ox, oy);
             scene::scale_items_about(own, entrance.local, cx, cy);
-            scene::fade_items(own, entrance.alpha);
             rect = scale_rect_about(scale_rect_about(rect, entrance.sc, ox, oy), entrance.local, cx, cy);
             skew *= entrance.scale();
         }
@@ -935,6 +962,44 @@ mod tests {
     fn span(g: &Geometry, d: f32) -> (f32, f32) {
         let s = g.slot(d);
         (s.cx - s.w / 2.0, s.cx + s.w / 2.0)
+    }
+
+    #[test]
+    fn a_slice_keeps_its_brightness_while_the_sharp_copy_fades_in() {
+        let g = layout(2560, 1440);
+        let px = IconPx {
+            w: 4,
+            h: 4,
+            px: Arc::new(vec![0xffc8_c8c8; 16]),
+        };
+        for d in [0.0, 1.0, 2.0, 3.0] {
+            for alpha in [1.0, 0.4] {
+                let s = g.slot(d);
+                for t in [0.0, 0.5, 0.99, 1.0] {
+                    let picture = Picture {
+                        soft: Some(px.clone()),
+                        sharp: Some(px.clone()),
+                        sharp_t: t,
+                    };
+                    let mut items = Vec::new();
+                    card(&mut items, &g, &s, d, picture, alpha);
+                    // What the pictures together leave of the background.
+                    let through: f32 = items
+                        .iter()
+                        .filter_map(|i| match i {
+                            Item::Image { opacity, .. } => Some(1.0 - opacity),
+                            _ => None,
+                        })
+                        .product();
+                    assert!(
+                        (1.0 - through - s.opacity * alpha).abs() < 1e-4,
+                        "d={d} alpha={alpha} t={t}: {} for {}",
+                        1.0 - through,
+                        s.opacity * alpha
+                    );
+                }
+            }
+        }
     }
 
     #[test]

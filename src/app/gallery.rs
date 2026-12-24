@@ -17,6 +17,8 @@ use super::{AppState, Change};
 
 /// Pictures kept (and asked for) either side of the selection.
 const KEEP: isize = 5;
+/// Far pictures asked for at once when everything near is there.
+const SWEEP: usize = 4;
 /// The sharp copy fading in over the soft one.
 const SHARP_S: f32 = 0.16;
 /// The background turning into the next selection's.
@@ -62,6 +64,11 @@ pub struct Gallery {
     pointer: Option<(f32, f32)>,
     /// What was last asked for, so a step that changes nothing asks nothing.
     asked: Vec<(PathBuf, bool, bool, bool)>,
+    /// The pictures kept in memory, as of the last request.
+    keep: HashSet<PathBuf>,
+    /// Pictures whose soft copy has been made since opening, so it is in the
+    /// disk cache and scrolling there later shows it at once.
+    swept: HashSet<PathBuf>,
 }
 
 impl Default for Gallery {
@@ -76,6 +83,8 @@ impl Default for Gallery {
             controls_until: None,
             pointer: None,
             asked: Vec::new(),
+            keep: HashSet::new(),
+            swept: HashSet::new(),
         }
     }
 }
@@ -182,6 +191,11 @@ impl Gallery {
         true
     }
 
+    /// The pointer left the picker: it is on nothing until it moves again.
+    pub fn left(&mut self) {
+        self.pointer = None;
+    }
+
     fn pointer_on_controls(&self, g: &Geometry) -> bool {
         self.pointer.is_some_and(|(x, y)| {
             (x - g.cx).abs() <= 260.0
@@ -250,8 +264,10 @@ impl Gallery {
     }
 
     /// Keep and ask for the pictures around `base` (and `seen`, where the
-    /// camera is now), nearest first.
-    fn request(&mut self, paths: &[PathBuf], base: isize, seen: isize, sel: usize) {
+    /// camera is now), nearest first. Once those are all there and `rest`,
+    /// the rest of the folder's soft copies are made for the disk cache,
+    /// nearest first, and not kept.
+    fn request(&mut self, paths: &[PathBuf], base: isize, seen: isize, sel: usize, rest: bool) {
         let n = paths.len() as isize;
         if n == 0 || self.pictures.is_none() {
             return;
@@ -263,6 +279,7 @@ impl Gallery {
             .collect();
         let keep: HashSet<&PathBuf> = near.iter().map(|&k| at(k)).collect();
         self.entries.retain(|p, _| keep.contains(p));
+        self.keep = keep.into_iter().cloned().collect();
         let mut listed = HashSet::new();
         let mut list = Vec::new();
         for &k in &near {
@@ -282,6 +299,18 @@ impl Gallery {
                 list.push((p.clone(), soft, sharp, backdrop));
             }
         }
+        if list.is_empty() && rest {
+            list = (KEEP..=n / 2 + 1)
+                .flat_map(|j| [base + j, base - j])
+                .map(at)
+                .filter(|p| !self.keep.contains(*p) && !self.swept.contains(*p))
+                .fold(Vec::new(), |mut far: Vec<(PathBuf, bool, bool, bool)>, p| {
+                    if far.len() < SWEEP && far.iter().all(|f| &f.0 != p) {
+                        far.push((p.clone(), true, false, false));
+                    }
+                    far
+                });
+        }
         if list == self.asked {
             return;
         }
@@ -300,15 +329,20 @@ impl Gallery {
         }
     }
 
-    /// Take what the worker made; true when anything landed.
+    /// Take what the worker made; true when a picture that is kept landed.
     fn take(&mut self) -> bool {
         let Some(pictures) = self.pictures.as_ref() else {
             return false;
         };
-        let ready = pictures.take();
-        let any = !ready.is_empty();
-        for r in ready {
-            self.put(r);
+        let mut any = false;
+        for r in pictures.take() {
+            if r.kind == Kind::Soft {
+                self.swept.insert(r.path.clone());
+            }
+            if self.keep.contains(&r.path) {
+                self.put(r);
+                any = true;
+            }
         }
         any
     }
@@ -367,8 +401,9 @@ impl AppState {
     pub(super) fn gallery_request(&mut self) {
         let base = self.wall_scroll.target().round() as isize;
         let seen = self.wall_scroll.value().round() as isize;
+        let rest = !self.wall_scroll.is_active() && self.picker_fill.is_none();
         self.gallery
-            .request(&self.model.wallpapers, base, seen, self.model.wall_sel);
+            .request(&self.model.wallpapers, base, seen, self.model.wall_sel, rest);
     }
 
     pub fn gallery_fd(&self) -> Option<RawFd> {
@@ -376,11 +411,12 @@ impl AppState {
     }
 
     pub fn on_gallery_readable(&mut self) {
-        if self.gallery.take() {
+        let landed = self.gallery.take();
+        if landed {
             self.gallery_follow();
-            self.gallery_request();
             self.gallery_mark();
         }
+        self.gallery_request();
     }
 
     fn gallery_follow(&mut self) -> bool {
@@ -416,7 +452,10 @@ impl AppState {
 
     /// The pointer moved over the picker.
     pub(super) fn gallery_pointer(&mut self, pos: (f32, f32)) {
+        // Only over the picker itself: another surface's motion (a bar on a
+        // second monitor) is in that surface's coordinates.
         if self.model.panel == Some(Panel::Wallpaper)
+            && self.input.active == Some((self.model.panel_out, super::Kind::Overlay))
             && self.picker_fill.is_none()
             && self.gallery.moved(pos, Instant::now())
         {
