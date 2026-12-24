@@ -140,6 +140,9 @@ pub struct AppState {
     pub worker: Worker,
     pub comp_backend: Option<compositor::Backend>,
     pub comp_state: Arc<Mutex<CompState>>,
+    /// The overview's live output capture; it holds buffers only while the
+    /// workspace panel is open.
+    pub cap: services::capture::Capture,
 
     pub start: Instant,
     pub hidden: bool,
@@ -244,6 +247,7 @@ impl AppState {
             worker,
             comp_backend: backend,
             comp_state: comp_arc,
+            cap: services::capture::Capture::default(),
             start: Instant::now(),
             hidden: false,
             hide_at: None,
@@ -1301,6 +1305,11 @@ impl AppState {
         if let Some(at) = self.wall_next_at {
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
+        // A capture request waits for its turn, never longer than the poll.
+        if let Some(d) = self.cap.until_due() {
+            let at = now + d;
+            soon = Some(soon.map_or(at, |s| s.min(at)));
+        }
         for o in &self.outs {
             if let Some(at) = o.wall_state.drop_at {
                 soon = Some(soon.map_or(at, |s| s.min(at)));
@@ -1327,6 +1336,21 @@ impl AppState {
 
     /// Advance animations. `dt` is 0 on the first frame after an idle wake.
     pub fn step(&mut self, dt: f32) {
+        // The overview captures while it is the panel, close fade included,
+        // and lets go of every buffer the moment it is not (any way it ended:
+        // a close, another panel, its output unplugging).
+        let overview = self.model.panel == Some(Panel::Workspaces);
+        if overview != services::capture::is_on() {
+            if overview {
+                services::capture::start();
+            } else {
+                services::capture::stop();
+            }
+        }
+        if let (Some(shm), Some(qh)) = (self.shm.as_ref(), self.qh.as_ref()) {
+            self.cap
+                .sync(&self.outs, &self.comp_state, Some(shm), qh);
+        }
         let scale = config::motion_scale();
         self.step_feedback(dt, scale);
         let bar_moving = self.slide.is_active() || self.flare.is_active();
