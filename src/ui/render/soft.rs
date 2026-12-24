@@ -54,30 +54,27 @@ pub fn backdrop(
     // Each weight four times over, one per channel.
     let weights: Vec<[u16; 4]> = cols.iter().map(|c| [c.2; 4]).collect();
     let t = t.min(256);
-    // One source row, mixed and in 8.8 fixed point, channel by channel.
+    // The source rows these output rows come from, the two pictures mixed
+    // once, in 8.8 fixed point. Then each output row is one short lerp.
+    let first = tap(y0 - rect.y, rect.h, sh).0 as usize;
+    let end = tap(y1 - 1 - rect.y, rect.h, sh).1 as usize + 1;
+    let at = first * sw as usize..end * sw as usize;
+    let mixed: Vec<[u16; 4]> = from[at.clone()]
+        .iter()
+        .zip(&to[at])
+        .map(|(&f, &g)| {
+            std::array::from_fn(|c| {
+                let ch = |p: u32| (p >> (8 * c)) & 0xff;
+                (ch(f) * (256 - t) + ch(g) * t) as u16
+            })
+        })
+        .collect();
     let mut line = vec![[0u16; 4]; sw as usize];
     let mut row = vec![0u32; len];
-    let mut last = None;
     for y in y0..y1 {
         let (a, b, wy) = tap(y - rect.y, rect.h, sh);
-        if last != Some((a, wy)) {
-            last = Some((a, wy));
-            let (a, b, wy) = (
-                a as usize * sw as usize,
-                b as usize * sw as usize,
-                wy as u32,
-            );
-            for (x, px) in line.iter_mut().enumerate() {
-                let (fa, fb, ta, tb) = (from[a + x], from[b + x], to[a + x], to[b + x]);
-                for (c, v) in px.iter_mut().enumerate() {
-                    let sh = 8 * c as u32;
-                    let ch = |p: u32| (p >> sh) & 0xff;
-                    let f = ch(fa) * (256 - wy) + ch(fb) * wy;
-                    let g = ch(ta) * (256 - wy) + ch(tb) * wy;
-                    *v = ((f * (256 - t) + g * t) >> 8) as u16;
-                }
-            }
-        }
+        let source = |r: u32| &mixed[(r as usize - first) * sw as usize..][..sw as usize];
+        lerp_rows(&mut line, source(a), source(b), wy);
         stretch(
             &mut row,
             &line,
@@ -95,6 +92,42 @@ pub fn backdrop(
                 *d = mix(*d, *s, keep);
             }
         }
+    }
+}
+
+/// The vertical half: `a` towards `b` by `w` (1..=255, out of 256).
+fn lerp_rows(out: &mut [[u16; 4]], a: &[[u16; 4]], b: &[[u16; 4]], w: u16) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        use std::arch::x86_64::*;
+        // Four source pixels a turn; each product keeps its high half, which
+        // is the product over 256 as the weights are scaled by 256.
+        #[target_feature(enable = "avx2")]
+        unsafe fn run(out: &mut [[u16; 4]], a: &[[u16; 4]], b: &[[u16; 4]], w: u16) -> usize {
+            let wa = _mm256_set1_epi16(((256 - w) << 8) as i16);
+            let wb = _mm256_set1_epi16((w << 8) as i16);
+            let n = out.len().min(a.len()).min(b.len()) / 4 * 4;
+            for i in (0..n).step_by(4) {
+                let va = _mm256_loadu_si256(a.as_ptr().add(i).cast());
+                let vb = _mm256_loadu_si256(b.as_ptr().add(i).cast());
+                let v = _mm256_add_epi16(_mm256_mulhi_epu16(va, wa), _mm256_mulhi_epu16(vb, wb));
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), v);
+            }
+            n
+        }
+        // SAFETY: the feature was just seen.
+        let done = unsafe { run(out, a, b, w) };
+        return lerp_rows_scalar(&mut out[done..], &a[done..], &b[done..], w);
+    }
+    lerp_rows_scalar(out, a, b, w);
+}
+
+/// Each half rounded down on its own, as the SIMD one does.
+fn lerp_rows_scalar(out: &mut [[u16; 4]], a: &[[u16; 4]], b: &[[u16; 4]], w: u16) {
+    for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+        *o = std::array::from_fn(|c| {
+            ((a[c] as u32 * (256 - w as u32)) >> 8) as u16 + ((b[c] as u32 * w as u32) >> 8) as u16
+        });
     }
 }
 

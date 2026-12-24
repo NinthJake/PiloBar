@@ -243,26 +243,50 @@ unsafe fn blit_cover_avx2(
     }
     let has_skew = skew.abs() > 1e-4;
     let cov_v = _mm_set1_epi16(eff as i16);
-    let x0p = taps.x0.as_ptr();
-    let x1p = taps.x1.as_ptr();
-    let wxp = taps.wx.as_ptr();
-    let src_ptr = src.as_ptr() as *const i32;
+    // A row's columns: the window leans, so they move along it.
+    let span = |y: u32| {
+        if !has_skew {
+            return (x_lo_base, x_hi_base);
+        }
+        let t = ((y - r.y) as f32 + 0.5) / r.h as f32;
+        let x0f = r.x as f32 + skew.max(0.0) * (1.0 - t);
+        (
+            x_lo_base.max(x0f as u32),
+            x_hi_base.min((x0f + window).ceil() as u32),
+        )
+    };
+    if y_lo >= y_hi {
+        return;
+    }
+    // Each source row is stretched along x once and kept for the output rows
+    // that share it, over every column any of them shows.
+    let (first, last) = (span(y_lo), span(y_hi - 1));
+    let from = first.0.min(last.0);
+    let to = first.1.max(last.1).max(from);
+    let mut kept = [vec![0u32; r.w as usize], vec![0u32; r.w as usize]];
+    let mut which = [u32::MAX; 2];
     for y in y_lo..y_hi {
         let ry = (y - r.y) as usize;
         let (sy0, sy1, wy) = *taps.rows.get_unchecked(ry);
-        let row0 = src_ptr.add(sy0 as usize * sw as usize);
-        let row1 = src_ptr.add(sy1 as usize * sw as usize);
-        let mut x_lo = x_lo_base;
-        let mut x_hi = x_hi_base;
-        if has_skew {
-            let t = (ry as f32 + 0.5) / r.h as f32;
-            let x0f = r.x as f32 + skew.max(0.0) * (1.0 - t);
-            x_lo = x_lo.max(x0f as u32);
-            x_hi = x_hi.min((x0f + window).ceil() as u32);
-            if x_lo >= x_hi {
-                continue;
+        let (x_lo, x_hi) = span(y);
+        if x_lo >= x_hi {
+            continue;
+        }
+        for sy in [sy0, sy1] {
+            let slot = (sy & 1) as usize;
+            if which[slot] != sy {
+                which[slot] = sy;
+                let cols = (from - r.x) as usize..(to - r.x) as usize;
+                stretch_row(
+                    &mut kept[slot],
+                    &src[sy as usize * sw as usize..],
+                    taps,
+                    cols,
+                );
             }
         }
+        let row0 = kept[(sy0 & 1) as usize].as_ptr();
+        let row1 = kept[(sy1 & 1) as usize].as_ptr();
         let len = (x_hi - x_lo) as usize;
         let xi0 = (x_lo - r.x) as usize;
         let dst_row = dst
@@ -271,15 +295,8 @@ unsafe fn blit_cover_avx2(
         let wy_v = _mm256_set1_epi32(wy as i32);
         let mut i = 0usize;
         while i + 8 <= len {
-            let idx0 = _mm256_loadu_si256(x0p.add(xi0 + i) as *const __m256i);
-            let idx1 = _mm256_loadu_si256(x1p.add(xi0 + i) as *const __m256i);
-            let wv = _mm256_loadu_si256(wxp.add(xi0 + i) as *const __m256i);
-            let a = _mm256_i32gather_epi32(row0, idx0, 4);
-            let b = _mm256_i32gather_epi32(row0, idx1, 4);
-            let c = _mm256_i32gather_epi32(row1, idx0, 4);
-            let d = _mm256_i32gather_epi32(row1, idx1, 4);
-            let top = cover_lerp8(a, b, wv);
-            let bot = cover_lerp8(c, d, wv);
+            let top = _mm256_loadu_si256(row0.add(xi0 + i).cast());
+            let bot = _mm256_loadu_si256(row1.add(xi0 + i).cast());
             let px8 = cover_lerp8(top, bot, wy_v);
             let lo_src = _mm256_castsi256_si128(px8);
             let hi_src = _mm256_extracti128_si256(px8, 1);
@@ -313,25 +330,43 @@ unsafe fn blit_cover_avx2(
             i += 8;
         }
         while i < len {
-            let x0 = *x0p.add(xi0 + i) as usize;
-            let x1 = *x1p.add(xi0 + i) as usize;
-            let wx = *wxp.add(xi0 + i) as u32;
-            let top = lerp_px(
-                src[sy0 as usize * sw as usize + x0],
-                src[sy0 as usize * sw as usize + x1],
-                wx,
-            );
-            let bot = lerp_px(
-                src[sy1 as usize * sw as usize + x0],
-                src[sy1 as usize * sw as usize + x1],
-                wx,
-            );
-            let c = lerp_px(top, bot, wy);
+            let c = lerp_px(*row0.add(xi0 + i), *row1.add(xi0 + i), wy);
             let mut one = [*dst_row.add(i)];
             blend_cov_slice(&mut one, c, eff);
             *dst_row.add(i) = one[0];
             i += 1;
         }
+    }
+}
+
+/// The horizontal half of the cover blit for one source row: fills `out` over
+/// the destination columns `cols`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stretch_row(
+    out: &mut [u32],
+    row: &[u32],
+    taps: &CoverTaps,
+    cols: std::ops::Range<usize>,
+) {
+    use std::arch::x86_64::*;
+    let src = row.as_ptr() as *const i32;
+    let mut i = cols.start;
+    while i + 8 <= cols.end {
+        let idx0 = _mm256_loadu_si256(taps.x0.as_ptr().add(i).cast());
+        let idx1 = _mm256_loadu_si256(taps.x1.as_ptr().add(i).cast());
+        let wv = _mm256_loadu_si256(taps.wx.as_ptr().add(i).cast());
+        let a = _mm256_i32gather_epi32(src, idx0, 4);
+        let b = _mm256_i32gather_epi32(src, idx1, 4);
+        _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), cover_lerp8(a, b, wv));
+        i += 8;
+    }
+    for i in i..cols.end {
+        out[i] = lerp_px(
+            row[taps.x0[i] as usize],
+            row[taps.x1[i] as usize],
+            taps.wx[i] as u32,
+        );
     }
 }
 
