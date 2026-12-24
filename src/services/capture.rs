@@ -1016,8 +1016,7 @@ impl Capture {
     }
 }
 
-/// Write the changed rectangles into `out`'s frame slot (a new slot is
-/// filled whole, so its first frame is complete), bump its revision and the/// A rectangle clipped to a `w`×`h` frame: (`x0`, `x1`, `y0`, `y1`).
+/// A rectangle clipped to a `w`×`h` frame: (`x0`, `x1`, `y0`, `y1`).
 fn clip_rect([x, y, rw, rh]: [i32; 4], w: u32, h: u32) -> (usize, usize, usize, usize) {
     let (x, y) = (x.max(0) as u32, y.max(0) as u32);
     (
@@ -1059,8 +1058,9 @@ fn publish(
             (y, &px[a..a + (x1 - x0)])
         })
     };
-    let shown = s.frames[out].last().cloned();
-    let same_size = shown.as_ref().is_some_and(|f| f.w == w && f.h == h);
+    // The frame on display: `frames[out]`'s last, by index (a clone here
+    // would hold it and make the in-place write below impossible).
+    let has = s.frames[out].last().is_some_and(|f| f.w == w && f.h == h);
     // Whether a frame holds exactly the copy's pixels in a rectangle.
     let same_rows = |r: [i32; 4], f: &Frame| {
         let (x0, _, _, _) = clip_rect(r, w, h);
@@ -1076,74 +1076,76 @@ fn publish(
     // this the service feeds itself at rest (a new frame repaints the
     // overview, which makes the compositor draw, which answers the next
     // request for ever); with it an output at rest costs one copy.
-    if same_size && fill.iter().all(|r| same_rows(*r, shown.as_ref().unwrap())) {
+    if has && fill.iter().all(|r| same_rows(*r, &s.frames[out][s.frames[out].len() - 1])) {
         return false;
     }
     // A window whose pixels did not change keeps its tile: the compositor
     // reports the whole output as damaged on every frame, so the service
     // compares each cached window's pixels itself and filters only what moved.
     let was = std::mem::take(&mut s.previews[out]);
-    for (key, (cut, tile)) in was {
-        let same = match (cut, &shown) {
-            (Some((x0, y0, cw, ch)), Some(cur)) if cur.w == w && cur.h == h => {
-                same_rows([x0 as i32, y0 as i32, cw as i32, ch as i32], cur)
-            }
-            _ => false,
-        };
-        if same {
-            s.previews[out].insert(key, (cut, tile));
-        }
-    }
-    let fresh = Frame {
-        w,
-        h,
-        px: vec![0; w as usize * h as usize],
-    };
-    let mut frame = match &shown {
-        // The frame on display, written in place when nobody else holds it.
-        Some(cur) if same_size && Arc::strong_count(cur) == 1 => {
-            let slots = &mut s.frames[out];
-            let i = slots.iter().position(|f| Arc::ptr_eq(f, cur)).unwrap();
-            slots.swap_remove(i);
-            match Arc::try_unwrap(cur.clone()) {
-                Ok(f) => f,
-                Err(_) => unreachable!("a frame nobody else holds"),
-            }
-        }
-        // Held: a whole copy of it (an unused slot of the same size, or a
-        // new one), never an older frame with the damage written over.
-        Some(cur) if same_size => {
-            let slots = &mut s.frames[out];
-            let slot = slots
-                .iter()
-                .position(|f| Arc::strong_count(f) == 1 && !Arc::ptr_eq(f, cur))
-                .map(|i| slots.swap_remove(i));
-            let mut f = match slot {
-                Some(f) => match Arc::try_unwrap(f) {
-                    Ok(f) => f,
-                    Err(_) => unreachable!("a slot nobody else holds"),
-                },
-                None => fresh,
+    if has {
+        let cur = &s.frames[out][s.frames[out].len() - 1];
+        for (key, (cut, tile)) in was {
+            let keep = match cut {
+                Some((x0, y0, cw, ch)) => same_rows([x0 as i32, y0 as i32, cw as i32, ch as i32], cur),
+                None => true,
             };
-            f.w = w;
-            f.h = h;
-            f.px.clear();
-            f.px.extend_from_slice(&cur.px);
-            f
-        }
-        _ => fresh,
-    };
-    let whole_fill = [all];
-    for r in if same_size { fill } else { &whole_fill[..] } {
-        let (x0, x1, _, _) = clip_rect(*r, w, h);
-        for (y, src) in rows(*r) {
-            let a = y * w as usize + x0;
-            for (d, p) in frame.px[a..a + (x1 - x0)].iter_mut().zip(src) {
-                *d = *p | ALPHA;
+            if keep {
+                s.previews[out].insert(key, (cut, tile));
             }
         }
     }
-    s.frames[out].push(Arc::new(frame));
+    let whole_fill = [all];
+    let write = |frame: &mut Frame| {
+        for r in if has { fill } else { &whole_fill[..] } {
+            let (x0, x1, _, _) = clip_rect(*r, w, h);
+            for (y, src) in rows(*r) {
+                let a = y * w as usize + x0;
+                for (d, p) in frame.px[a..a + (x1 - x0)].iter_mut().zip(src) {
+                    *d = *p | ALPHA;
+                }
+            }
+        }
+    };
+    // Nothing is allocated while nobody holds the frame on display: its
+    // buffer is written in place. A view that still holds it gets the copy:
+    // a spare slot's buffer (resized to fit) or a new one, filled from the
+    // displayed frame and then written over, never an older frame.
+    let slots = &mut s.frames[out];
+    let last = slots.len().wrapping_sub(1);
+    if !has {
+        let mut frame = Frame {
+            w,
+            h,
+            px: vec![0; w as usize * h as usize],
+        };
+        write(&mut frame);
+        slots.push(Arc::new(frame));
+    } else if let Some(frame) = slots.get_mut(last).and_then(Arc::get_mut) {
+        write(frame);
+    } else {
+        let spare = (0..last)
+            .rev()
+            .find(|&j| Arc::strong_count(&slots[j]) == 1)
+            .map(|j| slots.swap_remove(j));
+        let mut frame = match spare {
+            Some(f) => Arc::try_unwrap(f).ok().expect("a slot nobody else holds"),
+            None => Frame {
+                w,
+                h,
+                px: Vec::new(),
+            },
+        };
+        frame.w = w;
+        frame.h = h;
+        frame.px.clear();
+        // (the last slot is still the one on display: only a spare went)
+        frame.px.extend_from_slice(&slots[slots.len() - 1].px);
+        write(&mut frame);
+        let shown = slots.pop().expect("the frame on display");
+        slots.push(shown); // now the spare
+        slots.push(Arc::new(frame));
+    }
     s.rev[out] += 1;
     s.cache_rev[out] = s.rev[out];
     REVISION.fetch_add(1, Ordering::Relaxed);
@@ -1208,6 +1210,8 @@ mod tests {
         let (w, h) = (8u32, 4u32);
         let px = vec![0x0010_2030u32; (w * h) as usize];
         let whole = &[[0, 0, w as i32, h as i32]];
+        let one: &[[i32; 4]] = &[[0, 0, 1, 1]];
+        let two: &[[i32; 4]] = &[[0, 0, 2, 1]];
         // No frame yet: the first copy is published.
         with_state(w, h, |s| {
             assert!(publish(s, 0, w, h, &px, w, whole, true));
@@ -1216,26 +1220,41 @@ mod tests {
             assert!(!publish(s, 0, w, h, &px, w, whole, true));
             assert_eq!(s.rev[0], rev);
             assert_eq!(s.frames[0].len(), 1);
-            // The view holds the displayed frame while a changed copy lands:
-            // the new one is built from the displayed one, not an old slot.
-            let shown = s.frames[0].last().cloned().unwrap();
+            // Changed, and nobody holds the frame: the same slot and the
+            // same buffer, written in place.
+            let arc = Arc::as_ptr(&s.frames[0][0]);
+            let buf = s.frames[0][0].px.as_ptr();
             let mut px2 = px.clone();
             px2[0] = 0x00ff_ffff;
-            let first: &[[i32; 4]] = &[[0, 0, 1, 1]];
-            assert!(publish(s, 0, w, h, &px2, w, first, false));
-            let new = s.frames[0].last().cloned().unwrap();
-            assert_eq!(new.px[0], ALPHA | 0xff_ffff);
-            assert_eq!(new.px[1], ALPHA | 0x0010_2030);
-            assert_eq!(shown.px[0], ALPHA | 0x0010_2030, "the held frame is untouched");
-            drop(shown);
-            assert_eq!(s.frames[0].len(), 2, "a second slot exists while the first is held");
-            // Unheld again: written in place, and no third slot.
+            assert!(publish(s, 0, w, h, &px2, w, one, false));
+            assert_eq!(s.frames[0].len(), 1);
+            assert!(std::ptr::eq(Arc::as_ptr(&s.frames[0][0]), arc), "the same slot");
+            assert_eq!(s.frames[0][0].px.as_ptr(), buf, "the same buffer");
+            assert_eq!(s.frames[0][0].px[0], ALPHA | 0x00ff_ffff);
+            // The view holds the displayed frame while a changed copy lands:
+            // the new one is built from the displayed one, not an old slot,
+            // and the held frame is untouched.
+            let shown = s.frames[0][0].clone();
             let mut px3 = px2.clone();
             px3[1] = 0x00ab_cdef;
-            let two: &[[i32; 4]] = &[[0, 0, 2, 1]];
             assert!(publish(s, 0, w, h, &px3, w, two, false));
-            assert_eq!(s.frames[0].last().unwrap().px[1], ALPHA | 0x00ab_cdef);
+            let new = s.frames[0].last().unwrap().clone();
+            assert_eq!(new.px[1], ALPHA | 0x00ab_cdef);
+            assert_eq!(new.px[0], ALPHA | 0x00ff_ffff);
+            assert_eq!(new.px[2], ALPHA | 0x0010_2030);
+            assert_eq!(shown.px[1], ALPHA | 0x0010_2030, "the held frame is untouched");
+            assert_eq!(s.frames[0].len(), 2, "a second slot exists while the first is held");
+            // Held again: the spare slot's buffer is reused and no third appears.
+            drop(shown);
+            let spare_buf = s.frames[0].iter().find(|f| !Arc::ptr_eq(f, &new)).unwrap().px.as_ptr();
+            let mut px4 = px3.clone();
+            px4[3] = 0x00ff_0000;
+            let four: &[[i32; 4]] = &[[0, 0, 4, 1]];
+            assert!(publish(s, 0, w, h, &px4, w, four, false));
             assert_eq!(s.frames[0].len(), 2);
+            let reused = s.frames[0].iter().find(|f| !Arc::ptr_eq(f, &new)).unwrap();
+            assert_eq!(reused.px.as_ptr(), spare_buf, "the spare buffer is reused");
+            assert_eq!(reused.px[3], ALPHA | 0x00ff_0000);
         });
     }
 
