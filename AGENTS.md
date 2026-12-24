@@ -260,7 +260,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   layer's pixels until the gallery's sharp copy has faded in, has failed, or
   the card has been scrolled off the stage. With motion off, no takeover, a current picture outside
   the folder, a wallpaper change still under way or no layer pixels, the picker
-  fades in as before.
+  fades in as before. The plain fade takes turns: the cards are opaque
+  before the scrim and backdrop show and stay so until they have gone
+  (`background_share`), because half-faded layers darken the middle card, which
+  is the wallpaper's own picture.
   Choosing a picture — Enter, a click on the selected card, or
   `pilo wallpaper next|set` while the picker is open — runs `app::picker_fill`:
   the change is committed to the layer first, then the selected card grows to
