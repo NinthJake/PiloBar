@@ -258,9 +258,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   A spring drives it, so Esc or a toggle midway turns it round with its
   velocity (`PickerOpen::reverse`/`resume`) and the reversed end drops the
   picker with no further fade. An apply asked for before arrival is queued and
-  run on arrival. The card keeps the layer's pixels until the gallery's sharp
-  copy has faded in. With motion off, no takeover, a current picture outside
-  the folder or no layer pixels, the picker fades in as before.
+  run on arrival; if the layer has meanwhile been given another picture, a
+  close goes at once instead of growing the old pixels back. The card keeps the
+  layer's pixels until the gallery's sharp copy has faded in, has failed, or
+  the card has been scrolled off the stage. With motion off, no takeover, a current picture outside
+  the folder, a wallpaper change still under way or no layer pixels, the picker
+  fades in as before.
   Choosing a picture — Enter, a click on the selected card, or
   `pilo wallpaper next|set` while the picker is open — runs `app::picker_fill`:
   the change is committed to the layer first, then the selected card grows to

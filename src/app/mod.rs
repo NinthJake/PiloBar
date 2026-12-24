@@ -1629,6 +1629,12 @@ impl AppState {
             self.close_panel_now();
             return;
         }
+        // A choice made on the way in is already the wallpaper: close onto it
+        // at once, as during the apply.
+        if self.picker_open_replaced() {
+            self.close_panel_now();
+            return;
+        }
         self.panel_closing = true;
         match self.picker_open.as_mut() {
             // Closed on the way in: the opening runs backwards from here.

@@ -305,6 +305,17 @@ pub struct FillStart {
 /// from the settled selected card.
 pub fn fill_start(g: &Geometry, d: Option<f32>, raw: f32) -> FillStart {
     let d = d.filter(|d| d.abs() < SLICES + 0.5).unwrap_or(0.0);
+    seat(g, d, raw)
+}
+
+/// Whether a card `d` slots from the camera has any width: past the last slice
+/// it narrows to nothing over one more slot.
+pub fn on_stage(d: f32) -> bool {
+    d.abs() < SLICES + 1.0
+}
+
+/// The card `d` slots from the camera, as drawn at `raw` of the entrance.
+fn seat(g: &Geometry, d: f32, raw: f32) -> FillStart {
     let s = g.slot(d);
     let bbox = g.card_box(&s);
     let e = Entrance::at(raw, d.abs());
@@ -350,7 +361,7 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 /// starts once the card is well on its way.
 pub fn opening(g: &Geometry, d: f32, u: f32) -> (Fill, f32) {
     let u = u.clamp(0.0, 1.0);
-    let seat = fill_start(g, Some(d.clamp(-SLICES - 0.49, SLICES + 0.49)), 1.0);
+    let seat = seat(g, d.clamp(-SLICES - 1.0, SLICES + 1.0), 1.0);
     // Quick off the screen and easing into the seat.
     let p = 1.0 - (1.0 - (u / 0.75).min(1.0)).powi(2);
     let fill = Fill {
@@ -1069,6 +1080,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_card_scrolled_away_during_the_opening_narrows_to_nothing() {
+        let g = layout(2560, 1440);
+        for d in [4.0, 5.0, -12.0] {
+            let (fill, _) = opening(&g, d, 1.0);
+            assert!(fill.rect.w as f32 <= fill.skew + 1.0, "{d}: {fill:?}");
+        }
+        let (fill, _) = opening(&g, 3.0, 1.0);
+        assert!(fill.rect.w as f32 > fill.skew + g.slice_w / 2.0);
     }
 
     #[test]
