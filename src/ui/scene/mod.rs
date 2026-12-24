@@ -10,6 +10,7 @@ pub use style::{Align, Corners, HAlign, Style, VAlign};
 use crate::config::Rgba;
 use crate::ui::render::fb::{Buf, Rect};
 use crate::ui::render::font::{Family, FontSet};
+use crate::ui::render::{pool, soft};
 
 /// Lay out `root` into a display list filling `area`.
 pub fn layout(root: &Node, area: Rect, fonts: &FontSet) -> Vec<Item> {
@@ -46,6 +47,46 @@ fn pad(r: Rect, p: u32) -> Rect {
 /// exactly as the renderer places it.
 pub fn item_bounds(item: &Item, fonts: &FontSet) -> Rect {
     let r = match item {
+        Item::Text {
+            rect,
+            text,
+            size,
+            family,
+            tracking,
+            halign: _,
+            valign,
+            clip,
+            ink_center: _,
+            ..
+        } => {
+            if *clip {
+                *rect
+            } else {
+                let (_, line) = fonts.metrics(*family, *size);
+                let lines: Vec<&str> = text.split('\n').collect();
+                let total = line * lines.len().max(1) as u32;
+                let tw = lines
+                    .iter()
+                    .map(|l| fonts.measure(*family, l, *size, *tracking))
+                    .max()
+                    .unwrap_or(0);
+                let top = match valign {
+                    VAlign::Top => rect.y,
+                    VAlign::Center => rect.y + rect.h.saturating_sub(total) / 2,
+                    VAlign::Bottom => rect.y + rect.h.saturating_sub(total),
+                };
+                Rect::union(*rect, Rect::new(rect.x, top, tw, total))
+            }
+        }
+        other => item_extent(other),
+    };
+    pad(r, AA_PAD)
+}
+
+/// The box `item` draws in, unpadded; for text only the box it was given.
+fn item_extent(item: &Item) -> Rect {
+    match item {
+        Item::Text { rect, .. } => *rect,
         Item::Rect { rect, .. }
         | Item::Image { rect, .. }
         | Item::Icon { rect, .. }
@@ -81,37 +122,6 @@ pub fn item_bounds(item: &Item, fonts: &FontSet) -> Rect {
                 rect_f(x0, y0, x1, y1)
             }
         }
-        Item::Text {
-            rect,
-            text,
-            size,
-            family,
-            tracking,
-            halign: _,
-            valign,
-            clip,
-            ink_center: _,
-            ..
-        } => {
-            if *clip {
-                *rect
-            } else {
-                let (_, line) = fonts.metrics(*family, *size);
-                let lines: Vec<&str> = text.split('\n').collect();
-                let total = line * lines.len().max(1) as u32;
-                let tw = lines
-                    .iter()
-                    .map(|l| fonts.measure(*family, l, *size, *tracking))
-                    .max()
-                    .unwrap_or(0);
-                let top = match valign {
-                    VAlign::Top => rect.y,
-                    VAlign::Center => rect.y + rect.h.saturating_sub(total) / 2,
-                    VAlign::Bottom => rect.y + rect.h.saturating_sub(total),
-                };
-                Rect::union(*rect, Rect::new(rect.x, top, tw, total))
-            }
-        }
         Item::Line {
             x0,
             y0,
@@ -128,8 +138,7 @@ pub fn item_bounds(item: &Item, fonts: &FontSet) -> Rect {
                 y0.max(*y1) + e,
             )
         }
-    };
-    pad(r, AA_PAD)
+    }
 }
 
 /// The region that differs between two display lists: the union of the bounds
@@ -160,9 +169,29 @@ impl<'a> CpuRenderer<'a> {
         Self { fonts }
     }
 
-    /// [`render`](Self::render) with the rows split across CPU cores.
+    /// [`render`](Self::render) with the rows split across CPU cores: the
+    /// same pixels. Text is drawn by the caller's thread (the font caches are
+    /// its own), so each run of other items between two texts is shared out.
     pub fn render_banded(&self, items: &[Item], buf: &mut Buf) {
-        self.render(items, buf)
+        if (buf.s - 1.0).abs() > 1e-4 {
+            let mut scaled = items.to_vec();
+            scale_items(&mut scaled, buf.s);
+            return self.render_banded(&scaled, &mut buf.unscaled());
+        }
+        let mut rest = items;
+        while !rest.is_empty() {
+            let run = rest
+                .iter()
+                .position(|i| matches!(i, Item::Text { .. }))
+                .unwrap_or(rest.len());
+            if run == 0 {
+                self.render(&rest[..1], buf);
+                rest = &rest[1..];
+            } else {
+                draw_shared(&rest[..run], buf);
+                rest = &rest[run..];
+            }
+        }
     }
 
     pub fn render(&self, items: &[Item], buf: &mut Buf) {
@@ -173,10 +202,6 @@ impl<'a> CpuRenderer<'a> {
         }
         for item in items {
             match item {
-                Item::Rect { rect, style, .. } => self.rect(buf, *rect, style),
-                Item::Shape { points, color, .. } => {
-                    crate::ui::render::path::fill_polygon(buf, points, *color)
-                }
                 Item::Text {
                     rect,
                     text,
@@ -207,106 +232,7 @@ impl<'a> CpuRenderer<'a> {
                         *ink_center,
                     )
                 }
-                Item::Icon {
-                    rect, icon, color, ..
-                } => crate::ui::render::path::fill_icon(
-                    buf,
-                    *icon,
-                    rect.x as f32,
-                    rect.y as f32,
-                    rect.w.min(rect.h) as f32,
-                    *color,
-                ),
-                Item::Image {
-                    rect,
-                    radius,
-                    src,
-                    clip,
-                    pan,
-                    skew,
-                    zoom,
-                    opacity,
-                    ..
-                } => {
-                    if clip.is_none() && pan.abs() < 1e-4 && skew.abs() < 1e-4 && *opacity >= 0.999
-                    {
-                        buf.blit_rounded(*rect, *radius, &src.px);
-                    } else {
-                        buf.blit_cover(
-                            *rect, *radius, *clip, &src.px, src.w, src.h, *pan, *skew, *zoom,
-                            *opacity,
-                        );
-                    }
-                }
-                Item::Line {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    width,
-                    color,
-                } => crate::ui::render::path::fill_line(buf, *x0, *y0, *x1, *y1, *width, *color),
-                Item::Backdrop {
-                    rect, to, opacity, ..
-                } => buf.blit_cover(
-                    *rect,
-                    0.0,
-                    Some(*rect),
-                    &to.px,
-                    to.w,
-                    to.h,
-                    0.0,
-                    0.0,
-                    1.0,
-                    *opacity,
-                ),
-                Item::Shadow {
-                    rect,
-                    skew,
-                    dy,
-                    color,
-                    ..
-                } => {
-                    let (x, y) = (rect.x as f32, rect.y as f32 + dy);
-                    let (w, h) = (rect.w as f32, rect.h as f32);
-                    crate::ui::render::path::fill_polygon(
-                        buf,
-                        &[
-                            (x + skew, y),
-                            (x + w, y),
-                            (x + w - skew, y + h),
-                            (x, y + h),
-                        ],
-                        *color,
-                    )
-                }
-            }
-        }
-    }
-
-    fn rect(&self, b: &mut Buf, r: Rect, s: &Style) {
-        if r.w == 0 || r.h == 0 {
-            return;
-        }
-        if let Some(bg) = s.bg {
-            if bg[3] > 0 {
-                crate::ui::render::path::fill_round_rect(
-                    b,
-                    r,
-                    [s.radius.tl, s.radius.tr, s.radius.br, s.radius.bl],
-                    bg,
-                );
-            }
-        }
-        if let Some((width, color)) = s.border {
-            if width > 0.0 && color[3] > 0 {
-                crate::ui::render::path::fill_round_rect_border(
-                    b,
-                    r,
-                    [s.radius.tl, s.radius.tr, s.radius.br, s.radius.bl],
-                    width,
-                    color,
-                );
+                other => draw(other, buf),
             }
         }
     }
@@ -329,9 +255,7 @@ impl<'a> CpuRenderer<'a> {
         if ink_center && !text.contains('\n') {
             let mut chars = text.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                if let Some((left, top, right, bottom)) =
-                    self.fonts.ink_box(family, ch, size)
-                {
+                if let Some((left, top, right, bottom)) = self.fonts.ink_box(family, ch, size) {
                     // The ink box is relative to the pen origin and baseline;
                     // put its centre on the rect's centre (rounding to the
                     // pixel grid leaves at most half a pixel).
@@ -339,9 +263,8 @@ impl<'a> CpuRenderer<'a> {
                     let cy = r.y as f32 + r.h as f32 / 2.0;
                     let x = (cx - (left + right) / 2.0).round() as i32 + dx;
                     let baseline = (cy - (top + bottom) / 2.0).round() as i32;
-                    self.fonts.text(
-                        b, family, x, baseline, text, color, size, tracking, clip,
-                    );
+                    self.fonts
+                        .text(b, family, x, baseline, text, color, size, tracking, clip);
                     return;
                 }
             }
@@ -374,6 +297,131 @@ impl<'a> CpuRenderer<'a> {
                 tracking,
                 clip,
             );
+        }
+    }
+}
+
+/// Below this many pixels of boxes, sharing a run out costs more than it saves.
+const SHARE_FROM: u64 = 200_000;
+
+/// Draw `items`, none of them text, a band of rows to a thread.
+fn draw_shared(items: &[Item], buf: &mut Buf) {
+    let area: u64 = items
+        .iter()
+        .map(|i| {
+            let r = Rect::intersect(
+                item_extent(i),
+                Rect::new(
+                    buf.x0,
+                    buf.y0,
+                    buf.w.saturating_sub(buf.x0),
+                    buf.h.saturating_sub(buf.y0),
+                ),
+            );
+            r.w as u64 * r.h as u64
+        })
+        .sum();
+    let threads = pool::threads();
+    if area < SHARE_FROM || threads <= 1 {
+        items.iter().for_each(|i| draw(i, buf));
+        return;
+    }
+    // More bands than threads: rows differ in what they cost.
+    let bands: Vec<_> = buf
+        .bands(threads as u32 * 3)
+        .into_iter()
+        .map(std::sync::Mutex::new)
+        .collect();
+    pool::run(bands.len(), &|i| {
+        let mut band = bands[i].lock().unwrap();
+        items.iter().for_each(|item| draw(item, &mut band));
+    });
+}
+
+/// One item that is not text, in pixels.
+fn draw(item: &Item, buf: &mut Buf) {
+    match item {
+        Item::Rect { rect, style, .. } => draw_rect(buf, *rect, style),
+        Item::Shape { points, color, .. } => {
+            crate::ui::render::path::fill_polygon(buf, points, *color)
+        }
+        Item::Text { .. } => unreachable!("text is drawn by the renderer itself"),
+        Item::Icon {
+            rect, icon, color, ..
+        } => crate::ui::render::path::fill_icon(
+            buf,
+            *icon,
+            rect.x as f32,
+            rect.y as f32,
+            rect.w.min(rect.h) as f32,
+            *color,
+        ),
+        Item::Image {
+            rect,
+            radius,
+            src,
+            clip,
+            pan,
+            skew,
+            zoom,
+            opacity,
+            ..
+        } => {
+            if clip.is_none() && pan.abs() < 1e-4 && skew.abs() < 1e-4 && *opacity >= 0.999 {
+                buf.blit_rounded(*rect, *radius, &src.px);
+            } else {
+                buf.blit_cover(
+                    *rect, *radius, *clip, &src.px, src.w, src.h, *pan, *skew, *zoom, *opacity,
+                );
+            }
+        }
+        Item::Line {
+            x0,
+            y0,
+            x1,
+            y1,
+            width,
+            color,
+        } => crate::ui::render::path::fill_line(buf, *x0, *y0, *x1, *y1, *width, *color),
+        Item::Backdrop {
+            rect,
+            from,
+            to,
+            t,
+            opacity,
+        } => {
+            // Two pictures of one size are mixed; else the newer one stands.
+            let from = if (from.w, from.h) == (to.w, to.h) {
+                &from.px
+            } else {
+                &to.px
+            };
+            let t = (t.clamp(0.0, 1.0) * 256.0).round() as u32;
+            soft::backdrop(buf, *rect, from, &to.px, to.w, to.h, t, *opacity)
+        }
+        Item::Shadow {
+            rect,
+            skew,
+            blur,
+            dy,
+            color,
+        } => soft::shadow(buf, *rect, *skew, *blur, *dy, *color),
+    }
+}
+
+fn draw_rect(b: &mut Buf, r: Rect, s: &Style) {
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    let radii = [s.radius.tl, s.radius.tr, s.radius.br, s.radius.bl];
+    if let Some(bg) = s.bg {
+        if bg[3] > 0 {
+            crate::ui::render::path::fill_round_rect(b, r, radii, bg);
+        }
+    }
+    if let Some((width, color)) = s.border {
+        if width > 0.0 && color[3] > 0 {
+            crate::ui::render::path::fill_round_rect_border(b, r, radii, width, color);
         }
     }
 }
@@ -653,6 +701,194 @@ pub fn fade_items(items: &mut [Item], a: f32) {
     for it in items {
         if let Item::Image { opacity, .. } | Item::Backdrop { opacity, .. } = it {
             *opacity *= a;
+        }
+    }
+}
+
+#[cfg(test)]
+mod banded_tests {
+    use super::*;
+    use crate::model::IconPx;
+    use crate::ui::render::fb::Framebuf;
+    use crate::ui::scene::style::Corners;
+    use std::sync::Arc;
+
+    fn picture(w: u32, h: u32, k: u32) -> IconPx {
+        let px = (0..w * h)
+            .map(|i| 0xff00_0000 | (i.wrapping_mul(k).wrapping_add(i / w * 97) & 0x00ff_ffff))
+            .collect();
+        IconPx {
+            w,
+            h,
+            px: Arc::new(px),
+        }
+    }
+
+    /// Every kind of item but text, overlapping and crossing band edges.
+    fn scene() -> Vec<Item> {
+        let screen = Rect::new(0, 0, 900, 700);
+        let image = |rect: Rect, radius: f32, skew: f32, opacity: f32, clip| Item::Image {
+            rect,
+            radius,
+            src: picture(320, 200, 2_654_435),
+            clip,
+            pan: 0.3,
+            skew,
+            zoom: 1.0,
+            opacity,
+            tag: None,
+        };
+        let style = |radius: f32| Style {
+            bg: Some([40, 90, 200, 150]),
+            radius: Corners {
+                tl: radius,
+                tr: radius,
+                br: radius,
+                bl: radius,
+            },
+            border: Some((2.0, [255, 255, 255, 200])),
+            ..Style::default()
+        };
+        vec![
+            Item::Backdrop {
+                rect: screen,
+                from: picture(80, 45, 7_777_777),
+                to: picture(80, 45, 1_234_567),
+                t: 0.4,
+                opacity: 1.0,
+            },
+            Item::Shadow {
+                rect: Rect::new(120, 90, 500, 400),
+                skew: 40.0,
+                blur: 36.0,
+                dy: 10.0,
+                color: [0, 0, 0, 140],
+            },
+            image(Rect::new(120, 90, 500, 400), 0.0, 40.0, 1.0, Some(screen)),
+            image(Rect::new(560, 120, 200, 380), 0.0, 36.0, 0.6, Some(screen)),
+            image(Rect::new(20, 420, 260, 250), 18.0, 0.0, 0.9, None),
+            image(Rect::new(300, 500, 100, 100), 9.0, 0.0, 1.0, None),
+            Item::Shape {
+                points: Arc::new(vec![
+                    (100.5, 40.25),
+                    (860.0, 90.0),
+                    (700.0, 650.5),
+                    (90.0, 500.0),
+                ]),
+                color: [250, 180, 40, 90],
+                tag: None,
+            },
+            Item::Rect {
+                rect: Rect::new(40, 30, 700, 110),
+                style: style(24.0),
+                tag: None,
+            },
+            Item::Rect {
+                rect: Rect::new(700, 300, 120, 120),
+                style: style(60.0),
+                tag: None,
+            },
+            Item::Rect {
+                rect: Rect::new(10, 200, 880, 20),
+                style: style(0.0),
+                tag: None,
+            },
+            Item::Icon {
+                rect: Rect::new(640, 560, 90, 90),
+                icon: crate::ui::render::path::Icon::Play,
+                color: [255, 255, 255, 230],
+                tag: None,
+            },
+            Item::Line {
+                x0: 5.0,
+                y0: 690.0,
+                x1: 880.0,
+                y1: 8.0,
+                width: 5.0,
+                color: [10, 220, 120, 255],
+            },
+            Item::Shadow {
+                rect: Rect::new(300, 300, 300, 200),
+                skew: 0.0,
+                blur: 20.0,
+                dy: -6.0,
+                color: [30, 0, 60, 200],
+            },
+        ]
+    }
+
+    fn fonts() -> FontSet {
+        FontSet::new(
+            crate::load_first(crate::config::MONO_FONTS).expect("mono font"),
+            crate::load_first(crate::config::SANS_FONTS).expect("sans font"),
+        )
+    }
+
+    fn same(a: &Framebuf, b: &Framebuf, what: &str) {
+        let diff = (0..a.h)
+            .flat_map(|y| (0..a.w).map(move |x| (x, y)))
+            .find(|&(x, y)| a.pixel(x, y) != b.pixel(x, y));
+        assert_eq!(diff, None, "{what}");
+    }
+
+    #[test]
+    fn banded_drawing_makes_the_same_pixels() {
+        let fonts = fonts();
+        let mut items = scene();
+        items.insert(
+            8,
+            Item::Text {
+                rect: Rect::new(60, 50, 600, 60),
+                text: "Banded and plain".into(),
+                color: [255; 4],
+                size: 34.0,
+                family: Family::Sans,
+                tracking: 0.0,
+                halign: HAlign::Left,
+                valign: VAlign::Center,
+                clip: false,
+                dx: 0,
+                ink_center: false,
+                tag: None,
+            },
+        );
+        let r = CpuRenderer::new(&fonts);
+        for (scale, clip) in [
+            (1.0, None),
+            (2.0, None),
+            (1.0, Some(Rect::new(70, 33, 700, 601))),
+        ] {
+            let (w, h) = ((900.0 * scale) as u32, (700.0 * scale) as u32);
+            let mut plain = Framebuf::new(w, h);
+            let mut banded = Framebuf::new(w, h);
+            for (fb, shared) in [(&mut plain, false), (&mut banded, true)] {
+                let mut view = fb.view().with_scale(scale);
+                let mut view = match clip {
+                    Some(c) => view.clipped(c),
+                    None => view,
+                };
+                if shared {
+                    r.render_banded(&items, &mut view);
+                } else {
+                    r.render(&items, &mut view);
+                }
+            }
+            same(&plain, &banded, &format!("scale {scale} clip {clip:?}"));
+        }
+    }
+
+    #[test]
+    fn any_number_of_bands_makes_the_same_pixels() {
+        let items = scene();
+        let mut plain = Framebuf::new(900, 700);
+        items.iter().for_each(|i| draw(i, &mut plain.view()));
+        for n in [2, 3, 13, 64, 700] {
+            let mut cut = Framebuf::new(900, 700);
+            let mut view = cut.view();
+            for mut band in view.bands(n) {
+                items.iter().for_each(|i| draw(i, &mut band));
+            }
+            same(&plain, &cut, &format!("{n} bands"));
         }
     }
 }

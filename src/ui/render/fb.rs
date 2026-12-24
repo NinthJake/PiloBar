@@ -112,6 +112,8 @@ pub struct Buf<'a> {
     /// renderer scales what it draws; primitives work in pixels (the
     /// renderer hands them an unscaled view).
     pub s: f32,
+    /// The row `px` starts at: 0 except in a band of [`Buf::bands`].
+    pub top: u32,
 }
 
 /// Reusable per-blit tap tables (no allocation per frame).
@@ -124,7 +126,11 @@ struct CoverTaps {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn cover_lerp8(a: std::arch::x86_64::__m256i, b: std::arch::x86_64::__m256i, w: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+unsafe fn cover_lerp8(
+    a: std::arch::x86_64::__m256i,
+    b: std::arch::x86_64::__m256i,
+    w: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
     let mask = _mm256_set1_epi32(0x00ff00ff);
     let ag_mask = _mm256_set1_epi32(0xff00ff00u32 as i32);
@@ -132,20 +138,14 @@ unsafe fn cover_lerp8(a: std::arch::x86_64::__m256i, b: std::arch::x86_64::__m25
     let a_rb = _mm256_and_si256(a, mask);
     let b_rb = _mm256_and_si256(b, mask);
     let rb = _mm256_srli_epi32(
-        _mm256_add_epi32(
-            _mm256_mullo_epi32(a_rb, inv),
-            _mm256_mullo_epi32(b_rb, w),
-        ),
+        _mm256_add_epi32(_mm256_mullo_epi32(a_rb, inv), _mm256_mullo_epi32(b_rb, w)),
         8,
     );
     let rb = _mm256_and_si256(rb, mask);
     let a_ag = _mm256_and_si256(_mm256_srli_epi32(a, 8), mask);
     let b_ag = _mm256_and_si256(_mm256_srli_epi32(b, 8), mask);
     let ag = _mm256_and_si256(
-        _mm256_add_epi32(
-            _mm256_mullo_epi32(a_ag, inv),
-            _mm256_mullo_epi32(b_ag, w),
-        ),
+        _mm256_add_epi32(_mm256_mullo_epi32(a_ag, inv), _mm256_mullo_epi32(b_ag, w)),
         ag_mask,
     );
     _mm256_or_si256(rb, ag)
@@ -153,7 +153,11 @@ unsafe fn cover_lerp8(a: std::arch::x86_64::__m256i, b: std::arch::x86_64::__m25
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn blend4_avx(c: std::arch::x86_64::__m128i, d: std::arch::x86_64::__m128i, cov_v: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+unsafe fn blend4_avx(
+    c: std::arch::x86_64::__m128i,
+    d: std::arch::x86_64::__m128i,
+    cov_v: std::arch::x86_64::__m128i,
+) -> std::arch::x86_64::__m128i {
     use std::arch::x86_64::*;
     let zero = _mm_setzero_si128();
     let one = _mm_set1_epi16(1);
@@ -170,14 +174,8 @@ unsafe fn blend4_avx(c: std::arch::x86_64::__m128i, d: std::arch::x86_64::__m128
         let db = mul(dd, inv);
         _mm_add_epi16(sc, db)
     };
-    let lo = apply(
-        _mm_unpacklo_epi8(c, zero),
-        _mm_unpacklo_epi8(d, zero),
-    );
-    let hi = apply(
-        _mm_unpackhi_epi8(c, zero),
-        _mm_unpackhi_epi8(d, zero),
-    );
+    let lo = apply(_mm_unpacklo_epi8(c, zero), _mm_unpacklo_epi8(d, zero));
+    let hi = apply(_mm_unpackhi_epi8(c, zero), _mm_unpackhi_epi8(d, zero));
     _mm_packus_epi16(lo, hi)
 }
 
@@ -204,14 +202,8 @@ unsafe fn blend4_opaque_avx(
         let db = mul(dd, inv_v);
         _mm_add_epi16(sc, db)
     };
-    let lo = half(
-        _mm_unpacklo_epi8(c, zero),
-        _mm_unpacklo_epi8(d, zero),
-    );
-    let hi = half(
-        _mm_unpackhi_epi8(c, zero),
-        _mm_unpackhi_epi8(d, zero),
-    );
+    let lo = half(_mm_unpacklo_epi8(c, zero), _mm_unpacklo_epi8(d, zero));
+    let hi = half(_mm_unpackhi_epi8(c, zero), _mm_unpackhi_epi8(d, zero));
     _mm_packus_epi16(lo, hi)
 }
 
@@ -225,6 +217,7 @@ unsafe fn blit_cover_avx2(
     buf_y0: u32,
     buf_w: u32,
     buf_h: u32,
+    buf_top: u32,
     r: Rect,
     clip: Option<Rect>,
     src: &[u32],
@@ -236,9 +229,15 @@ unsafe fn blit_cover_avx2(
 ) {
     use std::arch::x86_64::*;
     let y_lo = r.y.max(buf_y0).max(clip.map_or(0, |c| c.y));
-    let y_hi = r.bottom().min(buf_h).min(clip.map_or(u32::MAX, |c| c.bottom()));
+    let y_hi = r
+        .bottom()
+        .min(buf_h)
+        .min(clip.map_or(u32::MAX, |c| c.bottom()));
     let x_lo_base = r.x.max(buf_x0).max(clip.map_or(0, |c| c.x));
-    let x_hi_base = r.right().min(buf_w).min(clip.map_or(u32::MAX, |c| c.right()));
+    let x_hi_base = r
+        .right()
+        .min(buf_w)
+        .min(clip.map_or(u32::MAX, |c| c.right()));
     if x_lo_base >= x_hi_base {
         return;
     }
@@ -266,7 +265,9 @@ unsafe fn blit_cover_avx2(
         }
         let len = (x_hi - x_lo) as usize;
         let xi0 = (x_lo - r.x) as usize;
-        let dst_row = dst.as_mut_ptr().add(y as usize * stride + x_lo as usize);
+        let dst_row = dst
+            .as_mut_ptr()
+            .add((y - buf_top) as usize * stride + x_lo as usize);
         let wy_v = _mm256_set1_epi32(wy as i32);
         let mut i = 0usize;
         while i + 8 <= len {
@@ -315,8 +316,16 @@ unsafe fn blit_cover_avx2(
             let x0 = *x0p.add(xi0 + i) as usize;
             let x1 = *x1p.add(xi0 + i) as usize;
             let wx = *wxp.add(xi0 + i) as u32;
-            let top = lerp_px(src[sy0 as usize * sw as usize + x0], src[sy0 as usize * sw as usize + x1], wx);
-            let bot = lerp_px(src[sy1 as usize * sw as usize + x0], src[sy1 as usize * sw as usize + x1], wx);
+            let top = lerp_px(
+                src[sy0 as usize * sw as usize + x0],
+                src[sy0 as usize * sw as usize + x1],
+                wx,
+            );
+            let bot = lerp_px(
+                src[sy1 as usize * sw as usize + x0],
+                src[sy1 as usize * sw as usize + x1],
+                wx,
+            );
             let c = lerp_px(top, bot, wy);
             let mut one = [*dst_row.add(i)];
             blend_cov_slice(&mut one, c, eff);
@@ -346,7 +355,39 @@ impl<'a> Buf<'a> {
             x0: 0,
             y0: 0,
             s: 1.0,
+            top: 0,
         }
+    }
+
+    /// The drawable rows cut into at most `n` views of their own, each still
+    /// in surface coordinates, so threads can draw them side by side.
+    pub fn bands(&mut self, n: u32) -> Vec<Buf<'_>> {
+        let rows = self.h.saturating_sub(self.y0);
+        let per = rows.div_ceil(n.max(1)).max(1);
+        let stride = self.stride as usize;
+        let skip = (self.y0.saturating_sub(self.top) as usize * stride).min(self.px.len());
+        let mut rest = &mut self.px[skip..];
+        let mut out = Vec::new();
+        let mut y = self.y0;
+        while y < self.h {
+            let end = (y + per).min(self.h);
+            // The last row may stop short of the stride.
+            let take = ((end - y) as usize * stride).min(rest.len());
+            let (px, tail) = std::mem::take(&mut rest).split_at_mut(take);
+            rest = tail;
+            out.push(Buf {
+                px,
+                w: self.w,
+                h: end,
+                stride: self.stride,
+                x0: self.x0,
+                y0: y,
+                s: self.s,
+                top: y,
+            });
+            y = end;
+        }
+        out
     }
 
     /// The same view at UI scale `s`.
@@ -365,6 +406,7 @@ impl<'a> Buf<'a> {
             x0: self.x0,
             y0: self.y0,
             s: 1.0,
+            top: self.top,
         }
     }
 
@@ -380,6 +422,7 @@ impl<'a> Buf<'a> {
             x0: r.x.max(self.x0),
             y0: r.y.max(self.y0),
             s: self.s,
+            top: self.top,
         }
     }
 
@@ -396,7 +439,7 @@ impl<'a> Buf<'a> {
 
     fn idx(&self, x: u32, y: u32) -> Option<usize> {
         if x >= self.x0 && y >= self.y0 && x < self.w && y < self.h {
-            Some((y * self.stride + x) as usize)
+            Some(((y - self.top) * self.stride + x) as usize)
         } else {
             None
         }
@@ -580,6 +623,7 @@ impl<'a> Buf<'a> {
                             self.y0,
                             self.w,
                             self.h,
+                            self.top,
                             r,
                             clip,
                             px,
@@ -625,7 +669,7 @@ impl<'a> Buf<'a> {
                     }
                     let xi0 = (x_lo - r.x) as usize;
                     let len = (x_hi - x_lo) as usize;
-                    let dst_start = y as usize * self.stride as usize + x_lo as usize;
+                    let dst_start = (y - self.top) as usize * self.stride as usize + x_lo as usize;
                     let dst = &mut self.px[dst_start..dst_start + len];
                     for (i, d) in dst.iter_mut().enumerate() {
                         let x0 = taps.x0[xi0 + i] as usize;
@@ -825,7 +869,7 @@ impl<'a> Buf<'a> {
                 if sa == 0 {
                     continue;
                 }
-                let di = (dy as u32 * self.stride + dx as u32) as usize;
+                let di = ((dy as u32 - self.top) * self.stride + dx as u32) as usize;
                 let dp = self.px[di];
                 let inv = 255 - sa;
                 let blend = |s: u32, d: u32| (s + (d * inv) / 255).min(255);
@@ -845,8 +889,8 @@ impl<'a> Buf<'a> {
         let x2 = (x + w).min(self.w).max(x1);
         let y2 = (y + h).min(self.h).max(y1);
         for row in y1..y2 {
-            let s = (row * self.stride + x1) as usize;
-            let e = (row * self.stride + x2) as usize;
+            let s = ((row - self.top) * self.stride + x1) as usize;
+            let e = ((row - self.top) * self.stride + x2) as usize;
             for p in &mut self.px[s..e] {
                 *p = c;
             }
@@ -1052,21 +1096,12 @@ impl<'a> Buf<'a> {
         };
         let (sr, sg, sb) = straight(full, fa);
         let (dr, dg, db) = straight(d, da);
-        let mix = |s: u32, ds: u32| -> u32 {
-            dec[s as usize] as u32 * wf + dec[ds as usize] as u32 * wd
-        };
+        let mix =
+            |s: u32, ds: u32| -> u32 { dec[s as usize] as u32 * wf + dec[ds as usize] as u32 * wd };
         let index = |l: u32| (l / oa).min(65535) as usize;
-        let (lr, lg, lb) = (
-            index(mix(sr, dr)),
-            index(mix(sg, dg)),
-            index(mix(sb, db)),
-        );
+        let (lr, lg, lb) = (index(mix(sr, dr)), index(mix(sg, dg)), index(mix(sb, db)));
         let (or_, og, ob) = if oa == 255 {
-            (
-                enc[lr] as u32,
-                enc[lg] as u32,
-                enc[lb] as u32,
-            )
+            (enc[lr] as u32, enc[lg] as u32, enc[lb] as u32)
         } else {
             (
                 enc[lr] as u32 * oa / 255,
@@ -1077,7 +1112,6 @@ impl<'a> Buf<'a> {
         self.px[i] = oa << 24 | or_ << 16 | og << 8 | ob;
     }
 }
-
 
 /// Source-over one premultiplied pixel slice with a constant coverage value,
 /// using the exact arithmetic of [`Buf::blend_cov`].
@@ -1239,20 +1273,25 @@ mod tests {
         let mut fb = Framebuf::new(2, 1);
         fb.view().fill(bg);
         let before = fb.pixel(0, 0);
-        fb.view().blend_cov_linear(0, 0, premul([255, 255, 255, 255]), 5);
+        fb.view()
+            .blend_cov_linear(0, 0, premul([255, 255, 255, 255]), 5);
         let p = fb.pixel(0, 0);
         assert_eq!(p >> 24, 230, "composite alpha keeps the panel alpha");
         for sh in [16usize, 8, 0] {
             let b = ((before >> sh) & 0xFF) as i32;
             let a = ((p >> sh) & 0xFF) as i32;
             assert!(a >= b, "channel moves toward the light source: {b} -> {a}");
-            assert!(a - b <= 3, "no dark halo from premultiplied dest: {b} -> {a}");
+            assert!(
+                a - b <= 3,
+                "no dark halo from premultiplied dest: {b} -> {a}"
+            );
         }
         // Half coverage over the translucent dest: linear-light mix weighted
         // by the panel's alpha, straight 232 -> toward white.
         let mut fb2 = Framebuf::new(1, 1);
         fb2.view().fill(bg);
-        fb2.view().blend_cov_linear(0, 0, premul([255, 255, 255, 255]), 128);
+        fb2.view()
+            .blend_cov_linear(0, 0, premul([255, 255, 255, 255]), 128);
         let q = fb2.pixel(0, 0);
         // Half coverage of white raises the composite alpha to 242 and the
         // premultiplied red from 209 to about 232 (straight ≈ 245 × 242/255).
@@ -1534,11 +1573,8 @@ mod tests {
                 let bg = |fb: &mut Framebuf| {
                     for y in 0..ph {
                         for x in 0..pw {
-                            fb.view().blend(
-                                x,
-                                y,
-                                [(x * 5) as u8, (y * 7) as u8, 90, 255],
-                            );
+                            fb.view()
+                                .blend(x, y, [(x * 5) as u8, (y * 7) as u8, 90, 255]);
                         }
                     }
                 };

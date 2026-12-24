@@ -4,3 +4,5 @@
 pub mod fb;
 pub mod font;
 pub mod path;
+pub mod pool;
+pub mod soft;

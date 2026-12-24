@@ -214,6 +214,11 @@ pub fn cover_square(img: &Image, size: u32) -> Vec<u32> {
 }
 
 fn thumb_cache(path: &Path) -> Option<PathBuf> {
+    cache_file(path, &format!("{THUMB_W}x{THUMB_H}"))
+}
+
+/// Where a scaled copy of `path` is kept, keyed by the file as it is now.
+fn cache_file(path: &Path, what: &str) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(path).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -224,10 +229,7 @@ fn thumb_cache(path: &Path) -> Option<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join(format!(
-        "pilo/thumbs/{:016x}-{THUMB_W}x{THUMB_H}.raw",
-        h.finish()
-    )))
+    Some(base.join(format!("pilo/thumbs/{:016x}-{what}.raw", h.finish())))
 }
 
 fn thumb(path: &Path) -> Option<Arc<Vec<u32>>> {
@@ -459,8 +461,7 @@ unsafe fn blend_sse2(dst: &mut [u32], old: &[u32], new: &[u32], t: u32) {
         k += 8;
     }
     while k < n {
-        *dst.get_unchecked_mut(k) =
-            lerp_px(*old.get_unchecked(k), *new.get_unchecked(k), t);
+        *dst.get_unchecked_mut(k) = lerp_px(*old.get_unchecked(k), *new.get_unchecked(k), t);
         k += 1;
     }
 }
@@ -716,7 +717,7 @@ pub struct Want {
     pub backdrop: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Soft,
     Sharp,
@@ -733,16 +734,262 @@ pub struct Ready {
 }
 
 /// What a [`Kind::Soft`] comes back as: the card's crop, a fifth of its size.
+/// Like a sharp one it is smaller still when the picture itself is.
 pub fn soft_size(card: (u32, u32)) -> (u32, u32) {
     ((card.0 / 5).max(1), (card.1 / 5).max(1))
 }
 
-/// The picker's pictures, made off the frame thread while it is open.
-pub struct Pictures {
+/// One pass of a box blur along `lines` rows of `len` pixels, `step` apart,
+/// each row starting `line` after the one before.
+#[allow(clippy::too_many_arguments)]
+fn box_pass(
+    src: &[u32],
+    dst: &mut [u32],
+    r: usize,
+    lines: usize,
+    len: usize,
+    line: usize,
+    step: usize,
+) {
+    let n = 2 * r as u32 + 1;
+    for l in 0..lines {
+        let at = |i: isize| src[l * line + i.clamp(0, len as isize - 1) as usize * step];
+        let mut sum = [0u32; 3];
+        for i in -(r as isize)..=r as isize {
+            let p = at(i);
+            for (c, s) in sum.iter_mut().enumerate() {
+                *s += (p >> (8 * c)) & 0xff;
+            }
+        }
+        for i in 0..len {
+            dst[l * line + i * step] =
+                0xff00_0000 | (sum[2] / n) << 16 | (sum[1] / n) << 8 | (sum[0] / n);
+            let (new, old) = (at((i + r + 1) as isize), at(i as isize - r as isize));
+            for (c, s) in sum.iter_mut().enumerate() {
+                *s = *s + ((new >> (8 * c)) & 0xff) - ((old >> (8 * c)) & 0xff);
+            }
+        }
+    }
+}
+
+/// The picker's background from a small copy of the picture: cover-scaled to
+/// `w`×`h`, blurred, and darkened by `shade`.
+fn backdrop_px(src: &[u32], sw: u32, sh: u32, w: u32, h: u32, shade: u8) -> Vec<u32> {
+    let mut a = cover_px(src, sw, sh, w, h);
+    if a.is_empty() {
+        return a;
+    }
+    let mut b = a.clone();
+    // Three box passes are a near enough Gaussian.
+    let r = ((w * 7 + 160) / 320).max(1) as usize;
+    let (w, h) = (w as usize, h as usize);
+    for _ in 0..3 {
+        box_pass(&a, &mut b, r, h, w, w, 1);
+        box_pass(&b, &mut a, r, w, h, 1, w);
+    }
+    let keep = 255 - shade as u32;
+    for p in &mut a {
+        let ch = |s: u32| ((*p >> s & 0xff) * keep + 127) / 255;
+        *p = 0xff00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0);
+    }
+    a
+}
+
+/// `want`'s shape at `img`'s own resolution when the picture is smaller than
+/// that: scaling up is left to the drawing, which does it smoothly.
+fn native_cap(img: &Image, want: (u32, u32)) -> (u32, u32) {
+    let (w, h) = (want.0.max(1) as u64, want.1.max(1) as u64);
+    // The widest window of that shape the picture holds.
+    let cw = (img.w as u64).min(img.h as u64 * w / h);
+    if cw >= w || cw == 0 {
+        return (w as u32, h as u32);
+    }
+    (cw as u32, ((cw * h / w) as u32).max(1))
+}
+
+struct Pixels {
+    px: Arc<Vec<u32>>,
+    w: u32,
+    h: u32,
+}
+
+fn scaled(img: &Image, size: (u32, u32)) -> Pixels {
+    let (w, h) = native_cap(img, size);
+    Pixels {
+        px: Arc::new(cover_scale(&img.rgba, img.w, img.h, w, h)),
+        w,
+        h,
+    }
+}
+
+fn load(path: &Path) -> Option<Image> {
+    decode(&std::fs::read(path).ok()?)
+}
+
+/// A soft copy on disk: width and height, then the pixels.
+fn read_soft(cache: &Path, want: (u32, u32)) -> Option<Pixels> {
+    let bytes = std::fs::read(cache).ok()?;
+    let word = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    if bytes.len() < 8 {
+        return None;
+    }
+    let (w, h) = (word(&bytes[..4]), word(&bytes[4..8]));
+    if w == 0 || h == 0 || w > want.0 || h > want.1 || bytes.len() - 8 != (w * h * 4) as usize {
+        return None;
+    }
+    Some(Pixels {
+        px: Arc::new(bytes[8..].chunks_exact(4).map(word).collect()),
+        w,
+        h,
+    })
+}
+
+/// Written aside and renamed into place: two threads or a killed pilo never
+/// leave half a file under the name that is read.
+fn write_soft(cache: &Path, soft: &Pixels) {
+    let Some(dir) = cache.parent() else { return };
+    let _ = std::fs::create_dir_all(dir);
+    let mut bytes = Vec::with_capacity(8 + soft.px.len() * 4);
+    for v in [soft.w, soft.h].iter().chain(soft.px.iter()) {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let tmp = cache.with_extension(format!("tmp{:?}", std::thread::current().id()));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, cache).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// One picture's work: `quick` is the soft copy and the background made from
+/// it, else it is the sharp one.
+#[derive(Clone)]
+struct Task {
+    path: PathBuf,
+    soft: bool,
+    backdrop: bool,
+    sharp: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    tasks: std::collections::VecDeque<Task>,
+    /// Being made now.
+    busy: std::collections::HashSet<(PathBuf, Kind)>,
+    /// Made and not yet taken.
+    done: Vec<Ready>,
+    stop: bool,
+}
+
+struct Work {
     sizes: Sizes,
-    wake: OwnedFd,
+    queue: std::sync::Mutex<Queue>,
+    more: std::sync::Condvar,
     poke: OwnedFd,
-    done: std::sync::Mutex<Vec<Ready>>,
+}
+
+impl Work {
+    fn run(&self) {
+        loop {
+            let mut task = {
+                let mut q = self.queue.lock().unwrap();
+                loop {
+                    if q.stop {
+                        return;
+                    }
+                    if let Some(task) = q.tasks.pop_front() {
+                        for (wanted, kind) in [
+                            (task.soft, Kind::Soft),
+                            (task.backdrop, Kind::Backdrop),
+                            (task.sharp, Kind::Sharp),
+                        ] {
+                            if wanted {
+                                q.busy.insert((task.path.clone(), kind));
+                            }
+                        }
+                        break task;
+                    }
+                    q = self.more.wait(q).unwrap();
+                }
+            };
+            self.make(&mut task);
+        }
+    }
+
+    fn give(&self, path: &Path, kind: Kind, pixels: Option<Pixels>) {
+        let mut q = self.queue.lock().unwrap();
+        q.busy.remove(&(path.to_path_buf(), kind));
+        if q.stop {
+            return;
+        }
+        let (px, w, h) = match pixels {
+            Some(p) => (Some(p.px), p.w, p.h),
+            None => (None, 0, 0),
+        };
+        q.done.push(Ready {
+            path: path.to_path_buf(),
+            kind,
+            px,
+            w,
+            h,
+        });
+        unsafe { libc::write(self.poke.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+    }
+
+    fn make(&self, task: &mut Task) {
+        let path = task.path.clone();
+        let mut img = None;
+        if task.soft || task.backdrop {
+            let size = soft_size(self.sizes.card);
+            let cache = cache_file(&path, &format!("soft-{}x{}", size.0, size.1));
+            let mut soft = cache.as_deref().and_then(|c| read_soft(c, size));
+            if soft.is_none() {
+                img = load(&path);
+                soft = img.as_ref().map(|i| scaled(i, size));
+                if let (Some(c), Some(s)) = (cache.as_deref(), soft.as_ref()) {
+                    write_soft(c, s);
+                }
+                // The picture is decoded: its sharp copy is nearly free now,
+                // and waiting for its turn would decode it again.
+                let mut q = self.queue.lock().unwrap();
+                if let Some(k) = q.tasks.iter().position(|t| t.sharp && t.path == path) {
+                    q.tasks.remove(k);
+                    q.busy.insert((path.clone(), Kind::Sharp));
+                    task.sharp = true;
+                }
+            }
+            let backdrop = task.backdrop.then(|| {
+                let s = soft.as_ref()?;
+                let (w, h) = self.sizes.backdrop;
+                let px = backdrop_px(&s.px, s.w, s.h, w, h, self.sizes.shade);
+                (!px.is_empty()).then(|| Pixels {
+                    px: Arc::new(px),
+                    w,
+                    h,
+                })
+            });
+            if task.soft {
+                self.give(&path, Kind::Soft, soft);
+            }
+            if let Some(b) = backdrop {
+                self.give(&path, Kind::Backdrop, b);
+            }
+            if img.is_none() && task.sharp {
+                img = load(&path);
+            }
+        } else if task.sharp {
+            img = load(&path);
+        }
+        if task.sharp {
+            let sharp = img.as_ref().map(|i| scaled(i, self.sizes.card));
+            self.give(&path, Kind::Sharp, sharp);
+        }
+    }
+}
+
+/// The picker's pictures, made off the frame thread while it is open. It
+/// keeps none of them: what [`take`](Self::take) hands out is the caller's.
+pub struct Pictures {
+    work: Arc<Work>,
+    wake: OwnedFd,
 }
 
 impl Pictures {
@@ -752,22 +999,70 @@ impl Pictures {
             return None;
         }
         let (wake, poke) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        Some(Self {
+        let work = Arc::new(Work {
             sizes,
-            wake,
+            queue: Default::default(),
+            more: Default::default(),
             poke,
-            done: Default::default(),
-        })
+        });
+        let count = std::thread::available_parallelism()
+            .map_or(1, |n| n.get() / 3)
+            .clamp(1, 4);
+        let started = (0..count)
+            .filter(|_| {
+                let work = work.clone();
+                std::thread::Builder::new()
+                    .name("pilo-pictures".into())
+                    .spawn(move || {
+                        // Behind the frame that is being drawn.
+                        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) };
+                        work.run()
+                    })
+                    .is_ok()
+            })
+            .count();
+        (started > 0).then_some(Self { work, wake })
     }
 
     pub fn fd(&self) -> RawFd {
         self.wake.as_raw_fd()
     }
 
-    /// Ask for what is missing, nearest first. Replaces the queue.
+    /// Ask for what is missing, nearest first. Replaces the queue, so what
+    /// has not started and is no longer listed is never made. Every soft copy
+    /// and background comes before the first sharp one.
     pub fn want(&self, list: Vec<Want>) {
-        let _ = (self.sizes, list);
-        unsafe { libc::write(self.poke.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        let mut q = self.work.queue.lock().unwrap();
+        let fresh = |path: &Path, kind: Kind| {
+            !q.busy.contains(&(path.to_path_buf(), kind))
+                && !q.done.iter().any(|r| r.kind == kind && r.path == path)
+        };
+        let mut tasks = std::collections::VecDeque::new();
+        for w in &list {
+            let soft = w.soft && fresh(&w.path, Kind::Soft);
+            let backdrop = w.backdrop && fresh(&w.path, Kind::Backdrop);
+            if soft || backdrop {
+                tasks.push_back(Task {
+                    path: w.path.clone(),
+                    soft,
+                    backdrop,
+                    sharp: false,
+                });
+            }
+        }
+        for w in &list {
+            if w.sharp && fresh(&w.path, Kind::Sharp) {
+                tasks.push_back(Task {
+                    path: w.path.clone(),
+                    soft: false,
+                    backdrop: false,
+                    sharp: true,
+                });
+            }
+        }
+        q.tasks = tasks;
+        drop(q);
+        self.work.more.notify_all();
     }
 
     pub fn take(&self) -> Vec<Ready> {
@@ -775,7 +1070,18 @@ impl Pictures {
         while unsafe { libc::read(self.wake.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) } > 0
         {
         }
-        std::mem::take(&mut *self.done.lock().unwrap())
+        std::mem::take(&mut self.work.queue.lock().unwrap().done)
+    }
+}
+
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        let mut q = self.work.queue.lock().unwrap();
+        q.stop = true;
+        q.tasks.clear();
+        q.done.clear();
+        drop(q);
+        self.work.more.notify_all();
     }
 }
 
@@ -958,5 +1264,78 @@ mod tests {
     fn garbage_does_not_decode() {
         assert!(decode(b"not an image").is_none());
         assert!(decode(&[0xFF, 0xD8, 0, 0]).is_none());
+    }
+
+    fn png(path: &Path, w: u32, h: u32) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let data: Vec<u8> = (0..w * h * 3).map(|i| (i % 251) as u8).collect();
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+
+    fn collect(p: &Pictures, n: usize) -> Vec<Ready> {
+        let mut got = Vec::new();
+        for _ in 0..1000 {
+            got.extend(p.take());
+            if got.len() >= n {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        got
+    }
+
+    #[test]
+    fn pictures_come_in_the_asked_sizes_and_small_ones_are_not_blown_up() {
+        let dir = std::env::temp_dir().join(format!("pilo-pics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XDG_CACHE_HOME", &dir);
+        let (big, small, bad) = (
+            dir.join("big.png"),
+            dir.join("small.png"),
+            dir.join("bad.png"),
+        );
+        png(&big, 800, 600);
+        png(&small, 100, 100);
+        std::fs::write(&bad, b"x").unwrap();
+        let sizes = Sizes {
+            card: (400, 200),
+            backdrop: (64, 36),
+            shade: 176,
+        };
+        let pictures = Pictures::spawn(sizes).unwrap();
+        let all = |path: &PathBuf| Want {
+            path: path.clone(),
+            soft: true,
+            sharp: true,
+            backdrop: true,
+        };
+        for round in 0..2 {
+            pictures.want(vec![all(&big), all(&small), all(&bad)]);
+            let got = collect(&pictures, 9);
+            assert_eq!(got.len(), 9, "round {round}");
+            let size = |path: &PathBuf, kind| {
+                let r = got
+                    .iter()
+                    .find(|r| r.kind == kind && &r.path == path)
+                    .unwrap();
+                assert_eq!(
+                    r.px.as_ref().map_or(0, |p| p.len()),
+                    (r.w * r.h) as usize,
+                    "{kind:?}"
+                );
+                (r.w, r.h)
+            };
+            assert_eq!(size(&big, Kind::Soft), (80, 40));
+            assert_eq!(size(&big, Kind::Sharp), (400, 200));
+            assert_eq!(size(&big, Kind::Backdrop), (64, 36));
+            assert_eq!(size(&small, Kind::Sharp), (100, 50));
+            assert_eq!(size(&bad, Kind::Sharp), (0, 0));
+            assert!(got.iter().filter(|r| r.path == bad).all(|r| r.px.is_none()));
+        }
+        drop(pictures);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
