@@ -19,7 +19,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Keybo
 use crate::app::surface::{sid, Kind};
 use crate::app::{AppState, Change};
 use crate::config;
-use crate::model::{IconPx, Panel};
+use crate::model::Panel;
 use crate::services::wallpaper::{self, Done, Job};
 use crate::ui::anim::{Ease, Tween};
 
@@ -419,22 +419,8 @@ impl AppState {
                         self.begin_wall_fade(out);
                     }
                 }
-                Done::Thumb { path, px } => {
-                    self.wall_thumbs_pending.remove(&path);
-                    if let Some(px) = px {
-                        if self.model.panel == Some(Panel::Wallpaper) {
-                            self.wall_thumbs.insert(
-                                path,
-                                IconPx {
-                                    w: crate::services::wallpaper::THUMB_W,
-                                    h: crate::services::wallpaper::THUMB_H,
-                                    px,
-                                },
-                            );
-                            self.dirty_all();
-                        }
-                    }
-                }
+                // The picker makes its own pictures now.
+                Done::Thumb { .. } => {}
             }
         }
     }
@@ -726,7 +712,7 @@ impl AppState {
             }
             return;
         }
-        if self.wall_scroll.is_active() || self.wall_cards.is_active() {
+        if self.wall_scroll.is_active() {
             return;
         }
         let out = self.model.panel_out;
@@ -1176,12 +1162,7 @@ impl AppState {
             return Ok(());
         }
         let paths = wallpaper::list(&self.wall.dir);
-        if paths.is_empty() {
-            return Err(format!(
-                "error: no wallpapers in {}",
-                self.wall.dir.display()
-            ));
-        }
+        // An empty folder still opens: the picker says so.
         let out = self.focused_out();
         let name = self
             .outs
@@ -1194,17 +1175,6 @@ impl AppState {
             .and_then(|c| self.model.wallpapers.iter().position(|p| *p == c))
             .unwrap_or(0);
         self.wall_scroll.set(self.model.wall_sel as f32);
-        // The cards start on today's static look: the picker's first frame
-        // must be the unchanged one.
-        let (sw, sh) = self
-            .outs
-            .get(out)
-            .map(|o| (o.screen_w, o.screen_h))
-            .unwrap_or((0, 0));
-        self.wall_cards.snap(
-            &crate::panels::wallpaper::layout(sw, sh),
-            self.wall_scroll.value(),
-        );
         if self.model.panel != Some(Panel::Wallpaper) {
             // A prefetched picture belongs to the previous picker session.
             self.drop_wall_preview();
@@ -1233,7 +1203,7 @@ impl AppState {
                 self.apply_zones();
             }
         }
-        self.request_wall_thumbs();
+        self.gallery_open(self.model.panel_out);
         Ok(())
     }
 
@@ -1263,36 +1233,8 @@ impl AppState {
                 s.commit();
             }
         }
-        // The close dropped the thumbnails; the cards need them back before
-        // the panel is at full size again.
-        self.request_wall_thumbs();
+        self.gallery_open(self.model.panel_out);
         self.dirty_all();
-    }
-
-    /// Ask for thumbnails around the selection (the picker only keeps a
-    /// window of them in memory; the rest live in the disk cache).
-    pub fn request_wall_thumbs(&mut self) {
-        let Some(loader) = self.wall_loader.as_ref() else {
-            return;
-        };
-        let n = self.model.wallpapers.len();
-        if n == 0 {
-            return;
-        }
-        let base = self.wall_scroll.target().round() as isize;
-        let mut batch = Vec::new();
-        for j in -4..=5 {
-            let i = (base + j).rem_euclid(n as isize) as usize;
-            let p = &self.model.wallpapers[i];
-            if self.wall_thumbs.contains_key(p) || self.wall_thumbs_pending.contains(p) {
-                continue;
-            }
-            self.wall_thumbs_pending.insert(p.clone());
-            batch.push(p.clone());
-        }
-        if !batch.is_empty() {
-            loader.send(Job::Thumbs(batch));
-        }
     }
 
     pub fn wall_nav(&mut self, delta: isize) {
@@ -1335,7 +1277,7 @@ impl AppState {
         } else {
             self.wall_scroll.set(target);
         }
-        self.request_wall_thumbs();
+        self.gallery_request();
         self.dirty_all();
     }
 
