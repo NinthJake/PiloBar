@@ -342,6 +342,30 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     Rect::new(l(a.x, b.x), l(a.y, b.y), l(a.w, b.w), l(a.h, b.h))
 }
 
+// ------------------------------------------------------------- opening --
+
+/// One moment of the opening, `u` from 0 (the picture is the whole screen) to
+/// 1 (the picker at rest): the card `d` slots from the camera as the fill
+/// played backwards, and the entrance value of everything around it, which
+/// starts once the card is well on its way.
+pub fn opening(g: &Geometry, d: f32, u: f32) -> (Fill, f32) {
+    let u = u.clamp(0.0, 1.0);
+    let seat = fill_start(g, Some(d.clamp(-SLICES - 0.49, SLICES + 0.49)), 1.0);
+    // Quick off the screen and easing into the seat.
+    let p = 1.0 - (1.0 - (u / 0.75).min(1.0)).powi(2);
+    let fill = Fill {
+        chrome: p,
+        scrim: 1.0,
+        ..fill_between(g, seat, 1.0 - p)
+    };
+    let around = if u >= 1.0 {
+        1.0
+    } else {
+        ((u - 0.4) / 0.6).clamp(0.0, 1.0)
+    };
+    (fill, around)
+}
+
 // ---------------------------------------------------------------- text --
 
 /// "landscape-abstract_neon.jpg" -> "Landscape abstract neon".
@@ -600,13 +624,18 @@ pub struct Controls {
     pub feedback: [Feedback; 3],
 }
 
-/// The apply in progress.
+/// A card drawn on its own, over everything: the apply growing out of it, or
+/// the opening shrinking into it.
 pub struct Applying {
     pub fill: Fill,
     /// The window copy that grows; it is not drawn among the cards.
     pub window_index: Option<isize>,
     /// The layer's own decode, or the card's sources until it lands.
     pub src: Option<IconPx>,
+    /// How much of everything else is left, on top of the view's `raw`.
+    pub surround: f32,
+    /// The rest still takes clicks, and so does the card: the opening.
+    pub live: bool,
 }
 
 /// Everything [`scene`] draws.
@@ -855,7 +884,7 @@ pub fn scene(v: &View) -> PanelScene {
     // so its final frame is the wallpaper layer's picture underneath.
     if let Some(a) = applying {
         let f = a.fill;
-        scene::fade_items(&mut items[front..], f.chrome);
+        scene::fade_items(&mut items[front..], a.surround);
         if let Some(src) = a.src.clone() {
             if f.chrome > 0.005 {
                 items.push(shadow(
@@ -875,8 +904,19 @@ pub fn scene(v: &View) -> PanelScene {
                 config::alpha(color, f.chrome * f.opacity),
             );
         }
-        // All a click can do now is stop it.
-        hits.truncate(1);
+        if !a.live {
+            // All a click can do now is stop it.
+            hits.truncate(1);
+        } else if let Some(index) = a.window_index {
+            hits.push(Hit {
+                rect: f.rect,
+                target: Target::WallPick(
+                    index.rem_euclid(count as isize) as usize,
+                    index,
+                    f.skew.to_bits(),
+                ),
+            });
+        }
     }
     PanelScene { items, hits }
 }
@@ -901,14 +941,17 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let g = layout(out.screen_w, out.screen_h);
     let motion = config::motion_on();
     // The fill only ever runs on the picker's own output.
-    let applying = app
+    let mut applying = app
         .picker_fill
         .as_ref()
         .filter(|f| f.out == out_idx)
         .map(|f| {
             let gallery = app.gallery.picture(&f.path);
+            let fill = fill_between(&g, f.start, f.seq.t());
             Applying {
-                fill: fill_between(&g, f.start, f.seq.t()),
+                fill,
+                surround: fill.chrome,
+                live: false,
                 window_index: f.window_index,
                 src: app
                     .picker_picture(out_idx, &f.path)
@@ -916,6 +959,20 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                     .or(gallery.soft),
             }
         });
+    let mut raw = if motion { app.panel_t.value() } else { 1.0 };
+    if let Some(o) = app.picker_open.as_ref().filter(|o| o.out == out_idx) {
+        if applying.is_none() {
+            let (fill, around) = opening(&g, o.index as f32 - app.wall_scroll.value(), o.u());
+            raw = around;
+            applying = Some(Applying {
+                fill,
+                window_index: Some(o.index),
+                src: Some(o.src.clone()),
+                surround: 1.0,
+                live: true,
+            });
+        }
+    }
     let paths = &app.model.wallpapers;
     let picture = |i: usize| {
         paths
@@ -932,7 +989,7 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         root: &app.wall.dir,
         sel: app.model.wall_sel,
         scroll: app.wall_scroll.value(),
-        raw: if motion { app.panel_t.value() } else { 1.0 },
+        raw,
         picture: &picture,
         backdrop: app.gallery.backdrop(),
         controls: Controls {
@@ -949,6 +1006,18 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::render::fb::Buf;
+    use crate::ui::render::font::Painter;
+    use crate::ui::scene::CpuRenderer;
+
+    fn fonts() -> FontSet {
+        let first = |list: &[&str]| {
+            list.iter()
+                .find_map(|p| Painter::new(p).ok())
+                .expect("a test font")
+        };
+        FontSet::new(first(config::MONO_FONTS), first(config::SANS_FONTS))
+    }
 
     const SCREENS: [(u32, u32); 5] = [
         (2560, 1440),
@@ -1000,6 +1069,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_opening_starts_as_the_wallpaper_and_ends_on_the_card() {
+        let (sw, sh) = (640u32, 360u32);
+        let g = layout(sw, sh);
+        let wall = IconPx {
+            w: sw,
+            h: sh,
+            px: Arc::new(
+                (0..sw * sh)
+                    .map(|i| 0xff00_0000 | i.wrapping_mul(2_654_435_761) >> 8)
+                    .collect(),
+            ),
+        };
+        let paths: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!("/w/{i}.png"))).collect();
+        let picture = |_: usize| Picture::default();
+        let fonts = fonts();
+        let (fill, around) = opening(&g, 0.0, 0.0);
+        let built = scene(&View {
+            fonts: &fonts,
+            sw,
+            sh,
+            paths: &paths,
+            root: Path::new("/w"),
+            sel: 2,
+            scroll: 2.0,
+            raw: around,
+            picture: &picture,
+            backdrop: None,
+            controls: Controls::default(),
+            applying: Some(Applying {
+                fill,
+                window_index: Some(2),
+                src: Some(wall.clone()),
+                surround: 1.0,
+                live: true,
+            }),
+        });
+        let mut px = vec![0u32; (sw * sh) as usize];
+        CpuRenderer::new(&fonts).render(&built.items, &mut Buf::new(&mut px, sw, sh, sw));
+        assert_eq!(px, *wall.px);
+
+        let (fill, around) = opening(&g, 0.0, 1.0);
+        let seat = fill_start(&g, Some(0.0), 1.0);
+        assert_eq!(around, 1.0);
+        assert_eq!(
+            (fill.rect, fill.skew, fill.pan, fill.opacity, fill.chrome),
+            (seat.rect, seat.skew, seat.pan, seat.opacity, 1.0)
+        );
     }
 
     #[test]

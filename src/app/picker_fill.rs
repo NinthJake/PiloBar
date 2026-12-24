@@ -366,6 +366,9 @@ impl AppState {
         let Some(sel) = picker_card(&self.model.wallpapers, &path) else {
             return;
         };
+        if self.queue_on_picker_open(&path, preferred) {
+            return;
+        }
         let motion = config::motion_on();
         let (sw, sh) = self
             .outs

@@ -252,6 +252,15 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   Each transition is *one* `hyprctl eval` (a called function holding
   `local m = hl.get_monitor(…); m:set_special_workspace(…); m:set_workspace(…)`),
   so no frame can render between the special and the workspace.
+  Opening is that grow reversed (`app::picker_open`, `panels::wallpaper::
+  opening`): the first frame is the wallpaper layer's own pixels over the whole
+  output, which shrink into the card's live seat; the rest fades in from u 0.4.
+  A spring drives it, so Esc or a toggle midway turns it round with its
+  velocity (`PickerOpen::reverse`/`resume`) and the reversed end drops the
+  picker with no further fade. An apply asked for before arrival is queued and
+  run on arrival. The card keeps the layer's pixels until the gallery's sharp
+  copy has faded in. With motion off, no takeover, a current picture outside
+  the folder or no layer pixels, the picker fades in as before.
   Choosing a picture — Enter, a click on the selected card, or
   `pilo wallpaper next|set` while the picker is open — runs `app::picker_fill`:
   the change is committed to the layer first, then the selected card grows to

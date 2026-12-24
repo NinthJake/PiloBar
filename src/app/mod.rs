@@ -8,6 +8,7 @@ pub mod outs;
 #[cfg(test)]
 mod picker_timing;
 pub mod picker_fill;
+pub mod picker_open;
 pub mod picker_screen;
 pub mod render;
 pub mod surface;
@@ -104,6 +105,8 @@ pub struct AppState {
     pub flare: Tween,
     pub panel_t: Tween,
     pub panel_closing: bool,
+    /// The picker's opening while it runs.
+    pub picker_open: Option<picker_open::PickerOpen>,
     /// `pilo bar close` met an open dashboard: the bar follows once the
     /// sidebar has closed, so the join is never left without its bar.
     pub hide_after_panel: bool,
@@ -193,6 +196,7 @@ impl AppState {
             flare: Tween::eased(1.0, config::DUR_REVEAL, Ease::OutBack),
             panel_t: Tween::out_cubic(1.0, config::DUR_MED),
             panel_closing: false,
+            picker_open: None,
             hide_after_panel: false,
             dash_slider: [theme::spring(Motion::Fast); 3],
             toast_out: 0,
@@ -926,6 +930,7 @@ impl AppState {
             || self.panel_t.is_active()
             || self.launcher_look.active()
             || self.picker_fill.is_some()
+            || self.picker_open.as_ref().is_some_and(|o| o.is_active())
             || self.arrange_drag.is_some()
             || self.wallpaper_active()
             || self.wall_scroll.is_active()
@@ -1031,6 +1036,7 @@ impl AppState {
             }
         }
         self.arrange_step();
+        self.step_picker_open(dt);
         self.step_wallpaper_anim(dt);
         // The picker's apply sequence (T30) rides the same clock: it reads the
         // wallpaper layer's state, so it steps after the fades.
@@ -1149,7 +1155,7 @@ impl AppState {
             self.leave_picker_screen();
         }
 
-        if self.panel_closing && !self.panel_t.is_active() {
+        if self.panel_closing && !self.panel_t.is_active() && self.picker_open.is_none() {
             let was_wallpaper = self.model.panel == Some(Panel::Wallpaper);
             self.model.panel = None;
             self.panel_closing = false;
@@ -1624,11 +1630,18 @@ impl AppState {
             return;
         }
         self.panel_closing = true;
-        self.panel_transition()
-            .drive(&mut self.panel_t, 0.0, config::motion_scale());
-        if self.model.panel == Some(Panel::Wallpaper) {
-            self.panel_t
-                .set_duration(config::motion_scale() * config::DUR_GLIDE);
+        match self.picker_open.as_mut() {
+            // Closed on the way in: the opening runs backwards from here.
+            Some(open) if !open.arrived() => open.reverse(),
+            _ => {
+                self.picker_open = None;
+                self.panel_transition()
+                    .drive(&mut self.panel_t, 0.0, config::motion_scale());
+                if self.model.panel == Some(Panel::Wallpaper) {
+                    self.panel_t
+                        .set_duration(config::motion_scale() * config::DUR_GLIDE);
+                }
+            }
         }
         for out in &mut self.outs {
             out.overlay.change = Change::Full;
@@ -1658,6 +1671,7 @@ impl AppState {
         // A fill freezes the panel tween at the entrance value it captured;
         // the panel is gone now, so settle it instead of leaving it active.
         self.panel_t.set(1.0);
+        self.picker_open = None;
         self.gallery.close();
         self.apply_dashboard_zone();
         self.dirty_all();

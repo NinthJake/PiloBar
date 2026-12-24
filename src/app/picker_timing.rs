@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::model::IconPx;
-use crate::panels::wallpaper::{camera, layout, scene, Backdrop, Controls, Picture, View};
+use crate::panels::wallpaper::{
+    camera, layout, opening, scene, Applying, Backdrop, Controls, Picture, View,
+};
 use crate::ui::render::fb::{Buf, Rect};
 use crate::ui::render::font::{FontSet, Painter};
 use crate::ui::scene::{damage, CpuRenderer, Item};
@@ -198,6 +200,63 @@ fn picker_frame_times() {
             at(1.0),
             100.0 * times.iter().filter(|&&t| t > 4.2).count() as f64 / times.len() as f64,
             100.0 * painted.iter().sum::<f64>() / painted.len() as f64,
+        );
+    }
+    // The opening, the wallpaper shrinking into its card, and for comparison
+    // the plain fade that opens it when there is no card to shrink into.
+    let wall = picture(sw, sh, 0);
+    for (name, shrink) in [("opening", true), ("plain fade", false)] {
+        let mut times = Vec::new();
+        for _round in 0..3 {
+            let mut bufs = [vec![0u32; (sw * sh) as usize], vec![0u32; (sw * sh) as usize]];
+            for frame in 0..=96 {
+                let u = frame as f32 / 96.0;
+                let (fill, around) = opening(&g, 0.0, u);
+                let pictures = |i: usize| pictures[i].clone();
+                let started = Instant::now();
+                let built = scene(&View {
+                    fonts: &fonts,
+                    sw,
+                    sh,
+                    paths: &paths,
+                    root: Path::new("/walls"),
+                    sel: 0,
+                    scroll: 0.0,
+                    raw: if shrink { around } else { u },
+                    picture: &pictures,
+                    backdrop: Some(Backdrop {
+                        from: backdrops[0].clone(),
+                        to: backdrops[0].clone(),
+                        t: 1.0,
+                        opacity: 1.0,
+                    }),
+                    controls: Controls::default(),
+                    applying: shrink.then(|| Applying {
+                        fill,
+                        window_index: Some(0),
+                        src: Some(wall.clone()),
+                        surround: 1.0,
+                        live: true,
+                    }),
+                });
+                // The whole output changes on every frame of it.
+                let mut buf = Buf::new(&mut bufs[frame % 2], sw, sh, sw);
+                if !matches!(built.items.first(), Some(Item::Backdrop { opacity, .. }) if *opacity >= 1.0)
+                {
+                    buf.clipped(full).fill(0);
+                }
+                CpuRenderer::new(&fonts).render_banded(&built.items, &mut buf);
+                times.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+        println!(
+            "{name:16} frames {:4}  median {:6.2} ms  p95 {:6.2} ms  max {:6.2} ms",
+            times.len(),
+            at(0.5),
+            at(0.95),
+            at(1.0),
         );
     }
 }
