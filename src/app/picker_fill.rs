@@ -535,8 +535,8 @@ impl AppState {
     }
 
     /// The card has become the wallpaper: drop the picker's overlay while the
-    /// monitor is still the picker's (its empty named workspace and special
-    /// stay until the fill gives them back). The bar can then flow in above
+    /// monitor is still the picker's (its empty named workspace stays
+    /// until the fill gives it back). The bar can then flow in above
     /// the wallpaper, which a full-screen card would have covered.
     fn picker_card_off(&mut self, out: usize) {
         self.model.panel = None;

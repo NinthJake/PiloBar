@@ -1,15 +1,15 @@
 //! The picker's screen takeover: the workspace it puts behind the picker on
 //! the invoking monitor, the bar it hides, and the calls that put both back.
 //!
-//! Two workspaces are involved, and both are needed: Hyprland draws a
-//! monitor's *active* workspace and then a shown special workspace over it
-//! (the render path draws the workspace's windows, the special dim and then
-//! the special workspaces), so an empty special alone leaves the user's
-//! windows on screen. The picker therefore shows its own special workspace
-//! (the state `hyprctl -j monitors` reports while the picker owns the monitor)
-//! *and* switches the active workspace to an empty named one, which is what
-//! actually takes the windows away. Neither enters the normal numbering, and
-//! Hyprland destroys both when the picker gives the monitor back.
+//! Switching the monitor's active workspace to an empty named one is what takes
+//! the user's windows away. It does not enter the normal numbering, and
+//! Hyprland destroys it when the picker gives the monitor back. A special
+//! workspace the user had open is drawn over that one, so it is put away too
+//! and shown again on close.
+//!
+//! The picker shows no special workspace of its own: Hyprland dims a monitor
+//! that shows one (`decoration:dim_special`, 0.2 by default), which would
+//! darken the wallpaper on the way in and out, and that option is the user's.
 //!
 //! The decision is pure — what the monitor showed before is captured once, on
 //! open, and [`restore`] turns it back into the dispatchers to run on close —
@@ -42,7 +42,7 @@ pub fn unique_name() -> String {
 pub struct PickerScreen {
     /// The output the picker took.
     pub monitor: String,
-    /// The picker's own workspace/special name for this takeover
+    /// The picker's own workspace name for this takeover
     /// (`pilo-picker-<pid>`), as written down in the state file.
     pub name: String,
     /// The workspace it showed, as a dispatcher selector (`3`, `name:code`).
@@ -65,23 +65,25 @@ pub fn special_arg(full: &str) -> Option<String> {
     Some(full.strip_prefix("special:").unwrap_or("").to_string())
 }
 
-/// The dispatchers that give the monitor to the picker: the picker's special
-/// workspace, then an empty named workspace under it.
+/// The dispatchers that give the monitor to the picker: the user's special
+/// workspace put away, if one is shown, then an empty named workspace.
 pub fn open_calls(s: &PickerScreen) -> Vec<String> {
     if s.monitor.is_empty() {
         return Vec::new();
     }
-    let name = s.takeover_name();
-    vec![
-        format!("m:set_special_workspace({name:?})"),
-        format!("m:set_workspace({:?})", format!("name:{name}")),
-    ]
+    let mut calls = Vec::new();
+    if s.special.is_some() {
+        calls.push("m:set_special_workspace(nil)".to_string());
+    }
+    let name = format!("name:{}", s.takeover_name());
+    calls.push(format!("m:set_workspace({name:?})"));
+    calls
 }
 
 /// The whole transition as one `hyprctl eval`, against the monitor named once:
 /// two processes would let a frame render between the calls — on open the
-/// picker's special over the user's windows, on close theirs over the picker's
-/// empty workspace.
+/// user's windows without their special, on close their special over the
+/// picker's empty workspace.
 pub fn chunk(monitor: &str, calls: &[String]) -> Option<String> {
     if monitor.is_empty() || calls.is_empty() {
         return None;
@@ -108,16 +110,11 @@ pub struct Restore {
 }
 
 /// The dispatchers that give the monitor back: the workspace it showed, then
-/// its special workspace exactly as it was — shown again if it was, cleared
-/// if it was not (the picker's own special is what is showing meanwhile, and
-/// it is empty, so the workspace coming back first shows nothing over it).
+/// its special workspace exactly as it was — shown again if it was, else none.
 ///
-/// The order is the one that cannot show the user's windows under the picker's
-/// empty special longer than the switch itself: the workspace comes back under
-/// the special, and the special's own state replaces it at once. Both
-/// statements ride one `hyprctl eval` ([`chunk`]), so no frame renders between
-/// them; T30 runs this after the fill has landed the wallpaper and the bar, so
-/// the switch is the last thing the user sees.
+/// Both statements ride one `hyprctl eval` ([`chunk`]), so no frame renders
+/// between them; T30 runs this after the fill has landed the wallpaper and the
+/// bar, so the switch is the last thing the user sees.
 pub fn restore(s: &PickerScreen) -> Restore {
     if s.monitor.is_empty() {
         return Restore {
@@ -217,8 +214,8 @@ fn picker_made(full: &str, kind: &str, name: Option<&str>) -> bool {
     }
 }
 
-/// Whether these are the picker's own workspace and special: what a monitor
-/// left behind by a killed pilo still shows.
+/// Whether these are the picker's own workspace (or, from a pilo
+/// that still used one, special): what a monitor left behind by a killed pilo still shows.
 fn on_picker(s: &PickerScreen, workspace: &str, special: &str) -> bool {
     picker_made(workspace, "name:", Some(&s.name))
         || picker_made(special, "special:", Some(&s.name))
@@ -230,10 +227,10 @@ fn on_picker(s: &PickerScreen, workspace: &str, special: &str) -> bool {
 /// The file wins: it names the workspace and the special the monitor had
 /// before the crash, so both come back exactly. Only without it (or with a
 /// file whose monitor has since moved on) is the stateless rule used, and it
-/// is deliberately narrow: a monitor showing a workspace *and* a special with
-/// the picker's prefix (`pilo-picker-`) is pilo's (a crash leaves both, a
-/// clean close leaves neither), so it goes back to its lowest numbered
-/// workspace and the special is cleared. A workspace a user made and called
+/// is deliberately narrow: a monitor showing a workspace with the picker's
+/// prefix (`pilo-picker-`) is pilo's (only a crash leaves it), so it goes back
+/// to its lowest numbered workspace; a special with that prefix is cleared. A
+/// workspace a user made and called
 /// `pilo-picker` is theirs: pilo never makes a name without the `-<pid>`
 /// suffix, so it is never matched, let alone moved.
 pub fn recovery(
@@ -256,7 +253,7 @@ pub fn recovery(
     for (monitor, workspace, special) in screens {
         let stranded_special = picker_made(special, "special:", None);
         let mut calls = Vec::new();
-        if picker_made(workspace, "name:", None) && stranded_special {
+        if picker_made(workspace, "name:", None) {
             let back = first_normal(monitor).unwrap_or_else(|| "1".into());
             calls.push(format!("m:set_workspace({back:?})"));
         }
@@ -437,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_shows_the_pickers_special_and_an_empty_workspace_under_it() {
+    fn opening_shows_an_empty_workspace_and_no_special_of_the_pickers() {
         let s = screen(None, false);
         let name = s.takeover_name();
         assert!(
@@ -445,15 +442,16 @@ mod tests {
             "the name carries the pid, so no user workspace is called it: {name}"
         );
         let calls = open_calls(&s);
+        assert_eq!(
+            calls,
+            vec![format!("m:set_workspace({:?})", format!("name:{name}"))],
+            "a special of the picker's own would make Hyprland dim the monitor"
+        );
+        // The user's special is put away, so it does not stay over the picker's
+        // workspace.
+        let calls = open_calls(&screen(Some("scratchpad"), false));
         assert_eq!(calls.len(), 2, "{calls:?}");
-        assert!(
-            calls[0].contains(&format!("set_special_workspace({name:?})")),
-            "the picker's own special workspace is what monitors -j shows: {calls:?}"
-        );
-        assert!(
-            calls[1].contains(&format!("set_workspace({:?})", format!("name:{name}"))),
-            "the empty workspace under it is what hides the windows: {calls:?}"
-        );
+        assert_eq!(calls[0], "m:set_special_workspace(nil)");
         // Nothing at all when there is no monitor to take.
         assert!(open_calls(&PickerScreen::default()).is_empty());
     }
@@ -475,7 +473,7 @@ mod tests {
         );
         // Even the prefix on its own is the user's to use: pilo's names carry
         // the `-<pid>` separator, so an empty named `pilo-picker` was never
-        // one of its takeovers (a crash leaves the workspace *and* its special).
+        // one of its takeovers.
         assert!(
             recovery(
                 None,
@@ -498,15 +496,11 @@ mod tests {
             .is_empty(),
             "a special called exactly pilo-picker is not the picker's either"
         );
-        // What a crash does leave is the workspace and the special with the
-        // separator, and that monitor is put back.
+        // What a crash does leave is the workspace with the separator, and that
+        // monitor is put back.
         let plan = recovery(
             None,
-            &[(
-                "DP-1".into(),
-                "name:pilo-picker-4242".into(),
-                "special:pilo-picker-4242".into(),
-            )],
+            &[("DP-1".into(), "name:pilo-picker-4242".into(), String::new())],
             &first,
         );
         assert_eq!(plan.len(), 1, "{plan:?}");
@@ -515,18 +509,13 @@ mod tests {
             "the picker's own workspace is moved back: {:?}",
             plan[0].calls
         );
-        assert!(
-            plan[0].calls[1].contains("set_special_workspace(nil)"),
-            "and its special cleared: {:?}",
-            plan[0].calls
-        );
+        assert_eq!(plan[0].calls.len(), 1, "no special to clear: {:?}", plan[0]);
     }
 
     #[test]
     fn a_transition_is_one_compositor_round_trip() {
-        // Two processes could let a frame render between the calls: on open
-        // the picker's special over the user's windows, on close theirs over
-        // the picker's empty workspace.
+        // Two processes could let a frame render between the calls: on close
+        // the user's special over the picker's empty workspace.
         let s = screen(Some("scratchpad"), false);
         let open = chunk(&s.monitor, &open_calls(&s)).expect("one chunk");
         let back = chunk(&s.monitor, &restore(&s).calls).expect("one chunk");

@@ -216,14 +216,13 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   shuffle appear on mouse movement, stay while the pointer is over them and go
   again (`Gallery::moved`); keys do not bring them out. `panels::wallpaper::scene`
   is pure (`View`), so stills and timing need no compositor. While it is open the picker owns the invoking
-  monitor (`app::picker_screen`): that output shows a special workspace and
-  sits on an empty named one under it, both named `pilo-picker-<pid>`
-  (`config::PICKER_WORKSPACE` is the prefix, plus the process id, so no user
-  workspace or special — not `picker`, not even exactly `pilo-picker` — is
-  ever moved or cleared). Both are
-  needed — Hyprland draws the active workspace *below* a shown special, so the
-  special alone leaves the user's windows on screen and the empty named
-  workspace is what takes them away. Only that output's bar goes: its own
+  monitor (`app::picker_screen`): that output switches to an empty named
+  workspace, `pilo-picker-<pid>` (`config::PICKER_WORKSPACE` is the prefix,
+  plus the process id, so no user workspace — not `picker`, not even exactly
+  `pilo-picker` — is ever moved), which takes the user's windows away. A
+  special workspace the user had open is put away with it and shown again on
+  close. The picker shows none of its own: Hyprland dims a monitor that shows
+  one (`decoration:dim_special`, 0.2 by default), a brightness step. Only that output's bar goes: its own
   `Out::picker_away` slide (maxed with the auto-hide slide) takes it away and
   its exclusive zone to -1, while every other monitor keeps its bar, its strip
   and its input. A bar that was auto-hidden before the picker opened is put
@@ -245,13 +244,11 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   startup: a monitor a killed pilo left on the name the file recorded comes
   back from that file, exactly as the user had
   it; only with no usable file does the stateless rule apply, and it moves a
-  monitor only when it shows the picker's workspace *and* its special, both
-  with the `pilo-picker-` prefix (a crash
-  leaves both, a clean close neither, so a user workspace of that name is
-  never touched) — back to its lowest numbered workspace, special cleared.
-  Each transition is *one* `hyprctl eval` (a called function holding
-  `local m = hl.get_monitor(…); m:set_special_workspace(…); m:set_workspace(…)`),
-  so no frame can render between the special and the workspace.
+  monitor only when it shows a workspace with the `pilo-picker-` prefix (only
+  a crash leaves one) — back to its lowest numbered workspace; a special with
+  that prefix is cleared. Each transition is *one* `hyprctl eval` (a called
+  function holding `local m = hl.get_monitor(…); …`), so no frame can render
+  between the special and the workspace.
   Opening is that grow reversed (`app::picker_open`, `panels::wallpaper::
   opening`): the first frame is the wallpaper layer's own pixels over the whole
   output, which shrink into the card's live seat; the rest fades in from u 0.4.
@@ -263,7 +260,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   layer's pixels until the gallery's sharp copy has faded in, has failed, or
   the card has been scrolled off the stage. With motion off, no takeover, a current picture outside
   the folder, a wallpaper change still under way or no layer pixels, the picker
-  fades in as before.
+  fades in as before. The plain fade takes turns: the cards are opaque
+  before the scrim and backdrop show and stay so until they have gone
+  (`background_share`), because half-faded layers darken the middle card, which
+  is the wallpaper's own picture.
   Choosing a picture — Enter, a click on the selected card, or
   `pilo wallpaper next|set` while the picker is open — runs `app::picker_fill`:
   the change is committed to the layer first, then the selected card grows to

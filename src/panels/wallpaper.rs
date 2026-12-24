@@ -219,6 +219,11 @@ pub fn stage_progress(raw: f32, a: f32) -> f32 {
 
 /// The entrance/exit transform of a card `a` slots out at `raw`: a global
 /// scene scale `sc`, a local card scale and an opacity.
+///
+/// A card is opaque before the background starts to show
+/// ([`background_share`]), and on the way out stays opaque until it has gone:
+/// half-faded layers over each other darken what neither does alone, and the
+/// middle card is the wallpaper's own picture, so a close would dim it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Entrance {
     pub sc: f32,
@@ -232,13 +237,19 @@ impl Entrance {
         Self {
             sc: 0.94 + 0.06 * raw.clamp(0.0, 1.15),
             local: 0.94 + 0.06 * lp,
-            alpha: lp,
+            alpha: (lp * 2.0).min(1.0),
         }
     }
 
     pub fn scale(self) -> f32 {
         self.sc * self.local
     }
+}
+
+/// The scrim's and the backdrop's share of their opacity at `raw` of a plain
+/// fade: the second half of it (see [`Entrance`]).
+pub fn background_share(raw: f32) -> f32 {
+    (raw * 2.0 - 1.0).clamp(0.0, 1.0)
 }
 
 /// Scale a rect about a point the way `scene::scale_items_about` does, so the
@@ -707,7 +718,9 @@ pub fn scene(v: &View) -> PanelScene {
     let screen = Rect::new(0, 0, g.sw, g.sh);
     let applying = v.applying.as_ref();
     let t = v.raw.clamp(0.0, 1.0);
-    let share = t * applying.map_or(1.0, |a| a.fill.scrim);
+    // A grow or shrink of the card keeps it opaque over its background, so
+    // only the plain fade has to take turns.
+    let share = applying.map_or_else(|| background_share(t), |a| t * a.fill.scrim);
     let mut items: Vec<Item> = Vec::new();
 
     // The background: the blurred picture, over a plain scrim until it has
@@ -1273,7 +1286,7 @@ mod tests {
     fn a_fill_mid_entrance_starts_from_the_scaled_faded_card() {
         let g = layout(2560, 1440);
         let full = fill_start(&g, Some(1.0), 1.0);
-        let early = fill_start(&g, Some(1.0), 0.6);
+        let early = fill_start(&g, Some(1.0), 0.3);
         assert!(early.rect.w < full.rect.w && early.opacity < full.opacity);
     }
 
@@ -1293,6 +1306,17 @@ mod tests {
         }
         assert_eq!(cam.value(), 2.0);
         assert!(!cam.is_active());
+    }
+
+    #[test]
+    fn a_fade_never_shows_the_background_through_the_middle_card() {
+        for i in 0..=100 {
+            let raw = i as f32 / 100.0;
+            let through = (1.0 - Entrance::at(raw, 0.0).alpha) * background_share(raw);
+            assert_eq!(through, 0.0, "raw={raw}");
+        }
+        assert_eq!(background_share(1.0), 1.0);
+        assert_eq!(Entrance::at(0.0, 0.0).alpha, 0.0);
     }
 
     #[test]
