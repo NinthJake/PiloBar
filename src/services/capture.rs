@@ -5,8 +5,11 @@
 //! ([`start`] … [`stop`]): one request in flight per output, the next one sent
 //! no sooner than [`MIN_INTERVAL`] after the last was sent, so a 240 Hz screen
 //! is still copied at most ~30 times a second. A request is answered when the
-//! compositor next draws that output, so a screen at rest leaves it pending
-//! and nothing wakes: no timer, no copy, no redraw.
+//! compositor next draws that output. A copy that shows the same pixels as
+//! the frame on screen is not published, so the service does not feed itself:
+//! a redraw would make the compositor draw and answer the next request. An
+//! output at rest is compared once per real change and then waits on the
+//! compositor: no timer, no redraw.
 //!
 //! Everything runs on the frame thread: the protocol events are dispatched
 //! there and [`Capture::sync`] is called from `AppState::step`, so a frame
@@ -88,7 +91,9 @@ struct Shared {
     rev: Vec<u64>,
     /// The frame each output's preview cache was built at.
     cache_rev: Vec<u64>,
-    previews: Vec<HashMap<([i32; 4], String), Option<IconPx>>>,
+    /// Per output, by window rectangle and address: the output pixels it was
+    /// cropped from, and the tile (none when the window is off this output).
+    previews: Vec<HashMap<([i32; 4], String), (Option<(u32, u32, u32, u32)>, Option<IconPx>)>>,
 }
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
@@ -171,30 +176,28 @@ pub fn frame(out: usize) -> Option<Arc<Frame>> {
 
 /// The window's picture from the newest frame of `out`: cropped by its
 /// rectangle at the output scale, box-filtered to its size in the tile, and
-/// cached until a new frame lands, the rectangle changes or the tile is
-/// resized. `None` while nothing was captured, before [`set_tile`], or when
+/// cached until the window's pixels change in a new frame, its rectangle
+/// changes or the tile is resized. `None` while nothing was captured, before [`set_tile`], or when
 /// no part of the window is on that output.
 pub fn preview(out: usize, win: &Client) -> Option<IconPx> {
     let mut s = shared().lock().unwrap();
     if !s.on || out >= s.frames.len() {
         return None;
     }
-    let rev = s.rev[out];
-    if s.cache_rev[out] != rev {
-        s.cache_rev[out] = rev;
-        s.previews[out].clear();
-    }
     let rect = [win.x, win.y, win.w, win.h];
     let key = (rect, win.address.clone());
-    if let Some(p) = s.previews[out].get(&key) {
-        return p.clone();
+    if s.cache_rev[out] == s.rev[out] {
+        if let Some((_, p)) = s.previews[out].get(&key) {
+            return p.clone();
+        }
     }
     let info = s.info[out];
     let frame = s.frames[out].last();
+    let cut = frame.and_then(|f| crop(rect, (info.x, info.y, info.scale), (f.w, f.h)));
     let made = (|| {
         let tile = info.tile?;
         let frame = frame?;
-        let (x0, y0, cw, ch) = crop(rect, (info.x, info.y, info.scale), (frame.w, frame.h))?;
+        let (x0, y0, cw, ch) = cut?;
         let (dw, dh) = tile_size((x0, y0, cw, ch), tile, (frame.w, frame.h))?;
         let mut px = vec![0u32; (dw * dh) as usize];
         box_scale(&frame.px, frame.w, x0, y0, cw, ch, dw, dh, &mut px);
@@ -204,7 +207,7 @@ pub fn preview(out: usize, win: &Client) -> Option<IconPx> {
             px: Arc::new(px),
         })
     })();
-    s.previews[out].insert(key, made.clone());
+    s.previews[out].insert(key, (cut, made.clone()));
     made
 }
 
@@ -1037,10 +1040,60 @@ fn publish(
             }
         }
     }
+    // The same pixels as the frame on screen: nothing to show anew. Without
+    // this the service feeds itself at rest (a new frame repaints the
+    // overview, which makes the compositor draw, which answers the next
+    // request for ever); with it an output at rest costs one copy.
+    let same = !made && match slots.first() {
+        Some(cur) if cur.w == w && cur.h == h => {
+            let mut same = true;
+            for &[x, y, rw, rh] in fill {
+                let (x, y) = (x.max(0) as u32, y.max(0) as u32);
+                let (x1, y1) = ((x + rw.max(0) as u32).min(w), (y + rh.max(0) as u32).min(h));
+                for yy in y..y1 {
+                    let a = &cur.px[yy as usize * w as usize + x as usize..yy as usize * w as usize + x1 as usize];
+                    let b = &frame.px[yy as usize * w as usize + x as usize..yy as usize * w as usize + x1 as usize];
+                    if a != b {
+                        same = false;
+                        break;
+                    }
+                }
+                if !same {
+                    break;
+                }
+            }
+            same
+        }
+        _ => false,
+    };
+    if same {
+        return false;
+    }
+    // A window whose pixels did not change keeps its tile: the compositor
+    // reports the whole output as damaged on every frame, so the service
+    // compares each cached window's pixels itself and filters only what moved.
+    let was = std::mem::take(&mut s.previews[out]);
+    let cur = slots.last();
+    for (key, (cut, px)) in was {
+        let same = match (cut, cur) {
+            (Some((x0, y0, cw, ch)), Some(cur)) if cur.w == w && cur.h == h => {
+                let (cw, ch) = (cw as usize, ch as usize);
+                let (x0, y0) = (x0 as usize, y0 as usize);
+                (0..ch).all(|y| {
+                    let a = y0 + y;
+                    cur.px[a * w as usize + x0..a * w as usize + x0 + cw]
+                        == frame.px[a * w as usize + x0..a * w as usize + x0 + cw]
+                })
+            }
+            _ => false,
+        };
+        if same {
+            s.previews[out].insert(key, (cut, px));
+        }
+    }
     slots.push(Arc::new(frame));
     s.rev[out] += 1;
-    s.cache_rev[out] = u64::MAX;
-    s.previews[out].clear();
+    s.cache_rev[out] = s.rev[out];
     REVISION.fetch_add(1, Ordering::Relaxed);
     true
 }
