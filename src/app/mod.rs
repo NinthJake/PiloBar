@@ -52,6 +52,35 @@ pub enum Change {
     Full,
 }
 
+/// A workspace focus/move/swap chosen in the overview, run once the
+/// compositor has seen the exclusive layer give the keyboard up. Hyprland
+/// ignores focus dispatches while an exclusive layer still holds it, and the
+/// `set_keyboard_interactivity(None)` sent by `close_panel` only reaches it on
+/// the next roundtrip.
+pub struct PendingWorkspace {
+    pub action: crate::panels::workspaces::Apply,
+    pub selector: String,
+    pub monitor: String,
+    /// The monitor the chosen workspace was active on (the swap's other side).
+    pub other: String,
+}
+
+impl PendingWorkspace {
+    pub fn dispatch(&self) {
+        use crate::panels::workspaces::Apply;
+        match &self.action {
+            Apply::Focus => compositor::focus_workspace_sel(&self.selector),
+            Apply::Move => compositor::move_workspace_to_monitor(&self.selector, &self.monitor),
+            Apply::Swap(old) => compositor::swap_workspace_into(
+                &self.selector,
+                &self.monitor,
+                old,
+                &self.other,
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToastView {
     pub id: u32,
@@ -117,6 +146,8 @@ pub struct AppState {
     pub file_search: crate::file_search::FileSearch,
     /// A window to focus once the launcher has let go of the keyboard.
     pub pending_focus: Option<String>,
+    /// A workspace dispatch waiting for the overview's keyboard release.
+    pub pending_workspace: Option<PendingWorkspace>,
     pub wall: wallpaper::WallSettings,
     pub wall_loader: Option<crate::services::wallpaper::Loader>,
     /// The fade painter: blends run there, the frame loop only commits.
@@ -146,10 +177,10 @@ pub struct AppState {
     pub wall_preview_asked: Option<(usize, PathBuf, u32, u32)>,
     /// Last quick-controls revision seen, to repaint when a tile changes.
     pub quick_rev: u64,
-    /// Last capture revision seen by the workspace overview, and the tile
-    /// pixel size last handed to `capture::set_tile` for its output.
+    /// Last capture revision seen by the workspace overview, and the physical
+    /// tile pixel size last handed to `capture::set_tile` for each output.
     pub ws_capture_rev: u64,
-    pub ws_tile: Option<(usize, u32, u32)>,
+    pub ws_tile: HashMap<usize, (u32, u32)>,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
 }
@@ -207,6 +238,7 @@ impl AppState {
             notif: None,
             file_search: crate::file_search::FileSearch::new(),
             pending_focus: None,
+            pending_workspace: None,
             wall: wallpaper::WallSettings::load(),
             wall_loader: crate::services::wallpaper::Loader::spawn(),
             wall_blend: crate::services::wallpaper::Blender::spawn(),
@@ -224,7 +256,7 @@ impl AppState {
             wall_preview_asked: None,
             quick_rev: 0,
             ws_capture_rev: 0,
-            ws_tile: None,
+            ws_tile: HashMap::new(),
             dash_off: Vec::new(),
         };
         // A previous pilo may have been killed while the picker owned a
@@ -588,7 +620,7 @@ impl AppState {
         let was_open = self.model.panel == Some(Panel::Workspaces);
         if !was_open {
             crate::services::capture::start();
-            self.ws_tile = None;
+            self.ws_tile.clear();
             self.ws_capture_rev = crate::services::capture::revision();
             self.model.ws_monitor = name.clone();
             self.model.ws_tiles = crate::panels::workspaces::tiles(&self.model.comp, &name);
@@ -644,10 +676,10 @@ impl AppState {
             return;
         }
         let out_idx = self.model.panel_out;
-        let Some((sw, sh)) = self
+        let Some((sw, sh, scale)) = self
             .outs
             .get(out_idx)
-            .map(|o| (o.screen_w.max(1), o.screen_h.max(1)))
+            .map(|o| (o.screen_w.max(1), o.screen_h.max(1), o.sc()))
         else {
             return;
         };
@@ -660,31 +692,64 @@ impl AppState {
             aspect,
         );
         if layout.tile_w > 0 && layout.tile_h > 0 {
-            let key = (out_idx, layout.tile_w, layout.tile_h);
-            if self.ws_tile != Some(key) {
-                crate::services::capture::set_tile(out_idx, (layout.tile_w, layout.tile_h));
-                self.ws_tile = Some(key);
+            // Capture's tile is the pixel size the whole-output picture is
+            // filtered to: the overview draws it on this output's buffer, so
+            // its physical pixels are the logical tile times this scale.
+            let tile = (
+                ((layout.tile_w as f32 * scale).round() as u32).max(1),
+                ((layout.tile_h as f32 * scale).round() as u32).max(1),
+            );
+            // A preview comes from the output showing the tile's workspace;
+            // each queried output needs its tile size set before preview().
+            let mut queried: Vec<usize> = Vec::new();
+            for tile in &self.model.ws_tiles {
+                let Some(name) = tile.on.as_deref() else {
+                    continue;
+                };
+                if let Some(i) = self
+                    .outs
+                    .iter()
+                    .position(|o| o.connected && o.name == name)
+                {
+                    if !queried.contains(&i) {
+                        queried.push(i);
+                    }
+                }
+            }
+            for i in queried {
+                if self.ws_tile.get(&i) != Some(&tile) {
+                    crate::services::capture::set_tile(i, tile);
+                    self.ws_tile.insert(i, tile);
+                }
             }
         }
         self.fetch_ws_previews();
     }
 
     /// Copy the latest captured previews into the overview's window cards.
-    /// Cheap until the capture revision moves; the frames stay owned by the
-    /// capture worker and only their `Arc` is shared.
+    /// Only a tile whose workspace is shown on a connected output has a
+    /// frame to crop from (from that output, not the invoking one); a hidden
+    /// workspace keeps the plain placeholder. Cheap until the capture
+    /// revision moves; the frames stay owned by the capture worker and only
+    /// their `Arc` is shared.
     fn fetch_ws_previews(&mut self) {
         if self.model.panel != Some(Panel::Workspaces) {
             return;
         }
-        let out_idx = self.model.panel_out;
-        let crate::model::Model { comp, ws_tiles, .. } = &mut self.model;
+        let Self { outs, model, .. } = self;
+        let crate::model::Model { comp, ws_tiles, .. } = model;
         for tile in ws_tiles.iter_mut() {
+            let source = tile
+                .on
+                .as_deref()
+                .and_then(|name| outs.iter().position(|o| o.connected && o.name == name));
             for w in tile.windows.iter_mut() {
-                w.preview = comp
-                    .clients
-                    .iter()
-                    .find(|c| c.address == w.address)
-                    .and_then(|c| crate::services::capture::preview(out_idx, c));
+                w.preview = source.and_then(|out_idx| {
+                    comp.clients
+                        .iter()
+                        .find(|c| c.address == w.address)
+                        .and_then(|c| crate::services::capture::preview(out_idx, c))
+                });
             }
         }
     }
@@ -693,7 +758,7 @@ impl AppState {
     /// gone (its close fade is over, or it closed instantly).
     fn stop_workspaces(&mut self) {
         crate::services::capture::stop();
-        self.ws_tile = None;
+        self.ws_tile.clear();
         for tile in &mut self.model.ws_tiles {
             for w in &mut tile.windows {
                 w.preview = None;
@@ -744,16 +809,16 @@ impl AppState {
         );
         let other = tile.on.clone().unwrap_or_default();
         let selector = tile.selector.clone();
+        // The overview holds keyboard focus exclusively until the close has
+        // gone through a roundtrip; run the dispatch from the frame loop
+        // (like the launcher's pending focus) once the compositor has seen it.
+        self.pending_workspace = Some(PendingWorkspace {
+            action,
+            selector,
+            monitor,
+            other,
+        });
         self.close_panel();
-        match action {
-            crate::panels::workspaces::Apply::Focus => compositor::focus_workspace_sel(&selector),
-            crate::panels::workspaces::Apply::Move => {
-                compositor::move_workspace_to_monitor(&selector, &monitor)
-            }
-            crate::panels::workspaces::Apply::Swap(old) => {
-                compositor::swap_workspace_into(&selector, &monitor, &old, &other)
-            }
-        }
     }
 
     pub fn on_output_named(&mut self, idx: usize) {
