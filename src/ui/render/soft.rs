@@ -253,13 +253,54 @@ fn ramp(len: u32, reach: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Composite `color` (premultiplied) at coverage `a` (0..=256) over `d`.
-#[inline]
-fn over(d: u32, rb: u32, ag: u32, alpha: u32, a: u32) -> u32 {
-    let keep = 256 - ((alpha * a) >> 8);
-    let lo = ((d & 0x00ff00ff) * keep + rb * a) >> 8 & 0x00ff00ff;
-    let hi = (((d >> 8) & 0x00ff00ff) * keep + ag * a) & 0xff00ff00;
-    lo | hi
+/// Both 16-bit lanes over 255, rounded; each holds at most 255 × 255.
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    let t = x + 0x0080_0080;
+    ((t + ((t >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
+}
+
+/// The colour at alpha `sa` over the premultiplied `d`. `rb` and `ag` are the
+/// straight colour with 255 for its alpha, so multiplying by `sa` premultiplies
+/// it; no channel's two halves can add past 255, and an opaque `d` stays so.
+#[inline(always)]
+fn over(d: u32, rb: u32, ag: u32, sa: u32) -> u32 {
+    let keep = 255 - sa;
+    let lo = div255(rb * sa) + div255((d & 0x00ff_00ff) * keep);
+    let hi = div255(ag * sa) + div255(((d >> 8) & 0x00ff_00ff) * keep);
+    lo | hi << 8
+}
+
+/// One run of a shadow's row: `cov` is the coverage along x, `v` down y.
+#[inline(always)]
+fn shade_run(
+    dst: &mut [u32],
+    cov: &[u32],
+    v: u32,
+    (rb, ag, alpha): (u32, u32, u32),
+    dither: &[u16; 4],
+    x: usize,
+) {
+    for (i, (d, &h)) in dst.iter_mut().zip(cov).enumerate() {
+        // The alpha in 256ths of a level, dithered to whole ones, so the
+        // falloff has no steps.
+        let fine = (alpha * ((h * v) >> 4)) >> 4;
+        let sa = (fine + dither[(x + i) & 3] as u32) >> 8;
+        *d = over(*d, rb, ag, sa);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn shade_run_avx2(
+    dst: &mut [u32],
+    cov: &[u32],
+    v: u32,
+    color: (u32, u32, u32),
+    dither: &[u16; 4],
+    x: usize,
+) {
+    shade_run(dst, cov, v, color, dither, x);
 }
 
 /// The soft shadow of the slanted box `rect`, shifted down `dy`, fading out
@@ -273,7 +314,7 @@ pub fn shadow(buf: &mut Buf, rect: Rect, skew: f32, blur: f32, dy: f32, color: [
     }
     let across = ramp(wide, reach);
     let down = ramp(rect.h, reach);
-    // Straight colour, scaled per pixel by the coverage.
+    // Straight colour, premultiplied per pixel by the alpha there.
     let rb = (color[0] as u32) << 16 | color[2] as u32;
     let ag = 0x00ff_0000 | color[1] as u32;
     let alpha = color[3] as u32;
@@ -313,11 +354,13 @@ pub fn shadow(buf: &mut Buf, rect: Rect, skew: f32, blur: f32, dy: f32, color: [
             }
             let dst = &mut buf.px[row + a as usize..row + b as usize];
             let cov = &across[(a - left) as usize..(b - left) as usize];
-            for (i, (d, &h)) in dst.iter_mut().zip(cov).enumerate() {
-                // Dithered in the coverage, so the falloff has no steps.
-                let c = (h * v + dither[(a as usize + i) & 3] as u32) >> 8;
-                *d = over(*d, rb, ag, alpha, c);
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: the feature was just seen.
+                unsafe { shade_run_avx2(dst, cov, v, (rb, ag, alpha), dither, a as usize) };
+                continue;
             }
+            shade_run(dst, cov, v, (rb, ag, alpha), dither, a as usize);
         }
     }
 }
@@ -384,5 +427,29 @@ mod tests {
         let steps: Vec<u32> = (30..60).map(|x| red(x, 70)).collect();
         assert!(steps.windows(2).all(|w| w[1] <= w[0] + 1), "{steps:?}");
         assert!(steps[29] < 210 && steps[0] >= 254, "{steps:?}");
+    }
+
+    #[test]
+    fn a_translucent_shadow_keeps_premultiplied_pixels() {
+        let card = Rect::new(60, 40, 80, 60);
+        for bg in [0xffff_ffff, 0xff80_8080, 0, 0x8040_2010] {
+            for color in [[0, 0, 0, 140], [200, 40, 40, 140], [255, 255, 255, 255]] {
+                let mut fb = Framebuf::new(200, 160);
+                fb.view().fill(bg);
+                shadow(&mut fb.view(), card, 20.0, 34.0, 14.0, color);
+                let bad = fb.count_where(|p| {
+                    let a = p >> 24;
+                    let above = [16, 8, 0].iter().any(|s| (p >> s) & 0xff > a);
+                    above || a < bg >> 24
+                });
+                assert_eq!(bad, 0, "{color:?} on {bg:08x}");
+            }
+        }
+        // A red shadow at about half alpha is half red, not full.
+        let mut fb = Framebuf::new(200, 160);
+        shadow(&mut fb.view(), card, 0.0, 30.0, 40.0, [255, 0, 0, 128]);
+        let p = fb.pixel(100, 120);
+        assert_eq!(p >> 24, (p >> 16) & 0xff, "{p:08x}");
+        assert!((110..=129).contains(&(p >> 24)), "{p:08x}");
     }
 }
