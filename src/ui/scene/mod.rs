@@ -332,9 +332,22 @@ fn draw_shared(items: &[Item], buf: &mut Buf) {
         .into_iter()
         .map(std::sync::Mutex::new)
         .collect();
+    // The rows each item can touch, so a band passes over the rest. A pixel
+    // of slack for soft edges.
+    let rows: Vec<(u32, u32)> = items
+        .iter()
+        .map(|i| {
+            let r = item_extent(i);
+            (r.y.saturating_sub(2), r.bottom().saturating_add(2))
+        })
+        .collect();
     pool::run(bands.len(), &|i| {
         let mut band = bands[i].lock().unwrap();
-        items.iter().for_each(|item| draw(item, &mut band));
+        for (item, &(y0, y1)) in items.iter().zip(&rows) {
+            if y0 < band.h && y1 > band.y0 {
+                draw(item, &mut band);
+            }
+        }
     });
 }
 
