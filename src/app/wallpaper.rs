@@ -1177,8 +1177,8 @@ impl AppState {
         if self.model.panel != Some(Panel::Wallpaper) {
             // A prefetched picture belongs to the previous picker session.
             self.drop_wall_preview();
-            // The picker takes the monitor: its own special workspace over an
-            // empty named one behind it, and this output's bar away — only
+            // The picker takes the monitor: an empty named workspace in place of
+            // the user's windows, and this output's bar away — only
             // this one, since the other monitors keep their bars. All of it is
             // put back by `leave_picker_screen` when the picker closes.
             let bar_hidden = self.hidden;

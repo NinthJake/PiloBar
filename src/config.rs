@@ -550,8 +550,8 @@ pub const WALLPAPER_MINUTES: u32 = 5;
 /// number, nothing can be on it, and Hyprland destroys it as soon as the
 /// picker gives the monitor back. This is only the prefix: each takeover
 /// appends its process id (`pilo-picker-<pid>`), so no user workspace is ever
-/// called it, and a user workspace or special simply called `picker` or
-/// `pilo-picker` must never be one pilo moves, hides or clears.
+/// called it, and a user workspace simply called `picker` or
+/// `pilo-picker` must never be one pilo moves.
 pub const PICKER_WORKSPACE: &str = "pilo-picker";
 /// The picker's full-bleed scrim under the card: black at this alpha, so the
 /// real wallpaper layer behind reads as a dimmed picture, the card stays the
