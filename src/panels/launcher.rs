@@ -788,7 +788,9 @@ fn clip_rows(items: &mut Vec<Item>, rows: &std::ops::Range<u32>) {
         Item::Rect { rect, .. }
         | Item::Text { rect, .. }
         | Item::Icon { rect, .. }
-        | Item::Image { rect, .. } => rect.y >= rows.start && rect.bottom() <= rows.end,
+        | Item::Image { rect, .. }
+        | Item::Backdrop { rect, .. }
+        | Item::Shadow { rect, .. } => rect.y >= rows.start && rect.bottom() <= rows.end,
         Item::Shape { .. } | Item::Line { .. } => true,
     });
 }

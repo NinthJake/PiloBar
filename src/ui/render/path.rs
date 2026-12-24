@@ -1194,7 +1194,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn shoulder_is_filled_not_gapped() {
         // The concave fillet region between bar bottom and bump side must be
@@ -1245,12 +1244,7 @@ mod tests {
         // with fractional coordinates, both in their own 2 px padded grid.
         let cases: Vec<Vec<P>> = vec![
             round_rect_outline(10.0, 8.0, 400.0, 150.0, [28.0; 4]),
-            vec![
-                (12.3, 7.7),
-                (430.2, 7.9),
-                (418.9, 320.4),
-                (0.4, 320.1),
-            ],
+            vec![(12.3, 7.7), (430.2, 7.9), (418.9, 320.4), (0.4, 320.1)],
             vec![(2.5, 2.5), (33.25, 2.75), (30.0, 40.5), (1.0, 38.0)],
         ];
         for outline in &cases {
@@ -1274,12 +1268,7 @@ mod tests {
     #[test]
     fn fast_outline_render_matches_ab_glyph_and_blend_cov() {
         use crate::ui::render::fb::{premul, Framebuf};
-        let outline = vec![
-            (12.3, 7.7),
-            (430.2, 7.9),
-            (418.9, 320.4),
-            (0.4, 320.1),
-        ];
+        let outline = vec![(12.3, 7.7), (430.2, 7.9), (418.9, 320.4), (0.4, 320.1)];
         let (ox, oy) = (-2.0f32, 5.0f32);
         let (w, h) = (434usize, 318usize);
         let color = [0, 0, 0, 26];
@@ -1299,9 +1288,12 @@ mod tests {
             for x in 0..w {
                 let cov = coverage[y * w + x];
                 if cov != 0 {
-                    reference
-                        .view()
-                        .blend_cov((oxi + x as i32) as u32, (oyi + y as i32) as u32, src, cov as u8);
+                    reference.view().blend_cov(
+                        (oxi + x as i32) as u32,
+                        (oyi + y as i32) as u32,
+                        src,
+                        cov as u8,
+                    );
                 }
             }
         }
@@ -1324,11 +1316,8 @@ mod tests {
         let mut fb = Framebuf::new(32, 12);
         for y in 0..12 {
             for x in 0..32 {
-                fb.view().blend(
-                    x,
-                    y,
-                    [(20 + x * 3) as u8, (30 + y * 11) as u8, 40, 255],
-                );
+                fb.view()
+                    .blend(x, y, [(20 + x * 3) as u8, (30 + y * 11) as u8, 40, 255]);
             }
         }
         let mut reference = fb.clone();
@@ -1408,9 +1397,7 @@ mod tests {
                 }
                 edge += 1;
                 for (i, sh) in [(0, 16usize), (1, 8), (2, 0)] {
-                    let want = srgb_encode(
-                        srgb_decode(bg[i]) * (1.0 - c) + srgb_decode(fg[i]) * c,
-                    );
+                    let want = srgb_encode(srgb_decode(bg[i]) * (1.0 - c) + srgb_decode(fg[i]) * c);
                     let got = ((p >> sh) & 0xFF) as f64;
                     let e = (got - want).abs();
                     if e > max_err {
@@ -1468,8 +1455,7 @@ mod tests {
                                 let p = fb.pixel(x, y);
                                 for sh in [16, 8, 0] {
                                     let ch = |v: u32| (v >> sh) & 0xFF;
-                                    let (lo, hi) =
-                                        (ch(bg).min(ch(full)), ch(bg).max(ch(full)));
+                                    let (lo, hi) = (ch(bg).min(ch(full)), ch(bg).max(ch(full)));
                                     assert!(
                                         (lo..=hi).contains(&ch(p)),
                                         "{d} px alpha {alpha} border {border:?} ({x},{y}): {} outside {lo}..={hi}",
@@ -1547,7 +1533,11 @@ mod tests {
             2.0,
             [255, 255, 255, 255],
         );
-        assert_eq!(fb.pixel(28, 28), premul([28, 28, 29, 255]), "hole stays clear");
+        assert_eq!(
+            fb.pixel(28, 28),
+            premul([28, 28, 29, 255]),
+            "hole stays clear"
+        );
         assert_eq!(fb.pixel(1, 28), 0xFFFF_FFFF, "ring body is solid white");
         assert_eq!(fb.pixel(28, 54), 0xFFFF_FFFF, "bottom ring body");
         // A pixel on the outer rim is partially covered, not hard-edged.
@@ -1660,9 +1650,8 @@ unsafe fn blend_span_avx2(span: &mut [u32], sa: u32, sr: u32, sg: u32, sb: u32) 
     let zero = _mm256_setzero_si256();
     let one = _mm256_set1_epi16(1);
     let inv_v = _mm256_set1_epi16(inv as i16);
-    let sc = _mm256_set1_epi64x(
-        (sb as i64) | (sg as i64) << 16 | (sr as i64) << 32 | (sa as i64) << 48,
-    );
+    let sc =
+        _mm256_set1_epi64x((sb as i64) | (sg as i64) << 16 | (sr as i64) << 32 | (sa as i64) << 48);
     let src_px = _mm256_set1_epi32((sa << 24 | sr << 16 | sg << 8 | sb) as i32);
     let c257 = _mm256_set1_epi16(257);
     let div255 = |x: __m256i| -> __m256i {
@@ -1724,8 +1713,7 @@ fn blend_span_px(span: &mut [u32], sa: u32, sr: u32, sg: u32, sb: u32) {
         let one = _mm_set1_epi16(1);
         let inv_v = _mm_set1_epi16(inv as i16);
         let sc = _mm_setr_epi16(
-            sb as i16, sg as i16, sr as i16, sa as i16, sb as i16, sg as i16, sr as i16,
-            sa as i16,
+            sb as i16, sg as i16, sr as i16, sa as i16, sb as i16, sg as i16, sr as i16, sa as i16,
         );
         let c257 = _mm_set1_epi16(257);
         let div255 = |x: __m128i| -> __m128i {
@@ -1806,7 +1794,7 @@ pub fn fill_round_rect(buf: &mut Buf, r: Rect, radii: [f32; 4], color: [u8; 4]) 
         let y1 = r.bottom().min(buf.h).max(y0);
         let stride = buf.stride as usize;
         for y in y0..y1 {
-            blend_span(&mut buf.px, stride, y, x0, x1, color);
+            blend_span(&mut buf.px, stride, y - buf.top, x0, x1, color);
         }
         return;
     }
@@ -2006,14 +1994,7 @@ pub fn fill_round_rect_border(buf: &mut Buf, r: Rect, radii: [f32; 4], width: f3
     }
     let w = width.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0);
     if let Some(rad) = full_circle_radius(r.w, r.h, radii) {
-        fill_circle_ring(
-            buf,
-            r.x as f32 + rad,
-            r.y as f32 + rad,
-            rad,
-            rad - w,
-            color,
-        );
+        fill_circle_ring(buf, r.x as f32 + rad, r.y as f32 + rad, rad, rad - w, color);
         return;
     }
     let outer = round_rect_outline(r.x as f32, r.y as f32, r.w as f32, r.h as f32, radii);
@@ -2162,10 +2143,7 @@ impl FastRaster {
                         self.add(linestart as isize + xi as isize, d * s);
                     }
                     let a2 = a1 + (x1i - x0i - 3) as f32 * s;
-                    self.add(
-                        linestart as isize + (x1i - 1) as isize,
-                        d * (1.0 - a2 - am),
-                    );
+                    self.add(linestart as isize + (x1i - 1) as isize, d * (1.0 - a2 - am));
                 }
                 self.add(linestart as isize + x1i as isize, d * am);
             }
@@ -2258,11 +2236,15 @@ fn raster_blend(
         let sg = (src >> 8) & 0xFF;
         let sb = src & 0xFF;
         let stride = buf.stride as usize;
+        let top = buf.top;
         let px = &mut buf.px[..];
         let mut acc = 0.0f32;
         let words = rz.words;
         for y in 0..h {
             let gy = oyi + y as i32;
+            if gy >= by1 {
+                break;
+            }
             let in_rows = gy >= by0 && gy < by1;
             let row_off = y * w;
             let row_bits = &rz.bits[y * words..(y + 1) * words];
@@ -2277,7 +2259,7 @@ fn raster_blend(
                             blend_run(
                                 px,
                                 stride,
-                                gy as u32,
+                                gy as u32 - top,
                                 gx0 as u32,
                                 gx1 as u32,
                                 a,

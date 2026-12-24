@@ -82,6 +82,25 @@ pub enum Item {
         width: f32,
         color: Rgba,
     },
+    /// The picker's background: two small prepared pictures (already blurred
+    /// and shaded), mixed by `t` (0 = `from`) and stretched over `rect`.
+    Backdrop {
+        rect: Rect,
+        from: IconPx,
+        to: IconPx,
+        t: f32,
+        opacity: f32,
+    },
+    /// The soft shadow of the slanted box `rect` (`rect` and `skew` as in
+    /// [`Item::Image`]), shifted down `dy` and fading out over `blur` px.
+    /// Nothing is drawn well inside the box: the card goes on top.
+    Shadow {
+        rect: Rect,
+        skew: f32,
+        blur: f32,
+        dy: f32,
+        color: Rgba,
+    },
 }
 
 #[derive(Clone)]
