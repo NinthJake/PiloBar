@@ -163,7 +163,9 @@ fn shift_item(mut it: Item, dx: i32, dy: i32) -> Option<Item> {
         Item::Rect { rect, .. }
         | Item::Text { rect, .. }
         | Item::Icon { rect, .. }
-        | Item::Image { rect, .. } => {
+        | Item::Image { rect, .. }
+        | Item::Backdrop { rect, .. }
+        | Item::Shadow { rect, .. } => {
             *rect = shift_rect(*rect, dx, dy)?;
         }
         Item::Shape { points, .. } => {

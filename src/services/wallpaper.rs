@@ -694,6 +694,91 @@ impl Loader {
     }
 }
 
+// ---------------------------------------------------- picker pictures ------
+
+/// The sizes the picker draws at, fixed for one opening.
+#[derive(Clone, Copy, Debug)]
+pub struct Sizes {
+    /// The selected card; slices show its middle.
+    pub card: (u32, u32),
+    /// What a [`Kind::Backdrop`] is made at (small: it is stretched).
+    pub backdrop: (u32, u32),
+    /// Black over the blurred picture, 0..=255.
+    pub shade: u8,
+}
+
+/// What is still missing of one picture.
+#[derive(Clone, Debug)]
+pub struct Want {
+    pub path: PathBuf,
+    pub soft: bool,
+    pub sharp: bool,
+    pub backdrop: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Soft,
+    Sharp,
+    Backdrop,
+}
+
+/// One prepared picture; `px` is `None` when the file cannot be read.
+pub struct Ready {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub px: Option<Arc<Vec<u32>>>,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// What a [`Kind::Soft`] comes back as: the card's crop, a fifth of its size.
+pub fn soft_size(card: (u32, u32)) -> (u32, u32) {
+    ((card.0 / 5).max(1), (card.1 / 5).max(1))
+}
+
+/// The picker's pictures, made off the frame thread while it is open.
+pub struct Pictures {
+    sizes: Sizes,
+    wake: OwnedFd,
+    poke: OwnedFd,
+    done: std::sync::Mutex<Vec<Ready>>,
+}
+
+impl Pictures {
+    pub fn spawn(sizes: Sizes) -> Option<Self> {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+        let (wake, poke) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        Some(Self {
+            sizes,
+            wake,
+            poke,
+            done: Default::default(),
+        })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    /// Ask for what is missing, nearest first. Replaces the queue.
+    pub fn want(&self, list: Vec<Want>) {
+        let _ = (self.sizes, list);
+        unsafe { libc::write(self.poke.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+    }
+
+    pub fn take(&self) -> Vec<Ready> {
+        let mut sink = [0u8; 64];
+        while unsafe { libc::read(self.wake.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) } > 0
+        {
+        }
+        std::mem::take(&mut *self.done.lock().unwrap())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

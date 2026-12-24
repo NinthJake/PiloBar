@@ -218,7 +218,7 @@ pub fn shift_x(items: &mut Vec<Item>, dx: i32) {
                 (rect.x as i32 + dx, rect.w as i32)
             }
             Item::Image { rect, .. } => (rect.x as i32 + dx, rect.w as i32),
-            Item::Shape { .. } | Item::Line { .. } => (i32::MAX, 0),
+            Item::Shape { .. } | Item::Line { .. } | Item::Backdrop { .. } | Item::Shadow { .. } => (i32::MAX, 0),
         };
         if x != i32::MAX {
             let right = x + w;
@@ -254,7 +254,7 @@ pub fn shift_x(items: &mut Vec<Item>, dx: i32) {
                             c.x = c.x.saturating_sub(visible.saturating_sub(rect.w));
                         }
                     }
-                    Item::Shape { .. } | Item::Line { .. } => {}
+                    Item::Shape { .. } | Item::Line { .. } | Item::Backdrop { .. } | Item::Shadow { .. } => {}
                 }
                 keep.push(it);
                 continue;
@@ -264,7 +264,7 @@ pub fn shift_x(items: &mut Vec<Item>, dx: i32) {
                     rect.x = x as u32;
                 }
                 Item::Image { rect, .. } => rect.x = x as u32,
-                Item::Shape { .. } | Item::Line { .. } => {}
+                Item::Shape { .. } | Item::Line { .. } | Item::Backdrop { .. } | Item::Shadow { .. } => {}
             }
             keep.push(it);
             continue;

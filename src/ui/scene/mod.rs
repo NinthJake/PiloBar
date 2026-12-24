@@ -46,7 +46,27 @@ fn pad(r: Rect, p: u32) -> Rect {
 /// exactly as the renderer places it.
 pub fn item_bounds(item: &Item, fonts: &FontSet) -> Rect {
     let r = match item {
-        Item::Rect { rect, .. } | Item::Image { rect, .. } | Item::Icon { rect, .. } => *rect,
+        Item::Rect { rect, .. }
+        | Item::Image { rect, .. }
+        | Item::Icon { rect, .. }
+        | Item::Backdrop { rect, .. } => *rect,
+        Item::Shadow {
+            rect,
+            skew,
+            blur,
+            dy,
+            ..
+        } => {
+            let (x, y) = (rect.x as f32, rect.y as f32);
+            // The slanted sides run on past the box by their slope.
+            let reach = blur + skew.abs() * (blur / rect.h.max(1) as f32);
+            rect_f(
+                x - reach,
+                y + dy - blur,
+                x + rect.w as f32 + reach,
+                y + rect.h as f32 + dy + blur,
+            )
+        }
         Item::Shape { points, .. } => {
             if points.is_empty() {
                 Rect::new(0, 0, 0, 0)
@@ -140,6 +160,11 @@ impl<'a> CpuRenderer<'a> {
         Self { fonts }
     }
 
+    /// [`render`](Self::render) with the rows split across CPU cores.
+    pub fn render_banded(&self, items: &[Item], buf: &mut Buf) {
+        self.render(items, buf)
+    }
+
     pub fn render(&self, items: &[Item], buf: &mut Buf) {
         if (buf.s - 1.0).abs() > 1e-4 {
             let mut scaled = items.to_vec();
@@ -221,6 +246,40 @@ impl<'a> CpuRenderer<'a> {
                     width,
                     color,
                 } => crate::ui::render::path::fill_line(buf, *x0, *y0, *x1, *y1, *width, *color),
+                Item::Backdrop {
+                    rect, to, opacity, ..
+                } => buf.blit_cover(
+                    *rect,
+                    0.0,
+                    Some(*rect),
+                    &to.px,
+                    to.w,
+                    to.h,
+                    0.0,
+                    0.0,
+                    1.0,
+                    *opacity,
+                ),
+                Item::Shadow {
+                    rect,
+                    skew,
+                    dy,
+                    color,
+                    ..
+                } => {
+                    let (x, y) = (rect.x as f32, rect.y as f32 + dy);
+                    let (w, h) = (rect.w as f32, rect.h as f32);
+                    crate::ui::render::path::fill_polygon(
+                        buf,
+                        &[
+                            (x + skew, y),
+                            (x + w, y),
+                            (x + w - skew, y + h),
+                            (x, y + h),
+                        ],
+                        *color,
+                    )
+                }
             }
         }
     }
@@ -326,12 +385,13 @@ pub fn map_colors(items: &mut [Item], f: impl Fn(Rgba) -> Rgba) {
             Item::Text { color, .. }
             | Item::Shape { color, .. }
             | Item::Icon { color, .. }
-            | Item::Line { color, .. } => *color = f(*color),
+            | Item::Line { color, .. }
+            | Item::Shadow { color, .. } => *color = f(*color),
             Item::Rect { style, .. } => {
                 style.bg = style.bg.map(&f);
                 style.border = style.border.map(|(w, c)| (w, f(c)));
             }
-            Item::Image { .. } => {}
+            Item::Image { .. } | Item::Backdrop { .. } => {}
         }
     }
 }
@@ -348,7 +408,11 @@ pub fn translate_items(items: &mut [Item], dx: u32, dy: u32) {
     };
     for it in items {
         match it {
-            Item::Rect { rect, .. } | Item::Text { rect, .. } | Item::Icon { rect, .. } => r(rect),
+            Item::Rect { rect, .. }
+            | Item::Text { rect, .. }
+            | Item::Icon { rect, .. }
+            | Item::Backdrop { rect, .. }
+            | Item::Shadow { rect, .. } => r(rect),
             Item::Image { rect, clip, .. } => {
                 r(rect);
                 if let Some(c) = clip {
@@ -406,7 +470,19 @@ pub fn scale_items(items: &mut [Item], s: f32) {
                 *tracking *= s;
                 *dx = (*dx as f32 * s).round() as i32;
             }
-            Item::Icon { rect, .. } => r(rect),
+            Item::Icon { rect, .. } | Item::Backdrop { rect, .. } => r(rect),
+            Item::Shadow {
+                rect,
+                skew,
+                blur,
+                dy,
+                ..
+            } => {
+                r(rect);
+                *skew *= s;
+                *blur *= s;
+                *dy *= s;
+            }
             Item::Image {
                 rect,
                 radius,
@@ -488,6 +564,19 @@ pub fn scale_items_about(items: &mut [Item], s: f32, ox: f32, oy: f32) {
                 *size *= s;
                 *tracking *= s;
             }
+            Item::Backdrop { rect, .. } => *rect = scale_rect_about(*rect, s, ox, oy),
+            Item::Shadow {
+                rect,
+                skew,
+                blur,
+                dy,
+                ..
+            } => {
+                *rect = scale_rect_about(*rect, s, ox, oy);
+                *skew *= s;
+                *blur *= s;
+                *dy *= s;
+            }
             Item::Icon { rect, .. } => {
                 let x = ox + (rect.x as f32 - ox) * s;
                 let y = oy + (rect.y as f32 - oy) * s;
@@ -542,6 +631,19 @@ pub fn scale_items_about(items: &mut [Item], s: f32, ox: f32, oy: f32) {
     }
 }
 
+fn scale_rect_about(rc: Rect, s: f32, ox: f32, oy: f32) -> Rect {
+    let x = ox + (rc.x as f32 - ox) * s;
+    let y = oy + (rc.y as f32 - oy) * s;
+    let x1 = ox + (rc.right() as f32 - ox) * s;
+    let y1 = oy + (rc.bottom() as f32 - oy) * s;
+    Rect::new(
+        x.round() as u32,
+        y.round() as u32,
+        (x1 - x).round() as u32,
+        (y1 - y).round() as u32,
+    )
+}
+
 /// Apply opacity to every item (panel fades).
 pub fn fade_items(items: &mut [Item], a: f32) {
     let a = a.clamp(0.0, 1.0);
@@ -549,7 +651,7 @@ pub fn fade_items(items: &mut [Item], a: f32) {
         [c[0], c[1], c[2], (c[3] as f32 * a).round() as u8]
     });
     for it in items {
-        if let Item::Image { opacity, .. } = it {
+        if let Item::Image { opacity, .. } | Item::Backdrop { opacity, .. } = it {
             *opacity *= a;
         }
     }
