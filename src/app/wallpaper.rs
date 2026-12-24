@@ -420,7 +420,6 @@ impl AppState {
                     }
                 }
                 // The picker makes its own pictures now.
-                Done::Thumb { .. } => {}
             }
         }
     }

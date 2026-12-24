@@ -14,10 +14,6 @@ use memmap2::MmapMut;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 
-/// Picker thumbnail size (3:5, tall and slim like the carousel panels).
-pub const THUMB_W: u32 = 360;
-pub const THUMB_H: u32 = 600;
-
 pub enum Job {
     /// Decode `path` cover-scaled to `w`×`h` for output `out`.
     Full {
@@ -35,8 +31,6 @@ pub enum Job {
         h: u32,
         out: usize,
     },
-    /// Square thumbnails for the picker, in order.
-    Thumbs(Vec<PathBuf>),
     /// Cover-scale the middle of a picture already decoded (the one on
     /// screen) to the launcher's strip. `key` comes back with it.
     Strip {
@@ -63,10 +57,6 @@ pub enum Done {
         px: Option<Arc<Vec<u32>>>,
         w: u32,
         h: u32,
-    },
-    Thumb {
-        path: PathBuf,
-        px: Option<Arc<Vec<u32>>>,
     },
     Strip {
         key: (usize, u32, u32),
@@ -142,32 +132,43 @@ pub fn decode(data: &[u8]) -> Option<Image> {
         });
     }
     if data.starts_with(b"\x89PNG") {
-        let opts = DecoderOptions::default()
-            .png_set_strip_to_8bit(true)
-            .png_set_add_alpha_channel(true);
-        let mut d = zune_png::PngDecoder::new_with_options(data, opts);
-        let px = d.decode_raw().ok()?;
-        let (w, h) = d.get_dimensions()?;
-        let rgba = match d.get_colorspace()? {
-            ColorSpace::RGBA => px,
-            ColorSpace::RGB => px
-                .chunks_exact(3)
-                .flat_map(|c| [c[0], c[1], c[2], 255])
-                .collect(),
-            ColorSpace::LumaA => px
-                .chunks_exact(2)
-                .flat_map(|c| [c[0], c[0], c[0], c[1]])
-                .collect(),
-            ColorSpace::Luma => px.iter().flat_map(|&l| [l, l, l, 255]).collect(),
-            _ => return None,
-        };
-        return (rgba.len() == w * h * 4).then(|| Image {
-            w: w as u32,
-            h: h as u32,
-            rgba,
-        });
+        return decode_png(data);
     }
     None
+}
+
+/// Row by row, so a large or 16-bit picture is never held twice over. An
+/// interlaced one has no rows to hand out and is decoded whole.
+fn decode_png(data: &[u8]) -> Option<Image> {
+    let mut d = png::Decoder::new(data);
+    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = d.read_info().ok()?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    let interlaced = reader.info().interlaced;
+    let widen_into = |out: &mut Vec<u8>, row: &[u8], color| match color {
+        png::ColorType::Rgba => out.extend_from_slice(row),
+        png::ColorType::Rgb => {
+            out.extend(row.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]))
+        }
+        png::ColorType::GrayscaleAlpha => {
+            out.extend(row.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]))
+        }
+        _ => out.extend(row.iter().flat_map(|&l| [l, l, l, 255])),
+    };
+    let color = reader.output_color_type().0;
+    let len = w as usize * h as usize * 4;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(len).ok()?;
+    if interlaced {
+        let mut px = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut px).ok()?;
+        widen_into(&mut rgba, &px, color);
+    } else {
+        while let Some(row) = reader.next_row().ok()? {
+            widen_into(&mut rgba, row.data(), color);
+        }
+    }
+    (rgba.len() == len).then_some(Image { w, h, rgba })
 }
 
 /// Scale `img` to a `size`×`size` square, cropping the longer side to the
@@ -213,47 +214,50 @@ pub fn cover_square(img: &Image, size: u32) -> Vec<u32> {
     out
 }
 
-fn thumb_cache(path: &Path) -> Option<PathBuf> {
-    cache_file(path, &format!("{THUMB_W}x{THUMB_H}"))
-}
-
 /// Where a scaled copy of `path` is kept, keyed by the file as it is now.
-fn cache_file(path: &Path, what: &str) -> Option<PathBuf> {
+fn cache_file(dir: &Path, path: &Path, what: &str) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(path).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
     meta.len().hash(&mut h);
     meta.modified().ok()?.hash(&mut h);
+    Some(dir.join(format!("{:016x}-{what}.raw", h.finish())))
+}
+
+/// Where the picker's scaled copies are kept.
+fn cache_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join(format!("pilo/thumbs/{:016x}-{what}.raw", h.finish())))
+    Some(base.join("pilo/thumbs"))
 }
 
-fn thumb(path: &Path) -> Option<Arc<Vec<u32>>> {
-    let cache = thumb_cache(path);
-    if let Some(bytes) = cache.as_ref().and_then(|c| std::fs::read(c).ok()) {
-        if bytes.len() == (THUMB_W * THUMB_H * 4) as usize {
-            return Some(Arc::new(
-                bytes
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect(),
-            ));
+/// Sharp copies are a few MB each, so only the most recently used are kept.
+const SHARP_CACHE_BYTES: u64 = 192 << 20;
+
+/// Remove the sharp copies used longest ago until the rest fit in `cap`.
+fn trim_sharp(dir: &Path, cap: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("-sharp-"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut total = 0;
+    for (_, len, path) in files {
+        total += len;
+        if total > cap {
+            let _ = std::fs::remove_file(path);
         }
     }
-    let img = decode(&std::fs::read(path).ok()?)?;
-    let px = cover_scale(&img.rgba, img.w, img.h, THUMB_W, THUMB_H);
-    if let Some(c) = cache {
-        if let Some(dir) = c.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
-        let _ = std::fs::write(c, bytes);
-    }
-    Some(Arc::new(px))
 }
 
 /// The middle of the opaque premultiplied `src` (`sw`×`sh`) that has the
@@ -662,15 +666,6 @@ impl Loader {
                             }
                             poke();
                         }
-                        Job::Thumbs(paths) => {
-                            for path in paths {
-                                let px = thumb(&path);
-                                if done_tx.send(Done::Thumb { path, px }).is_err() {
-                                    return;
-                                }
-                                poke();
-                            }
-                        }
                     }
                 }
             })
@@ -822,12 +817,70 @@ fn scaled(img: &Image, size: (u32, u32)) -> Pixels {
     }
 }
 
-fn load(path: &Path) -> Option<Image> {
-    decode(&std::fs::read(path).ok()?)
+/// How many pixels of pictures the picker's threads decode at once. A decode
+/// holds several bytes a pixel, so four large ones side by side cost hundreds
+/// of MB; a picture over the budget is decoded alone.
+const DECODE_PIXELS: u64 = 20_000_000;
+
+#[derive(Default)]
+struct Budget {
+    used: std::sync::Mutex<u64>,
+    freed: std::sync::Condvar,
 }
 
-/// A soft copy on disk: width and height, then the pixels.
-fn read_soft(cache: &Path, want: (u32, u32)) -> Option<Pixels> {
+/// A decoded picture's share of the budget, given back when it is dropped.
+struct Loaded<'a> {
+    image: Image,
+    _share: Share<'a>,
+}
+
+struct Share<'a>(&'a Budget, u64);
+
+impl Budget {
+    fn take(&self, pixels: u64) -> Share<'_> {
+        let mut used = self.used.lock().unwrap();
+        while *used > 0 && *used + pixels > DECODE_PIXELS {
+            used = self.freed.wait(used).unwrap();
+        }
+        *used += pixels;
+        Share(self, pixels)
+    }
+
+    fn load(&self, path: &Path) -> Option<Loaded<'_>> {
+        let data = std::fs::read(path).ok()?;
+        let share = self.take(pixels(&data));
+        Some(Loaded {
+            image: decode(&data)?,
+            _share: share,
+        })
+    }
+}
+
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap() -= self.1;
+        self.0.freed.notify_all();
+    }
+}
+
+/// The size in pixels the picture's header gives, 0 when it cannot be read.
+fn pixels(data: &[u8]) -> u64 {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let mut d = zune_jpeg::JpegDecoder::new(data);
+        return match d.decode_headers().ok().and_then(|()| d.dimensions()) {
+            Some((w, h)) => w as u64 * h as u64,
+            None => 0,
+        };
+    }
+    if data.starts_with(b"\x89PNG") && data.len() >= 24 {
+        let be = |i: usize| u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        return be(16) as u64 * be(20) as u64;
+    }
+    0
+}
+
+/// A scaled copy on disk: width and height, then the pixels.
+fn read_copy(cache: &Path, want: (u32, u32)) -> Option<Pixels> {
     let bytes = std::fs::read(cache).ok()?;
     let word = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
     if bytes.len() < 8 {
@@ -846,7 +899,7 @@ fn read_soft(cache: &Path, want: (u32, u32)) -> Option<Pixels> {
 
 /// Written aside and renamed into place: two threads or a killed pilo never
 /// leave half a file under the name that is read.
-fn write_soft(cache: &Path, soft: &Pixels) {
+fn write_copy(cache: &Path, soft: &Pixels) {
     let Some(dir) = cache.parent() else { return };
     let _ = std::fs::create_dir_all(dir);
     let mut bytes = Vec::with_capacity(8 + soft.px.len() * 4);
@@ -881,6 +934,8 @@ struct Queue {
 
 struct Work {
     sizes: Sizes,
+    cache: Option<PathBuf>,
+    budget: Budget,
     queue: std::sync::Mutex<Queue>,
     more: std::sync::Condvar,
     poke: OwnedFd,
@@ -936,16 +991,20 @@ impl Work {
 
     fn make(&self, task: &mut Task) {
         let path = task.path.clone();
-        let mut img = None;
+        let cached = |what: &str, size: (u32, u32)| {
+            let dir = self.cache.as_deref()?;
+            cache_file(dir, &path, &format!("{what}-{}x{}", size.0, size.1))
+        };
+        let mut img: Option<Loaded> = None;
         if task.soft || task.backdrop {
             let size = soft_size(self.sizes.card);
-            let cache = cache_file(&path, &format!("soft-{}x{}", size.0, size.1));
-            let mut soft = cache.as_deref().and_then(|c| read_soft(c, size));
+            let cache = cached("soft", size);
+            let mut soft = cache.as_deref().and_then(|c| read_copy(c, size));
             if soft.is_none() {
-                img = load(&path);
-                soft = img.as_ref().map(|i| scaled(i, size));
+                img = self.budget.load(&path);
+                soft = img.as_ref().map(|i| scaled(&i.image, size));
                 if let (Some(c), Some(s)) = (cache.as_deref(), soft.as_ref()) {
-                    write_soft(c, s);
+                    write_copy(c, s);
                 }
                 // The picture is decoded: its sharp copy is nearly free now,
                 // and waiting for its turn would decode it again.
@@ -972,14 +1031,26 @@ impl Work {
             if let Some(b) = backdrop {
                 self.give(&path, Kind::Backdrop, b);
             }
-            if img.is_none() && task.sharp {
-                img = load(&path);
-            }
-        } else if task.sharp {
-            img = load(&path);
         }
         if task.sharp {
-            let sharp = img.as_ref().map(|i| scaled(i, self.sizes.card));
+            let cache = cached("sharp", self.sizes.card);
+            let mut sharp = cache.as_deref().and_then(|c| {
+                let copy = read_copy(c, self.sizes.card)?;
+                // Used now: the last to be trimmed.
+                if let Ok(f) = std::fs::File::options().write(true).open(c) {
+                    let _ = f.set_modified(std::time::SystemTime::now());
+                }
+                Some(copy)
+            });
+            if sharp.is_none() {
+                if img.is_none() {
+                    img = self.budget.load(&path);
+                }
+                sharp = img.as_ref().map(|i| scaled(&i.image, self.sizes.card));
+                if let (Some(c), Some(s)) = (cache.as_deref(), sharp.as_ref()) {
+                    write_copy(c, s);
+                }
+            }
             self.give(&path, Kind::Sharp, sharp);
         }
     }
@@ -994,6 +1065,11 @@ pub struct Pictures {
 
 impl Pictures {
     pub fn spawn(sizes: Sizes) -> Option<Self> {
+        Self::spawn_in(sizes, cache_dir())
+    }
+
+    /// [`spawn`](Self::spawn) with the copies kept in `cache`.
+    fn spawn_in(sizes: Sizes, cache: Option<PathBuf>) -> Option<Self> {
         let mut fds = [0i32; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
             return None;
@@ -1001,6 +1077,8 @@ impl Pictures {
         let (wake, poke) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         let work = Arc::new(Work {
             sizes,
+            cache,
+            budget: Default::default(),
             queue: Default::default(),
             more: Default::default(),
             poke,
@@ -1009,13 +1087,16 @@ impl Pictures {
             .map_or(1, |n| n.get() / 3)
             .clamp(1, 4);
         let started = (0..count)
-            .filter(|_| {
+            .filter(|&i| {
                 let work = work.clone();
                 std::thread::Builder::new()
                     .name("pilo-pictures".into())
                     .spawn(move || {
                         // Behind the frame that is being drawn.
                         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) };
+                        if let (0, Some(dir)) = (i, work.cache.as_deref()) {
+                            trim_sharp(dir, SHARP_CACHE_BYTES);
+                        }
                         work.run()
                     })
                     .is_ok()
@@ -1261,6 +1342,37 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_of_png_decodes_to_rgba() {
+        use png::{BitDepth, ColorType};
+        let file = |color, depth, data: &[u8]| {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, 2, 1);
+            enc.set_color(color);
+            enc.set_depth(depth);
+            enc.write_header().unwrap().write_image_data(data).unwrap();
+            out
+        };
+        let rgba = |f: Vec<u8>| decode(&f).unwrap().rgba;
+        let deep: Vec<u8> = [1u8, 2, 3, 4, 5, 6].iter().flat_map(|&v| [v, 99]).collect();
+        assert_eq!(
+            rgba(file(ColorType::Rgb, BitDepth::Sixteen, &deep)),
+            [1, 2, 3, 255, 4, 5, 6, 255]
+        );
+        assert_eq!(
+            rgba(file(
+                ColorType::GrayscaleAlpha,
+                BitDepth::Eight,
+                &[7, 8, 9, 10]
+            )),
+            [7, 7, 7, 8, 9, 9, 9, 10]
+        );
+        assert_eq!(
+            rgba(file(ColorType::Grayscale, BitDepth::Eight, &[7, 9])),
+            [7, 7, 7, 255, 9, 9, 9, 255]
+        );
+    }
+
+    #[test]
     fn garbage_does_not_decode() {
         assert!(decode(b"not an image").is_none());
         assert!(decode(&[0xFF, 0xD8, 0, 0]).is_none());
@@ -1291,7 +1403,6 @@ mod tests {
     fn pictures_come_in_the_asked_sizes_and_small_ones_are_not_blown_up() {
         let dir = std::env::temp_dir().join(format!("pilo-pics-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("XDG_CACHE_HOME", &dir);
         let (big, small, bad) = (
             dir.join("big.png"),
             dir.join("small.png"),
@@ -1305,7 +1416,7 @@ mod tests {
             backdrop: (64, 36),
             shade: 176,
         };
-        let pictures = Pictures::spawn(sizes).unwrap();
+        let pictures = Pictures::spawn_in(sizes, Some(dir.join("cache"))).unwrap();
         let all = |path: &PathBuf| Want {
             path: path.clone(),
             soft: true,
@@ -1336,6 +1447,53 @@ mod tests {
             assert!(got.iter().filter(|r| r.path == bad).all(|r| r.px.is_none()));
         }
         drop(pictures);
+        let sharp = std::fs::read_dir(dir.join("cache"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("-sharp-"))
+            .count();
+        assert_eq!(sharp, 2, "the readable pictures' sharp copies are kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sharp_copies_used_longest_ago_are_trimmed_first() {
+        let dir = std::env::temp_dir().join(format!("pilo-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        for (name, age) in [
+            ("a-sharp-1", 30),
+            ("b-sharp-1", 10),
+            ("c-sharp-1", 20),
+            ("d-soft-1", 90),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, [0u8; 100]).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+        trim_sharp(&dir, 250);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["b-sharp-1", "c-sharp-1", "d-soft-1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_over_the_decode_budget_waits_until_it_is_alone() {
+        let budget = Budget::default();
+        let small = budget.take(1);
+        std::thread::scope(|s| {
+            let big = s.spawn(|| drop(budget.take(DECODE_PIXELS * 2)));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!big.is_finished());
+            drop(small);
+            big.join().unwrap();
+        });
     }
 }

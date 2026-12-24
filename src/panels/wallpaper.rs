@@ -406,8 +406,12 @@ fn surface(rect: Rect, color: Rgba) -> Item {
 /// A picture's sources as they are now.
 #[derive(Clone, Default)]
 pub struct Picture {
+    /// A few dozen pixels of the same crop, there before anything is decoded.
+    pub tiny: Option<IconPx>,
     /// The small copy of the same crop.
     pub soft: Option<IconPx>,
+    /// How far the soft copy has faded in over what stood for it.
+    pub soft_t: f32,
     /// The copy at the selected card's size.
     pub sharp: Option<IconPx>,
     /// How far the sharp copy has faded in over the soft one.
@@ -521,6 +525,40 @@ fn crossfade(op: f32, t: f32) -> (f32, f32) {
     (op * (1.0 - t) / (1.0 - sharp).max(1e-6), sharp)
 }
 
+/// A card with nothing of its picture yet: its own shape in a tonal fill, with
+/// a faint picture mark, so that it reads as one still to come.
+fn stand_in(items: &mut Vec<Item>, rect: Rect, s: &Slot, opacity: f32) {
+    let tk = theme::t();
+    let (x, y, w, h) = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
+    let from = items.len();
+    items.push(polygon(
+        [
+            (x + s.skew, y),
+            (x + w, y),
+            (x + w - s.skew, y + h),
+            (x, y + h),
+        ],
+        tk.surface_container_high,
+    ));
+    // Two hills, the mark sized to fit a slice too.
+    let u = (s.w * 0.6).min(h * 0.16) / 2.0;
+    let (cx, base) = (x + w / 2.0, y + h / 2.0 + u * 0.5);
+    let ink = theme::mix(tk.surface_container_high, tk.on_surface, 0.16);
+    for (left, peak, right, up) in [(-1.0, -0.35, 0.3, 1.0), (-0.1, 0.45, 1.0, 0.7)] {
+        let top = (cx + peak * u, base - up * u);
+        items.push(polygon(
+            [
+                top,
+                top,
+                (cx + right * u, base),
+                (cx + left * u, base),
+            ],
+            ink,
+        ));
+    }
+    scene::fade_items(&mut items[from..], opacity);
+}
+
 /// `alpha` is the card's entrance, taken into the pictures' opacity here: a
 /// fade laid over both layers afterwards would break [`crossfade`]'s sum.
 fn card(
@@ -543,31 +581,28 @@ fn card(
     let sharp_done = picture.sharp.is_some() && picture.sharp_t >= 1.0;
     let op = s.opacity * alpha;
     let t = picture.sharp_t.clamp(0.0, 1.0);
-    let (soft_op, sharp_op) = match (&picture.soft, &picture.sharp) {
-        (Some(_), Some(_)) => crossfade(op, t),
-        _ => (op, op * t),
-    };
-    match (&picture.soft, &picture.sharp) {
-        (Some(soft), _) if !sharp_done => {
-            items.push(image(soft.clone(), rect, pan, s.skew, soft_op));
+    if !sharp_done {
+        // `under` is the opacity left to what is below the sharp copy.
+        let under = match picture.sharp {
+            Some(_) => crossfade(op, t).0,
+            None => op,
+        };
+        let soft_t = match picture.soft {
+            Some(_) => picture.soft_t.clamp(0.0, 1.0),
+            None => 0.0,
+        };
+        let (stand, soft) = crossfade(under, soft_t);
+        if soft_t < 1.0 {
+            match picture.tiny {
+                Some(tiny) => items.push(image(tiny, rect, pan, s.skew, stand)),
+                None => stand_in(items, rect, s, stand),
+            }
         }
-        (None, None) => {
-            // Nothing decoded yet: the card's own shape in a tonal fill.
-            let (x, y, w, h) = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
-            items.push(polygon(
-                [
-                    (x + s.skew, y),
-                    (x + w, y),
-                    (x + w - s.skew, y + h),
-                    (x, y + h),
-                ],
-                theme::t().surface_container_high,
-            ));
-            let last = items.len() - 1;
-            scene::fade_items(&mut items[last..], alpha);
+        if let Some(px) = picture.soft {
+            items.push(image(px, rect, pan, s.skew, soft));
         }
-        _ => {}
     }
+    let sharp_op = op * t;
     if let Some(sharp) = picture.sharp {
         items.push(image(sharp, rect, pan, s.skew, sharp_op));
     }
@@ -977,7 +1012,9 @@ mod tests {
                 let s = g.slot(d);
                 for t in [0.0, 0.5, 0.99, 1.0] {
                     let picture = Picture {
+                        tiny: None,
                         soft: Some(px.clone()),
+                        soft_t: 1.0,
                         sharp: Some(px.clone()),
                         sharp_t: t,
                     };

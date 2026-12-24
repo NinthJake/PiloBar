@@ -86,7 +86,9 @@ fn picker_frame_times() {
     let card = (g.card_w as u32, g.card_h as u32);
     let pictures: Vec<Picture> = (0..COUNT as u32)
         .map(|i| Picture {
+            tiny: None,
             soft: Some(picture(card.0 / 5, card.1 / 5, i)),
+            soft_t: 1.0,
             sharp: Some(picture(card.0, card.1, i)),
             sharp_t: 1.0,
         })
@@ -274,6 +276,8 @@ fn picker_stills() {
                 .clone();
             Picture {
                 soft: None,
+                tiny: None,
+                soft_t: 1.0,
                 sharp: Some(sharp),
                 sharp_t: 1.0,
             }
