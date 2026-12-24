@@ -302,6 +302,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   - The threads decode at most `DECODE_PIXELS` at once (a larger picture goes
     alone), and PNGs are read row by row: 4 large decodes side by side, or one
     16-bit 8K PNG read whole, cost hundreds of MB.
+  Landing copies fade one part of the stage at a time (`Gallery::release`:
+  the middle card, then the left slices, then the right), because a frame
+  repaints the box around what changes; before the opening shows any card
+  they are simply there. An `Item::Image` marked `opaque` at full opacity lets
+  `render_banded` skip what it covers, and an arrived `Item::Backdrop`
+  (`replace`) writes as over nothing, so the surface is not cleared first.
   The soft and sharp copies of a see-through slice share its opacity
   (`panels::wallpaper::crossfade`), entrance alpha included, so the fade
   between them does not change its brightness. The controls only react to
