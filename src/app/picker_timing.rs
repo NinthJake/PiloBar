@@ -108,7 +108,19 @@ fn picker_frame_times() {
         load.trim()
     );
     let full = Rect::new(0, 0, sw, sh);
-    for (name, script) in SCRIPTS {
+    // The same again with every card's sharp copy half way over the soft one.
+    let mid: Vec<Picture> = pictures
+        .iter()
+        .map(|p| Picture {
+            sharp_t: 0.5,
+            ..p.clone()
+        })
+        .collect();
+    let runs = SCRIPTS
+        .iter()
+        .map(|&(name, script)| (name.to_string(), script, &pictures))
+        .chain(SCRIPTS.iter().map(|&(name, script)| (format!("{name}, fading"), script, &mid)));
+    for (name, script, pictures) in runs {
         let mut times = Vec::new();
         let mut painted = Vec::new();
         for _round in 0..3 {
@@ -174,7 +186,7 @@ fn picker_frame_times() {
                     owed[slot] = Rect::new(0, 0, 0, 0);
                     let mut buf = Buf::new(&mut bufs[slot], sw, sh, sw);
                     let mut clipped = buf.clipped(repaint);
-                    if !matches!(built.items.first(), Some(Item::Backdrop { opacity, .. }) if *opacity >= 1.0)
+                    if !matches!(built.items.first(), Some(Item::Backdrop { replace: true, .. }))
                     {
                         clipped.fill(0);
                     }
@@ -195,7 +207,7 @@ fn picker_frame_times() {
         times.sort_by(f64::total_cmp);
         let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
         println!(
-            "{name:16} frames {:4}  median {:6.2} ms  p95 {:6.2} ms  max {:6.2} ms  over 4.2 ms {:3.0}%  repaint {:3.0}%",
+            "{name:24} frames {:4}  median {:6.2} ms  p95 {:6.2} ms  max {:6.2} ms  over 4.2 ms {:3.0}%  repaint {:3.0}%",
             times.len(),
             at(0.5),
             at(0.95),
@@ -243,7 +255,7 @@ fn picker_frame_times() {
                 });
                 // The whole output changes on every frame of it.
                 let mut buf = Buf::new(&mut bufs[frame % 2], sw, sh, sw);
-                if !matches!(built.items.first(), Some(Item::Backdrop { opacity, .. }) if *opacity >= 1.0)
+                if !matches!(built.items.first(), Some(Item::Backdrop { replace: true, .. }))
                 {
                     buf.clipped(full).fill(0);
                 }
@@ -254,13 +266,123 @@ fn picker_frame_times() {
         times.sort_by(f64::total_cmp);
         let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
         println!(
-            "{name:16} frames {:4}  median {:6.2} ms  p95 {:6.2} ms  max {:6.2} ms",
+            "{name:24} frames {:4}  median {:6.2} ms  p95 {:6.2} ms  max {:6.2} ms",
             times.len(),
             at(0.5),
             at(0.95),
             at(1.0),
         );
     }
+}
+
+/// The sharp copies of the seven cards on the stage landing at once with the
+/// camera at rest: the frames until every fade is over.
+#[test]
+#[ignore = "a benchmark, run by name"]
+fn picker_landing_times() {
+    use crate::services::wallpaper::{Kind, Ready};
+    let (sw, sh) = (2560u32, 1440u32);
+    let fonts = fonts();
+    let g = layout(sw, sh);
+    let card = (g.card_w as u32, g.card_h as u32);
+    let paths: Vec<PathBuf> = (0..COUNT)
+        .map(|i| PathBuf::from(format!("/walls/Folder/picture-number-{i}.jpg")))
+        .collect();
+    let stage: Vec<usize> = (-3..=3).map(|j: isize| j.rem_euclid(COUNT as isize) as usize).collect();
+    let ready = |i: usize, kind: Kind, w: u32, h: u32| Ready {
+        path: paths[i].clone(),
+        kind,
+        px: Some(picture(w, h, i as u32).px.to_vec().into()),
+        w,
+        h,
+    };
+    let bd = picture(sw / 8, sh / 8, 1);
+    let mut times = Vec::new();
+    let mut area = 0.0;
+    for _round in 0..6 {
+        let mut gallery = super::gallery::Gallery::default();
+        for &i in &stage {
+            gallery.keep_for_timing(&paths[i]);
+            gallery.receive(ready(i, Kind::Soft, card.0 / 5, card.1 / 5));
+        }
+        gallery.release(&paths, 0.0, true);
+        let mut bufs = [vec![0u32; (sw * sh) as usize], vec![0u32; (sw * sh) as usize]];
+        let full = Rect::new(0, 0, sw, sh);
+        let mut owed = [full, full];
+        let mut prev: Vec<Item> = Vec::new();
+        let mut frame = 0;
+        loop {
+            if frame == 2 {
+                for &i in &stage {
+                    gallery.receive(ready(i, Kind::Sharp, card.0, card.1));
+                }
+            }
+            if frame > 2 {
+                gallery.advance_for_timing(1.0 / 240.0, &g);
+            }
+            gallery.release(&paths, 0.0, false);
+            let started = Instant::now();
+            let pictures = |i: usize| gallery.picture(&paths[i]);
+            let built = scene(&View {
+                fonts: &fonts,
+                sw,
+                sh,
+                paths: &paths,
+                root: Path::new("/walls"),
+                sel: 0,
+                scroll: 0.0,
+                raw: 1.0,
+                picture: &pictures,
+                backdrop: Some(Backdrop {
+                    from: bd.clone(),
+                    to: bd.clone(),
+                    t: 1.0,
+                    opacity: 1.0,
+                }),
+                controls: Controls::default(),
+                applying: None,
+            });
+            let changed = if prev.is_empty() {
+                Some(full)
+            } else {
+                damage(&prev, &built.items, &fonts)
+            };
+            if let Some(changed) = changed {
+                let slot = frame % 2;
+                for o in &mut owed {
+                    *o = if o.w == 0 {
+                        changed
+                    } else {
+                        Rect::union(*o, changed)
+                    };
+                }
+                let repaint = Rect::intersect(owed[slot], full);
+                owed[slot] = Rect::new(0, 0, 0, 0);
+                let mut buf = Buf::new(&mut bufs[slot], sw, sh, sw);
+                CpuRenderer::new(&fonts).render_banded(&built.items, &mut buf.clipped(repaint));
+                if frame > 2 {
+                    times.push(started.elapsed().as_secs_f64() * 1000.0);
+                    area += repaint.w as f64 * repaint.h as f64 / (sw * sh) as f64;
+                }
+            }
+            prev = built.items;
+            frame += 1;
+            if frame > 3 && !gallery.is_active() {
+                break;
+            }
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+    println!(
+        "{:24} frames {:4}  median {:6.2} ms  p95 {:6.2} ms  max {:6.2} ms  repaint {:3.0}%",
+        "landing at rest",
+        times.len(),
+        at(0.5),
+        at(0.95),
+        at(1.0),
+        100.0 * area / times.len() as f64,
+    );
 }
 
 fn real(path: &Path, w: u32, h: u32) -> IconPx {

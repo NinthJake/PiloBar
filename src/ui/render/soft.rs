@@ -36,10 +36,12 @@ pub fn backdrop(
     sh: u32,
     t: u32,
     opacity: f32,
+    replace: bool,
 ) {
     let n = sw as usize * sh as usize;
     let keep = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
-    if n == 0 || from.len() < n || to.len() < n || keep == 0 {
+    let nothing = n == 0 || from.len() < n || to.len() < n || keep == 0;
+    if nothing && !replace {
         return;
     }
     let x0 = rect.x.max(buf.x0);
@@ -50,6 +52,13 @@ pub fn backdrop(
         return;
     }
     let len = (x1 - x0) as usize;
+    if nothing {
+        for y in y0..y1 {
+            let start = ((y - buf.top) * buf.stride + x0) as usize;
+            buf.px[start..start + len].fill(0);
+        }
+        return;
+    }
     let cols: Vec<(u32, u32, u16)> = (x0..x1).map(|x| tap(x - rect.x, rect.w, sw)).collect();
     // Each weight four times over, one per channel.
     let weights: Vec<[u16; 4]> = cols.iter().map(|c| [c.2; 4]).collect();
@@ -87,6 +96,10 @@ pub fn backdrop(
         let dst = &mut buf.px[start..start + len];
         if keep >= 256 {
             dst.copy_from_slice(&row);
+        } else if replace {
+            for (d, s) in dst.iter_mut().zip(&row) {
+                *d = mix(0, *s, keep);
+            }
         } else {
             for (d, s) in dst.iter_mut().zip(&row) {
                 *d = mix(*d, *s, keep);
@@ -411,7 +424,7 @@ mod tests {
         let mut fb = Framebuf::new(100, 40);
         let src = vec![0xff20_4060; 16 * 9];
         let rect = Rect::new(0, 0, 100, 40);
-        backdrop(&mut fb.view(), rect, &src, &src, 16, 9, 77, 1.0);
+        backdrop(&mut fb.view(), rect, &src, &src, 16, 9, 77, 1.0, false);
         assert_eq!(fb.count_where(|p| p == 0xff20_4060), 100 * 40);
     }
 

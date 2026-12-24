@@ -73,6 +73,9 @@ pub enum Item {
         /// 0..1, multiplied into the blend coverage.
         opacity: f32,
         tag: Option<Target>,
+        /// `src` has no see-through pixel, so at full opacity nothing drawn
+        /// before this shows through it (the banded renderer skips that).
+        opaque: bool,
     },
     Line {
         x0: f32,
@@ -84,12 +87,14 @@ pub enum Item {
     },
     /// The picker's background: two small prepared pictures (already blurred
     /// and shaded), mixed by `t` (0 = `from`) and stretched over `rect`.
+    /// With `replace` it writes as over an empty buffer, whatever is there.
     Backdrop {
         rect: Rect,
         from: IconPx,
         to: IconPx,
         t: f32,
         opacity: f32,
+        replace: bool,
     },
     /// The soft shadow of the slanted box `rect` (`rect` and `skew` as in
     /// [`Item::Image`]), shifted down `dy` and fading out over `blur` px.
@@ -253,6 +258,7 @@ impl Node {
                     skew: 0.0,
                     zoom: 1.12,
                     opacity: 1.0,
+                    opaque: false,
                     tag: i.tag.clone(),
                 });
             }

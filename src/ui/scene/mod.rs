@@ -178,6 +178,7 @@ impl<'a> CpuRenderer<'a> {
             scale_items(&mut scaled, buf.s);
             return self.render_banded(&scaled, &mut buf.unscaled());
         }
+        let hidden = hidden(items);
         let mut rest = items;
         while !rest.is_empty() {
             let run = rest
@@ -188,7 +189,12 @@ impl<'a> CpuRenderer<'a> {
                 self.render(&rest[..1], buf);
                 rest = &rest[1..];
             } else {
-                draw_shared(&rest[..run], buf);
+                // How many of this run's items lie under the opaque one.
+                let at = items.len() - rest.len();
+                let (core, under) = hidden.map_or((Rect::new(0, 0, 0, 0), 0), |(i, core)| {
+                    (core, i.saturating_sub(at).min(run))
+                });
+                draw_shared(&rest[..run], under, core, buf);
                 rest = &rest[run..];
             }
         }
@@ -304,9 +310,87 @@ impl<'a> CpuRenderer<'a> {
 /// Below this many pixels of boxes, sharing a run out costs more than it saves.
 const SHARE_FROM: u64 = 200_000;
 
+/// The opaque picture that hides most of what is under it: its place in the
+/// list and the box it is sure to fill. Below [`SHARE_FROM`] pixels, skipping
+/// what is under it saves nothing worth the cut.
+fn hidden(items: &[Item]) -> Option<(usize, Rect)> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match item {
+            Item::Image {
+                rect,
+                radius,
+                src,
+                clip,
+                skew,
+                opacity,
+                opaque: true,
+                ..
+            } if *opacity >= 1.0
+                && *radius <= 0.0
+                && src.w > 0
+                && src.h > 0
+                && src.px.len() >= (src.w * src.h) as usize =>
+            {
+                // The slanted sides' run, and a pixel for their rounding.
+                let side = skew.abs().ceil() as u32 + 1;
+                let core = Rect::new(
+                    rect.x + side,
+                    rect.y,
+                    rect.w.saturating_sub(2 * side),
+                    rect.h,
+                );
+                let core = clip.map_or(core, |c| Rect::intersect(core, c));
+                Some((i, core))
+            }
+            _ => None,
+        })
+        .filter(|(_, core)| area(*core) >= SHARE_FROM)
+        .max_by_key(|(_, core)| area(*core))
+}
+
+fn area(r: Rect) -> u64 {
+    r.w as u64 * r.h as u64
+}
+
+/// Draw `items` in order, leaving `core` out of the first `under` of them: a
+/// later item covers it.
+fn draw_holed(items: &[Item], rows: &[(u32, u32)], under: usize, core: Rect, buf: &mut Buf) {
+    let each = |items: &[Item], rows: &[(u32, u32)], buf: &mut Buf| {
+        for (item, &(y0, y1)) in items.iter().zip(rows) {
+            if y0 < buf.h && y1 > buf.y0 {
+                draw(item, buf);
+            }
+        }
+    };
+    let view = Rect::new(
+        buf.x0,
+        buf.y0,
+        buf.w.saturating_sub(buf.x0),
+        buf.h.saturating_sub(buf.y0),
+    );
+    let core = Rect::intersect(core, view);
+    if under == 0 || core.w == 0 || core.h == 0 {
+        return each(items, rows, buf);
+    }
+    // Above it, below it, and either side of it.
+    for part in [
+        Rect::new(view.x, view.y, view.w, core.y - view.y),
+        Rect::new(view.x, core.bottom(), view.w, view.bottom() - core.bottom()),
+        Rect::new(view.x, core.y, core.x - view.x, core.h),
+        Rect::new(core.right(), core.y, view.right() - core.right(), core.h),
+    ] {
+        if part.w > 0 && part.h > 0 {
+            each(&items[..under], &rows[..under], &mut buf.clipped(part));
+        }
+    }
+    each(&items[under..], &rows[under..], buf);
+}
+
 /// Draw `items`, none of them text, a band of rows to a thread.
-fn draw_shared(items: &[Item], buf: &mut Buf) {
-    let area: u64 = items
+fn draw_shared(items: &[Item], under: usize, core: Rect, buf: &mut Buf) {
+    let total: u64 = items
         .iter()
         .map(|i| {
             let r = Rect::intersect(
@@ -322,16 +406,6 @@ fn draw_shared(items: &[Item], buf: &mut Buf) {
         })
         .sum();
     let threads = pool::threads();
-    if area < SHARE_FROM || threads <= 1 {
-        items.iter().for_each(|i| draw(i, buf));
-        return;
-    }
-    // More bands than threads: rows differ in what they cost.
-    let bands: Vec<_> = buf
-        .bands(threads as u32 * 3)
-        .into_iter()
-        .map(std::sync::Mutex::new)
-        .collect();
     // The rows each item can touch, so a band passes over the rest. A pixel
     // of slack for soft edges.
     let rows: Vec<(u32, u32)> = items
@@ -341,17 +415,22 @@ fn draw_shared(items: &[Item], buf: &mut Buf) {
             (r.y.saturating_sub(2), r.bottom().saturating_add(2))
         })
         .collect();
+    if total < SHARE_FROM || threads <= 1 {
+        draw_holed(items, &rows, under, core, buf);
+        return;
+    }
+    // More bands than threads: rows differ in what they cost.
+    let bands: Vec<_> = buf
+        .bands(threads as u32 * 3)
+        .into_iter()
+        .map(std::sync::Mutex::new)
+        .collect();
     pool::run(bands.len(), &|i| {
         let mut band = bands[i].lock().unwrap();
-        for (item, &(y0, y1)) in items.iter().zip(&rows) {
-            if y0 < band.h && y1 > band.y0 {
-                draw(item, &mut band);
-            }
-        }
+        draw_holed(items, &rows, under, core, &mut band);
     });
 }
 
-/// One item that is not text, in pixels.
 fn draw(item: &Item, buf: &mut Buf) {
     match item {
         Item::Rect { rect, style, .. } => draw_rect(buf, *rect, style),
@@ -402,6 +481,7 @@ fn draw(item: &Item, buf: &mut Buf) {
             to,
             t,
             opacity,
+            replace,
         } => {
             // Two pictures of one size are mixed; else the newer one stands.
             let from = if (from.w, from.h) == (to.w, to.h) {
@@ -410,7 +490,7 @@ fn draw(item: &Item, buf: &mut Buf) {
                 &to.px
             };
             let t = (t.clamp(0.0, 1.0) * 256.0).round() as u32;
-            soft::backdrop(buf, *rect, from, &to.px, to.w, to.h, t, *opacity)
+            soft::backdrop(buf, *rect, from, &to.px, to.w, to.h, t, *opacity, *replace)
         }
         Item::Shadow {
             rect,
@@ -749,6 +829,7 @@ mod banded_tests {
             skew,
             zoom: 1.0,
             opacity,
+            opaque: true,
             tag: None,
         };
         let style = |radius: f32| Style {
@@ -769,6 +850,7 @@ mod banded_tests {
                 to: picture(80, 45, 1_234_567),
                 t: 0.4,
                 opacity: 1.0,
+                replace: false,
             },
             Item::Shadow {
                 rect: Rect::new(120, 90, 500, 400),
@@ -887,6 +969,61 @@ mod banded_tests {
                 }
             }
             same(&plain, &banded, &format!("scale {scale} clip {clip:?}"));
+        }
+    }
+
+    #[test]
+    fn leaving_out_what_a_picture_covers_makes_the_same_pixels() {
+        let fonts = fonts();
+        let r = CpuRenderer::new(&fonts);
+        let screen = Rect::new(0, 0, 900, 700);
+        for (rect, skew, replace, opacity) in [
+            (Rect::new(120, 90, 640, 480), 40.0, true, 0.6),
+            (Rect::new(33, 11, 801, 603), 0.0, true, 1.0),
+            (Rect::new(0, 0, 900, 700), 0.0, true, 0.0),
+            (Rect::new(101, 57, 697, 511), 37.3, false, 1.0),
+        ] {
+            let mut items = scene();
+            if let Item::Backdrop {
+                replace: r,
+                opacity: o,
+                ..
+            } = &mut items[0]
+            {
+                (*r, *o) = (replace, opacity);
+            }
+            items.push(Item::Image {
+                rect,
+                radius: 0.0,
+                src: picture(320, 200, 99),
+                clip: Some(screen),
+                pan: 0.2,
+                skew,
+                zoom: 1.0,
+                opacity: 1.0,
+                opaque: true,
+                tag: None,
+            });
+            items.extend_from_slice(&scene()[1..3]);
+            assert!(hidden(&items).is_some());
+            for clip in [None, Some(Rect::new(70, 33, 700, 601))] {
+                let mut plain = Framebuf::new(900, 700);
+                let mut banded = Framebuf::new(900, 700);
+                for (fb, shared) in [(&mut plain, false), (&mut banded, true)] {
+                    fb.view().px.fill(0x8012_3456);
+                    let mut view = fb.view();
+                    let mut view = match clip {
+                        Some(c) => view.clipped(c),
+                        None => view,
+                    };
+                    if shared {
+                        r.render_banded(&items, &mut view);
+                    } else {
+                        r.render(&items, &mut view);
+                    }
+                }
+                same(&plain, &banded, &format!("{rect:?} skew {skew} clip {clip:?}"));
+            }
         }
     }
 

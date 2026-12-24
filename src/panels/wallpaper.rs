@@ -368,8 +368,8 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 
 /// One moment of the opening, `u` from 0 (the picture is the whole screen) to
 /// 1 (the picker at rest): the card `d` slots from the camera as the fill
-/// played backwards, and the entrance value of everything around it, which
-/// starts once the card is well on its way.
+/// played backwards, and the entrance value of everything around it
+/// ([`opening_around`]).
 pub fn opening(g: &Geometry, d: f32, u: f32) -> (Fill, f32) {
     let u = u.clamp(0.0, 1.0);
     let seat = seat(g, d.clamp(-SLICES - 1.0, SLICES + 1.0), 1.0);
@@ -380,12 +380,17 @@ pub fn opening(g: &Geometry, d: f32, u: f32) -> (Fill, f32) {
         scrim: 1.0,
         ..fill_between(g, seat, 1.0 - p)
     };
-    let around = if u >= 1.0 {
+    (fill, opening_around(u))
+}
+
+/// The entrance value of everything around the shrinking card at `u` of the
+/// opening: it starts once the card is well on its way.
+pub fn opening_around(u: f32) -> f32 {
+    if u >= 1.0 {
         1.0
     } else {
         ((u - 0.4) / 0.6).clamp(0.0, 1.0)
-    };
-    (fill, around)
+    }
 }
 
 // ---------------------------------------------------------------- text --
@@ -475,6 +480,8 @@ fn image(src: IconPx, rect: Rect, pan: f32, skew: f32, opacity: f32) -> Item {
         skew,
         zoom: 1.0,
         opacity,
+        // Every copy of a wallpaper is.
+        opaque: true,
         tag: None,
     }
 }
@@ -740,6 +747,9 @@ pub fn scene(v: &View) -> PanelScene {
             to: b.to.clone(),
             t: b.t,
             opacity: b.opacity * share,
+            // Nothing is under it once the plain scrim has gone, so the
+            // surface need not be cleared for it.
+            replace: arrived >= 1.0,
         });
     }
     let front = items.len();

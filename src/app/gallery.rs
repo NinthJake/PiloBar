@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use crate::config;
 use crate::model::{IconPx, Panel};
-use crate::panels::wallpaper::{layout, Backdrop, Geometry, Picture};
+use crate::panels::wallpaper::{
+    layout, on_stage, opening_around, Backdrop, Geometry, Picture,
+};
 use crate::services::wallpaper::{cover_px, soft_size, Kind, Pictures, Ready, Sizes, Want};
 use crate::ui::anim::{Ease, Tween};
 
@@ -126,6 +128,20 @@ fn tween(dur: f32) -> Tween {
     t
 }
 
+/// A picture's fade as it lands: at nothing until [`Gallery::release`] lets
+/// it run (at once with motion off).
+fn waiting_tween() -> Tween {
+    let mut t = Tween::eased(0.0, SHARP_S * config::motion_scale(), Ease::OutCubic);
+    if !config::motion_on() {
+        t.set(1.0);
+    }
+    t
+}
+
+fn waits(t: &Tween) -> bool {
+    t.target() == 0.0 && t.value() == 0.0
+}
+
 impl Gallery {
     pub fn fd(&self) -> Option<RawFd> {
         self.pictures.as_ref().map(|p| p.fd())
@@ -145,6 +161,16 @@ impl Gallery {
             sharp: e.and_then(|e| e.sharp.clone()),
             sharp_t: e.map_or(1.0, |e| done(&e.fade)),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn keep_for_timing(&mut self, path: &std::path::Path) {
+        self.keep.insert(path.to_path_buf());
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance_for_timing(&mut self, dt: f32, g: &Geometry) {
+        self.step(dt, Instant::now(), g);
     }
 
     /// The sharp copy cannot be read, so none is coming.
@@ -278,6 +304,66 @@ impl Gallery {
         moved
     }
 
+    /// Start waiting fades, one part of the stage at a time: the middle card
+    /// first, then the slices left of it, then those right of it. A frame
+    /// repaints the box around what changes, so fading them all together
+    /// repaints most of the screen. Off the stage there is nothing to see and
+    /// nothing to wait for. While any fade waits, one is running, so the
+    /// frames that start the next keep coming.
+    ///
+    /// With `unseen`, no card is drawn yet: what has landed is simply there.
+    pub(super) fn release(&mut self, paths: &[PathBuf], scroll: f32, unseen: bool) {
+        let running = self
+            .entries
+            .values()
+            .flat_map(|e| [&e.fade, &e.soft_fade])
+            .any(|f| f.as_ref().is_some_and(|f| f.is_active()));
+        let n = paths.len() as isize;
+        let mut turn: HashMap<&PathBuf, usize> = HashMap::new();
+        if n > 0 && !unseen {
+            let base = scroll.round() as isize;
+            for k in base - 4..=base + 4 {
+                let d = k as f32 - scroll;
+                if !on_stage(d) {
+                    continue;
+                }
+                let part = if d.abs() < 0.5 {
+                    0
+                } else if d < 0.0 {
+                    1
+                } else {
+                    2
+                };
+                // A small folder shows a picture twice: the earlier part counts.
+                let at = turn.entry(&paths[k.rem_euclid(n) as usize]).or_insert(part);
+                *at = (*at).min(part);
+            }
+        }
+        let waiting = |e: &Entry| [&e.fade, &e.soft_fade].iter().any(|f| f.as_ref().is_some_and(waits));
+        let next = (!running)
+            .then(|| {
+                self.entries
+                    .iter()
+                    .filter(|(_, e)| waiting(e))
+                    .filter_map(|(p, _)| turn.get(p).copied())
+                    .min()
+            })
+            .flatten();
+        for (path, e) in &mut self.entries {
+            let part = turn.get(path).copied();
+            for fade in [&mut e.fade, &mut e.soft_fade].into_iter().flatten() {
+                if !waits(fade) {
+                    continue;
+                }
+                if part.is_none() {
+                    fade.set(1.0);
+                } else if part == next {
+                    fade.to(1.0);
+                }
+            }
+        }
+    }
+
     /// Turn the background towards `path`'s once it is ready. A turn under way
     /// finishes first, so the background never jumps.
     fn follow(&mut self, path: &PathBuf) -> bool {
@@ -388,7 +474,7 @@ impl Gallery {
     }
 
     /// One picture from the worker; true when it is kept.
-    fn receive(&mut self, r: Ready) -> bool {
+    pub(super) fn receive(&mut self, r: Ready) -> bool {
         let small = (r.kind == Kind::Soft && !self.tiny.contains_key(&r.path))
             .then(|| (r.path.clone(), tiny(&r)));
         let kept = self.keep.contains(&r.path);
@@ -418,14 +504,15 @@ impl Gallery {
         match r.kind {
             Kind::Soft => {
                 // Unless the sharp copy already covers it.
-                let covered = e.sharp.is_some() && !e.fade.as_ref().is_some_and(|f| f.is_active());
-                e.soft_fade = (e.soft.is_none() && !covered).then(|| tween(SHARP_S));
+                let covered =
+                    e.sharp.is_some() && e.fade.as_ref().is_none_or(|f| f.value() >= 1.0);
+                e.soft_fade = (e.soft.is_none() && !covered).then(waiting_tween);
                 e.under = stood;
                 e.soft = Some(px);
             }
             Kind::Sharp => {
                 // It fades in over whatever stands for it now.
-                e.fade = e.sharp.is_none().then(|| tween(SHARP_S));
+                e.fade = e.sharp.is_none().then(waiting_tween);
                 e.sharp = Some(px);
             }
             Kind::Backdrop => e.backdrop = Some(px),
@@ -476,10 +563,21 @@ impl AppState {
     pub fn on_gallery_readable(&mut self) {
         let landed = self.gallery.take();
         if landed {
+            self.gallery_release();
             self.gallery_follow();
             self.gallery_mark();
         }
         self.gallery_request();
+    }
+
+    fn gallery_release(&mut self) {
+        // Early in the opening the cards around the shrinking wallpaper are
+        // not there yet (`panels::wallpaper::opening`).
+        let unseen = self.picker_open.as_ref().is_some_and(|o| {
+            o.out == self.model.panel_out && opening_around(o.u()) <= 0.0
+        });
+        self.gallery
+            .release(&self.model.wallpapers, self.wall_scroll.value(), unseen);
     }
 
     fn gallery_follow(&mut self) -> bool {
@@ -504,6 +602,7 @@ impl AppState {
         };
         let g = layout(o.screen_w, o.screen_h);
         let mut moved = self.gallery.step(dt, Instant::now(), &g);
+        self.gallery_release();
         moved |= self.gallery_follow();
         if self.picker_fill.is_none() {
             self.gallery_request();
@@ -530,6 +629,44 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fades_run_middle_first_and_one_side_at_a_time() {
+        if !config::motion_on() {
+            return;
+        }
+        let paths: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("{i}.png"))).collect();
+        let mut gallery = Gallery::default();
+        // The selection is 10; 17 is off the stage.
+        for i in [8, 9, 10, 11, 12, 17] {
+            gallery.keep.insert(paths[i].clone());
+            gallery.receive(Ready {
+                path: paths[i].clone(),
+                kind: Kind::Sharp,
+                px: Some(vec![0xffc0_c0c0; 64 * 36].into()),
+                w: 64,
+                h: 36,
+            });
+        }
+        let g = layout(1920, 1080);
+        let shown = |gallery: &Gallery| {
+            [8, 9, 10, 11, 12, 17].map(|i| gallery.picture(&paths[i]).sharp_t)
+        };
+        let run = |gallery: &mut Gallery| {
+            gallery.release(&paths, 10.0, false);
+            let during = shown(gallery);
+            while gallery.is_active() {
+                gallery.step(0.02, Instant::now(), &g);
+            }
+            during
+        };
+        assert_eq!(run(&mut gallery), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(shown(&gallery), [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        run(&mut gallery);
+        assert_eq!(shown(&gallery), [1.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
+        run(&mut gallery);
+        assert_eq!(shown(&gallery), [1.0; 6]);
+    }
 
     #[test]
     fn what_stood_for_a_picture_stays_under_its_soft_copy() {

@@ -632,6 +632,7 @@ pub fn scene(app: &AppState, out_idx: usize) -> Option<PanelScene> {
                 skew: 0.0,
                 zoom: 1.0,
                 opacity: 1.0,
+                opaque: false,
                 tag: None,
             }),
             None => put(

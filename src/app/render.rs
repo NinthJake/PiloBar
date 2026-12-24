@@ -296,10 +296,10 @@ impl AppState {
                 let out = &mut self.outs[job.idx];
                 let surf = out.surf_mut(job.kind);
                 let picker = job.kind == Kind::Overlay && picker_up;
-                // Once the picker's background has fully arrived it covers the
-                // whole surface.
+                // Once the picker's background has fully arrived it writes
+                // the whole surface itself.
                 surf.opaque = picker
-                    && matches!(job.items.first(), Some(Item::Backdrop { opacity, .. }) if *opacity >= 1.0);
+                    && matches!(job.items.first(), Some(Item::Backdrop { replace: true, .. }));
                 surf.present(
                     &shm,
                     &comp,
