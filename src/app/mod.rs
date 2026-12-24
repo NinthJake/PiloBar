@@ -5,6 +5,8 @@ pub mod control;
 pub mod gallery;
 pub mod input;
 pub mod outs;
+#[cfg(test)]
+mod picker_timing;
 pub mod picker_fill;
 pub mod picker_screen;
 pub mod render;
