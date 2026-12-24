@@ -38,7 +38,7 @@ const CARD_W: f32 = 0.52;
 /// The slant's horizontal run per pixel of height.
 const SLANT: f32 = 0.07;
 /// The controls' tray.
-const CONTROLS_H: u32 = 48;
+const CONTROLS_H: u32 = 56;
 
 /// The picker's places on an output of `sw` x `sh` logical pixels.
 #[derive(Clone, Copy, Debug)]
