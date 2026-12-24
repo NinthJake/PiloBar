@@ -47,6 +47,9 @@ struct Entry {
     soft: Option<IconPx>,
     /// The soft copy coming in over what stood for it.
     soft_fade: Option<Tween>,
+    /// What stood for it when it landed: the tiny copy made from it then is
+    /// not to take that place under its own fade.
+    under: Option<IconPx>,
     sharp: Option<IconPx>,
     fade: Option<Tween>,
     backdrop: Option<IconPx>,
@@ -131,8 +134,12 @@ impl Gallery {
     pub fn picture(&self, path: &std::path::Path) -> Picture {
         let e = self.entries.get(path);
         let done = |f: &Option<Tween>| f.as_ref().map_or(1.0, |f| f.value());
+        let tiny = match e {
+            Some(e) if e.soft.is_some() => e.under.clone(),
+            _ => self.tiny.get(path).cloned().flatten(),
+        };
         Picture {
-            tiny: self.tiny.get(path).cloned().flatten(),
+            tiny,
             soft: e.and_then(|e| e.soft.clone()),
             soft_t: e.map_or(1.0, |e| done(&e.soft_fade)),
             sharp: e.and_then(|e| e.sharp.clone()),
@@ -370,18 +377,28 @@ impl Gallery {
         };
         let mut any = false;
         for r in pictures.take() {
-            if r.kind == Kind::Soft && !self.tiny.contains_key(&r.path) {
-                self.tiny.insert(r.path.clone(), tiny(&r));
-            }
-            if self.keep.contains(&r.path) {
-                self.put(r);
-                any = true;
-            }
+            any |= self.receive(r);
         }
         any
     }
 
+    /// One picture from the worker; true when it is kept.
+    fn receive(&mut self, r: Ready) -> bool {
+        let small = (r.kind == Kind::Soft && !self.tiny.contains_key(&r.path))
+            .then(|| (r.path.clone(), tiny(&r)));
+        let kept = self.keep.contains(&r.path);
+        if kept {
+            self.put(r);
+        }
+        // After `put`, which notes what stands for the picture until now.
+        if let Some((path, small)) = small {
+            self.tiny.insert(path, small);
+        }
+        kept
+    }
+
     fn put(&mut self, r: Ready) {
+        let stood = self.tiny.get(&r.path).cloned().flatten();
         let i = match r.kind {
             Kind::Soft => 0,
             Kind::Sharp => 1,
@@ -395,7 +412,10 @@ impl Gallery {
         let px = IconPx { w: r.w, h: r.h, px };
         match r.kind {
             Kind::Soft => {
-                e.soft_fade = (e.soft.is_none() && e.sharp.is_none()).then(|| tween(SHARP_S));
+                // Unless the sharp copy already covers it.
+                let covered = e.sharp.is_some() && !e.fade.as_ref().is_some_and(|f| f.is_active());
+                e.soft_fade = (e.soft.is_none() && !covered).then(|| tween(SHARP_S));
+                e.under = stood;
                 e.soft = Some(px);
             }
             Kind::Sharp => {
@@ -499,6 +519,35 @@ impl AppState {
         {
             self.gallery_mark();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_stood_for_a_picture_stays_under_its_soft_copy() {
+        let path = PathBuf::from("a.png");
+        let mut gallery = Gallery::default();
+        gallery.keep.insert(path.clone());
+        let soft = || Ready {
+            path: path.clone(),
+            kind: Kind::Soft,
+            px: Some(vec![0xffc0_c0c0; 64 * 36].into()),
+            w: 64,
+            h: 36,
+        };
+        assert!(gallery.receive(soft()));
+        // It was the stand-in, so the stand-in is what it fades in over.
+        let picture = gallery.picture(&path);
+        assert!(picture.soft.is_some() && picture.tiny.is_none());
+        assert!(!config::motion_on() || picture.soft_t < 1.0);
+        // Scrolled away and back: the tiny copy stands for it, then stays.
+        gallery.entries.clear();
+        assert!(gallery.picture(&path).tiny.is_some());
+        assert!(gallery.receive(soft()));
+        assert!(gallery.picture(&path).tiny.is_some());
     }
 }
 

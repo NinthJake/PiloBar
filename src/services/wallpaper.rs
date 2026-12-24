@@ -234,6 +234,13 @@ fn cache_dir() -> Option<PathBuf> {
     Some(base.join("pilo/thumbs"))
 }
 
+/// Write a sharp copy to `cache` in `dir`, keeping the sharp copies there
+/// within `cap` as they come.
+fn write_sharp(dir: &Path, cache: &Path, sharp: &Pixels, cap: u64) {
+    write_copy(cache, sharp);
+    trim_sharp(dir, cap);
+}
+
 /// Sharp copies are a few MB each, so only the most recently used are kept.
 const SHARP_CACHE_BYTES: u64 = 192 << 20;
 
@@ -1048,7 +1055,9 @@ impl Work {
                 }
                 sharp = img.as_ref().map(|i| scaled(&i.image, self.sizes.card));
                 if let (Some(c), Some(s)) = (cache.as_deref(), sharp.as_ref()) {
-                    write_copy(c, s);
+                    if let Some(dir) = self.cache.as_deref() {
+                        write_sharp(dir, c, s, SHARP_CACHE_BYTES);
+                    }
                 }
             }
             self.give(&path, Kind::Sharp, sharp);
@@ -1473,14 +1482,21 @@ mod tests {
             file.set_modified(now - std::time::Duration::from_secs(age))
                 .unwrap();
         }
-        trim_sharp(&dir, 250);
+        // Writing one trims too: it is the newest, so it stays.
+        let new = dir.join("e-sharp-1");
+        let pixels = Pixels {
+            px: Arc::new(vec![0; 23]),
+            w: 23,
+            h: 1,
+        };
+        write_sharp(&dir, &new, &pixels, 350);
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, ["b-sharp-1", "c-sharp-1", "d-soft-1"]);
+        assert_eq!(left, ["b-sharp-1", "c-sharp-1", "d-soft-1", "e-sharp-1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
