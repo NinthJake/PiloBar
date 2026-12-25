@@ -45,8 +45,9 @@ hl.bind("SUPER + Tab",   hl.dsp.exec_cmd("~/.local/bin/pilo toggle workspaces"))
 hl.bind("SUPER + W",     hl.dsp.exec_cmd("~/.local/bin/pilo wallpaper picker"))
 ```
 
-Those three are the only pilo binds installed in the user's config. The other
-panels and actions follow the same form and can be added as examples, e.g.
+Those are the main pilo panel binds in the user's config; it also wires a bare
+SUPER tap (release) to the same launcher. The other panels and actions follow
+the same form and can be added as examples, e.g.
 `hl.bind("SUPER + C", ... "~/.local/bin/pilo toggle calendar")`,
 `hl.bind("SUPER + Escape", ... "~/.local/bin/pilo close")`.
 
