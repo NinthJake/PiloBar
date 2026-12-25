@@ -107,6 +107,21 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   dirtied only when a new capture frame lands or compositor state changes;
   the item sequence per tile/card is fixed so a landing preview damages only
   that card.
+  - The workspace active on the invoking monitor would show the overview
+    itself: Hyprland 0.57.2 cannot leave one layer out of a monitor copy
+    (only the `noScreenShare` rule, which paints black), so that one tile is
+    a frozen copy. `begin_ws_capture` calls `capture::start` and then
+    `capture::freeze(out)`: the service copies that output once, marks it
+    landed in `land` (`capture::is_frozen`), and asks for nothing more for it
+    until `capture::unfreeze` (`Shared::still` in `sync`; `until_due`
+    ignores it), so the still tile costs no wakeups and allocates nothing.
+    `begin_ws_capture` also sets `ws_hold`: for at most `WS_HOLD`
+    (250 ms) the overview's first frame on that output is not committed
+    (its overlay change is cleared at the end of `step`; the bar is redrawn
+    so the compositor draws and answers the copy), which is how the copy is
+    taken before the overlay is on screen. On release `mark_still` sets
+    `WsTile.still` and the overlay is dirtied. The tile's chip reads
+    "not live" ("still" on a narrow tile).
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
   sidebar, laid out like a phone's quick settings. Its root page, top to

@@ -792,6 +792,9 @@ pub struct WsTile {
     pub on: Option<String>,
     /// This workspace is the one shown on the monitor the panel was opened on.
     pub current: bool,
+    /// Its picture is a copy taken before the overview was shown and is not
+    /// live (the overview would otherwise show itself).
+    pub still: bool,
 }
 
 impl WsTile {

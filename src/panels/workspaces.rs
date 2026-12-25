@@ -125,6 +125,7 @@ pub fn tiles(comp: &CompState, monitor: &str) -> Vec<WsTile> {
                 windows,
                 count: w.windows,
                 current: on.as_deref() == Some(monitor),
+                still: false,
                 on,
             }
         })
@@ -833,6 +834,12 @@ fn tile(
     let active = tile.on.is_some();
     let active_text = if !active {
         String::new()
+    } else if tile.current && tile.still {
+        if rect.w >= 220 {
+            "not live".to_string()
+        } else {
+            "still".to_string()
+        }
     } else if tile.current {
         if rect.w >= 220 {
             "active here".to_string()
