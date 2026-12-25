@@ -707,32 +707,21 @@ impl<'a> Buf<'a> {
         }
     }
 
-    /// Draw `px` into `r` with rounded corners. Exactly `r`-sized pixels
-    /// are copied; a square image of another size (a scaled widget's art)
-    /// is resampled to fit.
-    pub fn blit_rounded(&mut self, r: Rect, radius: f32, px: &[u32]) {
+    /// Draw `px` (a `sw`×`sh` image) into `r` with rounded corners. Exactly
+    /// `r`-sized pixels are copied; any other size is resampled to fit.
+    /// The source size is always given: guessing it from the pixel count
+    /// could not tell a 387×205 picture from a 384×202 rect, and the old
+    /// aspect guess silently drew nothing when the count did not divide.
+    pub fn blit_rounded(&mut self, r: Rect, radius: f32, px: &[u32], sw: u32, sh: u32) {
         if px.len() == (r.w * r.h) as usize {
             self.round_rect_with(r, radius, |b, x, y, cov| {
                 b.blend_cov(r.x + x, r.y + y, px[(y * r.w + x) as usize], cov)
             });
             return;
         }
-        if r.w == 0 || r.h == 0 || px.is_empty() {
+        if r.w == 0 || r.h == 0 || sw == 0 || sh == 0 || px.len() != (sw * sh) as usize {
             return;
         }
-        // Square sources (icons, art) are known by their pixel count — the
-        // rect may round a pixel off square at some scales. Otherwise the
-        // source has the rect's aspect: its width follows from the count.
-        let n = (px.len() as f64).sqrt().round() as u32;
-        let (sw, sh) = if (n * n) as usize == px.len() {
-            (n, n)
-        } else {
-            let sw = ((px.len() as f64 * r.w as f64 / r.h as f64).sqrt()).round() as u32;
-            if sw == 0 || px.len() % sw as usize != 0 {
-                return;
-            }
-            (sw, (px.len() / sw as usize) as u32)
-        };
         let (kx, ky) = (sw as f32 / r.w as f32, sh as f32 / r.h as f32);
         // Bilinear (smooth at any size; nearest pixel looked jagged).
         let lerp = |a: u32, b: u32, t: u32| -> u32 {
@@ -1189,6 +1178,38 @@ mod tests {
         let p = premul([200, 100, 50, 128]);
         assert_eq!(p >> 24, 128);
         assert_eq!((p >> 16) & 0xFF, 200 * 128 / 255);
+    }
+
+    #[test]
+    fn blit_rounded_resamples_a_preview_that_is_not_the_rect_size() {
+        // A preview is sized from the window's share of the whole-output
+        // tile, which can be a pixel or two off the card rect after the seam
+        // and scale rounding (387x205 into 384x202). The source's size is
+        // given, so it is resampled to fill the card instead of being
+        // dropped to the base fill.
+        let mut dst = Framebuf::new(8, 4);
+        dst.view().fill(0xFF_00_00_FF); // opaque blue base
+        let src = vec![0xFF_FF_00_00u32; 9 * 5]; // opaque red 9x5
+        dst.view()
+            .blit_rounded(Rect::new(0, 0, 8, 4), 0.0, &src, 9, 5);
+        assert_eq!(dst.pixel(0, 0), 0xFF_FF_00_00, "filled, not left blank");
+        assert_eq!(dst.pixel(7, 3), 0xFF_FF_00_00);
+        assert_eq!(dst.count_where(|p| p == 0xFF_FF_00_00), 8 * 4);
+        // An exact size is still copied pixel for pixel.
+        let mut half = Framebuf::new(2, 1);
+        half.view().fill(0xFF_00_00_FF);
+        let exact = vec![0xFF_12_34_56; 2];
+        half.view()
+            .blit_rounded(Rect::new(0, 0, 2, 1), 0.0, &exact, 2, 1);
+        assert_eq!(half.pixel(0, 0), 0xFF_12_34_56);
+        assert_eq!(half.pixel(1, 0), 0xFF_12_34_56);
+        // A count that is not sw*sh draws nothing rather than reading past.
+        let mut bad = Framebuf::new(2, 1);
+        bad.view().fill(0xFF_00_00_FF);
+        let short = vec![0xFF_FF_00_00; 3];
+        bad.view()
+            .blit_rounded(Rect::new(0, 0, 2, 1), 0.0, &short, 2, 2);
+        assert_eq!(bad.pixel(0, 0), 0xFF_00_00_FF);
     }
 
     #[test]

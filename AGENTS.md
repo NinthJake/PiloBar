@@ -123,8 +123,15 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     the compositor draws and answers the copy before anything of the
     overview can reach it; sending `capture_output` in the same dispatch as
     an overlay commit put the overview in the copy. On release `mark_still`
-    sets `WsTile.still` and the overlay is dirtied. The tile's chip reads
-    "not live" ("still" on a narrow tile).
+    sets `WsTile.still` and the overlay is dirtied; `step` calls it every
+    overview frame too, so a copy answered after `WS_HOLD` still flips the
+    chip. The tile's chip reads "not live" ("still" on a narrow tile).
+    - A tile preview's pixels come from the window's share of the
+      whole-output tile, which can miss the drawn card rect by a pixel or two
+      after the 1 px seam and scale rounding (387×205 into 384×202). The
+      scene's `blit_rounded` takes the source's `w`×`h` (from `IconPx`)
+      explicitly and resamples; inferring the size from the pixel count drew
+      nothing ("silently returned") for most cards.
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
   sidebar, laid out like a phone's quick settings. Its root page, top to

@@ -732,8 +732,9 @@ impl AppState {
             })
     }
 
-    /// Mark the tiles whose monitor shows a frozen copy.
-    fn mark_still(&mut self) {
+    /// Mark the tiles whose monitor shows a frozen copy. Returns whether any
+    /// tile changed, so a copy that lands after the hold still flips its chip.
+    fn mark_still(&mut self) -> bool {
         let still: Vec<bool> = self
             .model
             .ws_tiles
@@ -744,9 +745,14 @@ impl AppState {
                     .is_some_and(services::capture::is_frozen)
             })
             .collect();
+        let mut changed = false;
         for (t, s) in self.model.ws_tiles.iter_mut().zip(still) {
-            t.still = s;
+            if t.still != s {
+                t.still = s;
+                changed = true;
+            }
         }
+        changed
     }
 
     /// Tell the capture worker the tile picture size the overview draws at
@@ -1671,6 +1677,11 @@ impl AppState {
             }
         } else {
             self.ws_hold = None;
+        }
+        // A frozen copy that lands after `WS_HOLD` still marks its tile (and
+        // repaints the chip): the hold only bounds the first frame's wait.
+        if self.model.panel == Some(Panel::Workspaces) && self.mark_still() {
+            self.dirty_overlay();
         }
     }
 
