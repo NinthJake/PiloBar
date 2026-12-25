@@ -205,7 +205,7 @@ impl<'a> CpuRenderer<'a> {
                 } => {
                     if clip.is_none() && pan.abs() < 1e-4 && skew.abs() < 1e-4 && *opacity >= 0.999
                     {
-                        buf.blit_rounded(*rect, *radius, &src.px);
+                        buf.blit_rounded(*rect, *radius, &src.px, src.w, src.h);
                     } else {
                         buf.blit_cover(
                             *rect, *radius, *clip, &src.px, src.w, src.h, *pan, *skew, *zoom,

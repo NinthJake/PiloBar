@@ -90,9 +90,21 @@ struct Shared {
     rev: Vec<u64>,
     /// The frame each output's preview cache was built at.
     cache_rev: Vec<u64>,
+    /// The output whose one copy is taken before the overview is shown and
+    /// then kept as it is while the overview is open.
+    freeze: Option<usize>,
+    frozen: Vec<bool>,
     /// Per output, by window rectangle and address: the output pixels it was
     /// cropped from, and the tile (none when the window is off this output).
     previews: Vec<Vec<(([i32; 4], String), (Option<(u32, u32, u32, u32)>, Option<IconPx>))>>,
+}
+
+impl Shared {
+    /// Whether `out` is a frozen output whose copy is in flight or has
+    /// landed: it is never asked for another.
+    fn still(&self, out: usize, in_flight: bool) -> bool {
+        self.freeze == Some(out) && (in_flight || self.frozen[out])
+    }
 }
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
@@ -102,6 +114,8 @@ fn shared() -> &'static Mutex<Shared> {
     S.get_or_init(|| {
         Mutex::new(Shared {
             on: false,
+            freeze: None,
+            frozen: Vec::new(),
             info: Vec::new(),
             frames: Vec::new(),
             rev: Vec::new(),
@@ -118,11 +132,46 @@ fn grow(s: &mut Shared, n: usize) {
     s.rev.resize(n, 0);
     s.cache_rev.resize(n, u64::MAX);
     s.previews.resize_with(n, Vec::new);
+    s.frozen.resize(n, false);
 }
 
 /// Whether a start was asked for and not yet stopped.
 pub fn is_on() -> bool {
     shared().lock().unwrap().on
+}
+
+/// Copy `out` once, now, and then not again until [`unfreeze`]: the picture
+/// taken before the overview is shown stays while the overview covers the
+/// screen. Call it right after [`start`], before the frame thread's next
+/// `AppState::step`.
+pub fn freeze(out: usize) {
+    let mut s = shared().lock().unwrap();
+    grow(&mut s, out + 1);
+    s.freeze = Some(out);
+    s.frozen[out] = false;
+}
+
+/// Copy every output live again.
+pub fn unfreeze() {
+    clear_freeze(&mut shared().lock().unwrap());
+}
+
+fn clear_freeze(s: &mut Shared) {
+    s.freeze = None;
+    for f in &mut s.frozen {
+        *f = false;
+    }
+}
+
+/// Whether `out` is the frozen output and its copy has landed: what it shows
+/// is not live.
+pub fn is_frozen(out: usize) -> bool {
+    frozen_ready(out)
+}
+
+fn frozen_ready(out: usize) -> bool {
+    let s = shared().lock().unwrap();
+    s.freeze == Some(out) && s.frozen.get(out).copied().unwrap_or(false)
 }
 
 /// Changes whenever a new frame lands on any output.
@@ -147,6 +196,7 @@ pub fn stop() {
     for f in &mut s.frames {
         f.clear();
     }
+    clear_freeze(&mut s);
     for c in &mut s.cache_rev {
         *c = u64::MAX;
     }
@@ -766,6 +816,10 @@ impl Capture {
             s.info[i].y = mon.map_or(0, |m| m.y);
             s.info[i].scale = o.sc();
             let co = &mut self.outs[i];
+            if s.still(i, co.frame.is_some()) {
+                // Frozen: its one copy is in flight or has landed.
+                continue;
+            }
             // A request is armed only when it can be sent: with no manager
             // or no shared memory it would be due for ever and spin the loop.
             let can = self.manager.is_some() && shm.is_some();
@@ -810,6 +864,7 @@ impl Capture {
 
     fn release(&mut self, s: &mut Shared) {
         self.live = false;
+        clear_freeze(s);
         let version = self.version;
         for co in &mut self.outs {
             if let Some((f, _)) = co.frame.take() {
@@ -844,8 +899,10 @@ impl Capture {
         let now = Instant::now();
         self.outs
             .iter()
-            .filter(|co| co.frame.is_none())
-            .filter_map(|co| co.next_at)
+            .enumerate()
+            // A frozen output asks for nothing more once its copy landed.
+            .filter(|(i, co)| co.frame.is_none() && !frozen_ready(*i))
+            .filter_map(|(_, co)| co.next_at)
             .map(|t| t.saturating_duration_since(now))
             .min()
     }
@@ -992,6 +1049,12 @@ impl Capture {
             frame.destroy();
         }
         co.next_at = Some(sent + MIN_INTERVAL);
+        {
+            let mut s = shared().lock().unwrap();
+            if s.freeze == Some(out) {
+                s.frozen[out] = true;
+            }
+        }
         let whole = co.fresh || co.whole || version < 2;
         co.fresh = false;
         co.whole = false;
@@ -1214,6 +1277,39 @@ mod tests {
         s.on = false;
         s.frames[0].clear();
         s.previews[0].clear();
+    }
+
+    #[test]
+    fn a_frozen_output_is_copied_once_and_never_again() {
+        // `with_state` holds the lock `freeze`/`unfreeze`/`is_frozen` take,
+        // so those stay outside it and the state is set between calls.
+        freeze(0);
+        with_state(|s| {
+            grow(s, 2);
+            assert!(
+                !s.still(0, false),
+                "nothing in flight: the one copy is still asked for"
+            );
+            assert!(s.still(0, true), "nothing more while it is in flight");
+        });
+        assert!(!is_frozen(0), "not frozen before its copy landed");
+        with_state(|s| s.frozen[0] = true);
+        assert!(is_frozen(0), "landed: not live");
+        with_state(|s| assert!(s.still(0, false), "landed: no further copy"));
+        unfreeze();
+        assert!(!is_frozen(0), "live again");
+        with_state(|s| assert!(!s.still(0, true), "live again"));
+        freeze(1);
+        with_state(|s| assert!(!s.still(0, true), "another output is not the frozen one"));
+        assert!(!is_frozen(0));
+        with_state(|s| {
+            grow(s, 2);
+            s.frozen[1] = true;
+        });
+        assert!(is_frozen(1));
+        unfreeze();
+        assert!(!is_frozen(1));
+        with_state(|s| s.frozen.truncate(1));
     }
 
     #[test]

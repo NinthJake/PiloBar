@@ -107,6 +107,31 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   dirtied only when a new capture frame lands or compositor state changes;
   the item sequence per tile/card is fixed so a landing preview damages only
   that card.
+  - The workspace active on the invoking monitor would show the overview
+    itself: Hyprland 0.57.2 cannot leave one layer out of a monitor copy
+    (only the `noScreenShare` rule, which paints black), so that one tile is
+    a frozen copy. `begin_ws_capture` calls `capture::start` and then
+    `capture::freeze(out)`: the service copies that output once, marks it
+    landed in `land` (`capture::is_frozen`), and asks for nothing more for it
+    until `capture::unfreeze` (`Shared::still` in `sync`; `until_due`
+    ignores it), so the still tile costs no wakeups and allocates nothing.
+    `begin_ws_capture` also sets `ws_hold`: for at most `WS_HOLD`
+    (250 ms) the overlay on that output is not mapped or committed at all
+    (`AppState::overlay_held`, checked first in the renderer's overlay
+    branch — `overlay.change` does not gate an overlay job — and
+    `next_deadline_ms` wakes at the deadline). Only the bar is redrawn, so
+    the compositor draws and answers the copy before anything of the
+    overview can reach it; sending `capture_output` in the same dispatch as
+    an overlay commit put the overview in the copy. On release `mark_still`
+    sets `WsTile.still` and the overlay is dirtied; `step` calls it every
+    overview frame too, so a copy answered after `WS_HOLD` still flips the
+    chip. The tile's chip reads "not live" ("still" on a narrow tile).
+    - A tile preview's pixels come from the window's share of the
+      whole-output tile, which can miss the drawn card rect by a pixel or two
+      after the 1 px seam and scale rounding (387×205 into 384×202). The
+      scene's `blit_rounded` takes the source's `w`×`h` (from `IconPx`)
+      explicitly and resamples; inferring the size from the pixel count drew
+      nothing ("silently returned") for most cards.
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
   sidebar, laid out like a phone's quick settings. Its root page, top to

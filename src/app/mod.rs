@@ -207,6 +207,9 @@ pub struct AppState {
     /// Last capture revision seen by the workspace overview, and the physical
     /// tile pixel size last handed to `capture::set_tile` for each output.
     pub ws_capture_rev: u64,
+    /// Until when the overview's first frame is held back on the output it
+    /// was opened on, so that output's frozen copy is taken first.
+    pub ws_hold: Option<Instant>,
     pub ws_tile: HashMap<usize, (u32, u32)>,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
@@ -286,6 +289,7 @@ impl AppState {
             wall_preview_asked: None,
             quick_rev: 0,
             ws_capture_rev: 0,
+            ws_hold: None,
             ws_tile: HashMap::new(),
             dash_off: Vec::new(),
         };
@@ -649,12 +653,13 @@ impl AppState {
             .unwrap_or_default();
         let was_open = self.model.panel == Some(Panel::Workspaces);
         if !was_open {
-            crate::services::capture::start();
+            self.begin_ws_capture(out);
             self.ws_drag = None;
             self.ws_tile.clear();
             self.ws_capture_rev = crate::services::capture::revision();
             self.model.ws_monitor = name.clone();
             self.model.ws_tiles = crate::panels::workspaces::tiles(&self.model.comp, &name);
+            self.mark_still();
             self.model.ws_sel = self
                 .model
                 .ws_tiles
@@ -694,10 +699,57 @@ impl AppState {
             .get(old_sel)
             .map(|t| t.selector.clone());
         self.model.ws_tiles = crate::panels::workspaces::tiles(&self.model.comp, &monitor);
+        self.mark_still();
         self.model.ws_sel = old_key
             .and_then(|k| self.model.ws_tiles.iter().position(|t| t.selector == k))
             .unwrap_or_else(|| old_sel.min(self.model.ws_tiles.len().saturating_sub(1)));
         self.sync_ws_capture();
+    }
+
+    /// How long the overview's first frame may wait for its output's frozen
+    /// copy (the compositor answers a copy when it next draws).
+    const WS_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// Start capturing for the overview opened on `out`: one copy of that
+    /// output before anything of the overview is on it, then none more.
+    fn begin_ws_capture(&mut self, out: usize) {
+        services::capture::start();
+        services::capture::freeze(out);
+        self.ws_hold = Some(Instant::now() + Self::WS_HOLD);
+    }
+
+    /// Whether `out`'s overlay must stay unmapped and uncommitted while the
+    /// frozen copy of the overview's output is taken: anything the overlay
+    /// commits before the compositor answers the copy lands in the copy.
+    /// The renderer must not push an overlay job for it either (`Change` is
+    /// not what decides an overlay frame).
+    pub fn overlay_held(&self, out: usize) -> bool {
+        self.model.panel == Some(Panel::Workspaces)
+            && self.ws_hold.is_some_and(|dead| {
+                out == self.model.panel_out
+                    && Instant::now() < dead
+                    && !services::capture::is_frozen(out)
+            })
+    }
+
+    /// Mark the tiles whose monitor shows a frozen copy. Returns whether any
+    /// tile changed, so a copy that lands after the hold still flips its chip.
+    fn mark_still(&mut self) -> bool {
+        let Self { outs, model, .. } = self;
+        let mut changed = false;
+        // No temporary list: this runs every overview step.
+        for t in &mut model.ws_tiles {
+            let still = t
+                .on
+                .as_ref()
+                .and_then(|n| outs.iter().position(|o| o.connected && &o.name == n))
+                .is_some_and(services::capture::is_frozen);
+            if t.still != still {
+                t.still = still;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Tell the capture worker the tile picture size the overview draws at
@@ -1306,6 +1358,11 @@ impl AppState {
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
         // A capture request waits for its turn, never longer than the poll.
+        if let Some(at) = self.ws_hold {
+            if self.overlay_held(self.model.panel_out) {
+                soon = Some(soon.map_or(at, |s| s.min(at)));
+            }
+        }
         if let Some(d) = self.cap.until_due() {
             let at = now + d;
             soon = Some(soon.map_or(at, |s| s.min(at)));
@@ -1342,15 +1399,22 @@ impl AppState {
         let overview = self.model.panel == Some(Panel::Workspaces);
         if overview != services::capture::is_on() {
             if overview {
-                services::capture::start();
+                let out = self.model.panel_out;
+                self.begin_ws_capture(out);
             } else {
                 services::capture::stop();
+                self.ws_hold = None;
             }
         }
         if let (Some(shm), Some(qh)) = (self.shm.as_ref(), self.qh.as_ref()) {
             self.cap
                 .sync(&self.outs, &self.comp_state, Some(shm), qh);
         }
+        // The overview's first frame waits (at most `WS_HOLD`) for the copy
+        // of the output it is opened on, so that copy shows the screen
+        // without the overview. Until then that output's overlay is held
+        // (`overlay_held`, enforced in the renderer); its bar is redrawn, for
+        // the compositor to draw and answer the copy.
         let scale = config::motion_scale();
         self.step_feedback(dt, scale);
         let bar_moving = self.slide.is_active() || self.flare.is_active();
@@ -1590,6 +1654,36 @@ impl AppState {
             matches!(panel, Some(Panel::Sound | Panel::Dashboard)),
             matches!(panel, Some(Panel::Network | Panel::Dashboard)),
         );
+        // The overview's first frame waits (at most `WS_HOLD`) for the copy
+        // of the output it is opened on, so that copy shows the screen
+        // without the overview. Until then that output's overlay is held
+        // (`overlay_held`, enforced in the renderer); its bar is redrawn, for
+        // the compositor to draw and answer the copy.
+        if self.model.panel == Some(Panel::Workspaces) {
+            let mut dirty = false;
+            if let Some(dead) = self.ws_hold {
+                let out = self.model.panel_out;
+                if services::capture::is_frozen(out) || Instant::now() >= dead {
+                    self.ws_hold = None;
+                    // The fade may have run its course while held: show it now.
+                    dirty = true;
+                } else if let Some(o) = self.outs.get_mut(out) {
+                    o.overlay.change = Change::Nothing;
+                    o.bar.change = Change::Full;
+                }
+            }
+            // A frozen copy that lands after `WS_HOLD` still marks its tile
+            // (and repaints the chip): the hold only bounds the first wait.
+            // One call per step, only once the hold is over.
+            if self.ws_hold.is_none() && self.mark_still() {
+                dirty = true;
+            }
+            if dirty {
+                self.dirty_overlay();
+            }
+        } else {
+            self.ws_hold = None;
+        }
     }
 
     pub fn apply_zones(&mut self) {
