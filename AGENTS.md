@@ -302,7 +302,8 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   - The threads decode at most `DECODE_PIXELS` at once (a larger picture goes
     alone), and PNGs are read row by row: 4 large decodes side by side, or one
     16-bit 8K PNG read whole, cost hundreds of MB.
-  Landing copies fade one part of the stage at a time (`Gallery::release`:
+  Landing sharp copies fade one part of the stage at a time (soft ones never
+  wait, as a card without one shows only a stand-in; `Gallery::release`:
   the middle card, then the left slices, then the right), because a frame
   repaints the box around what changes; before the opening shows any card
   they are simply there. An `Item::Image` marked `opaque` at full opacity lets

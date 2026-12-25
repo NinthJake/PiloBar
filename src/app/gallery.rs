@@ -128,7 +128,7 @@ fn tween(dur: f32) -> Tween {
     t
 }
 
-/// A picture's fade as it lands: at nothing until [`Gallery::release`] lets
+/// A sharp copy's fade as it lands: at nothing until [`Gallery::release`] lets
 /// it run (at once with motion off).
 fn waiting_tween() -> Tween {
     let mut t = Tween::eased(0.0, SHARP_S * config::motion_scale(), Ease::OutCubic);
@@ -304,20 +304,16 @@ impl Gallery {
         moved
     }
 
-    /// Start waiting fades, one part of the stage at a time: the middle card
+    /// Start waiting sharp fades, one part of the stage at a time: the middle card
     /// first, then the slices left of it, then those right of it. A frame
     /// repaints the box around what changes, so fading them all together
     /// repaints most of the screen. Off the stage there is nothing to see and
     /// nothing to wait for. While any fade waits, one is running, so the
-    /// frames that start the next keep coming.
+    /// frames that start the next keep coming. Soft copies never wait (a card
+    /// with none shows only a stand-in), and sharp ones wait for them.
     ///
     /// With `unseen`, no card is drawn yet: what has landed is simply there.
     pub(super) fn release(&mut self, paths: &[PathBuf], scroll: f32, unseen: bool) {
-        let running = self
-            .entries
-            .values()
-            .flat_map(|e| [&e.fade, &e.soft_fade])
-            .any(|f| f.as_ref().is_some_and(|f| f.is_active()));
         let n = paths.len() as isize;
         let mut turn: HashMap<&PathBuf, usize> = HashMap::new();
         if n > 0 && !unseen {
@@ -339,7 +335,19 @@ impl Gallery {
                 *at = (*at).min(part);
             }
         }
-        let waiting = |e: &Entry| [&e.fade, &e.soft_fade].iter().any(|f| f.as_ref().is_some_and(waits));
+        for (path, e) in &mut self.entries {
+            if !turn.contains_key(path) {
+                for fade in [&mut e.fade, &mut e.soft_fade].into_iter().flatten() {
+                    fade.set(1.0);
+                }
+            }
+        }
+        let running = self
+            .entries
+            .values()
+            .flat_map(|e| [&e.fade, &e.soft_fade])
+            .any(|f| f.as_ref().is_some_and(|f| f.is_active()));
+        let waiting = |e: &Entry| e.fade.as_ref().is_some_and(waits);
         let next = (!running)
             .then(|| {
                 self.entries
@@ -350,14 +358,8 @@ impl Gallery {
             })
             .flatten();
         for (path, e) in &mut self.entries {
-            let part = turn.get(path).copied();
-            for fade in [&mut e.fade, &mut e.soft_fade].into_iter().flatten() {
-                if !waits(fade) {
-                    continue;
-                }
-                if part.is_none() {
-                    fade.set(1.0);
-                } else if part == next {
+            if let Some(fade) = e.fade.as_mut().filter(|f| waits(f)) {
+                if turn.get(path).copied() == next {
                     fade.to(1.0);
                 }
             }
@@ -506,7 +508,11 @@ impl Gallery {
                 // Unless the sharp copy already covers it.
                 let covered =
                     e.sharp.is_some() && e.fade.as_ref().is_none_or(|f| f.value() >= 1.0);
-                e.soft_fade = (e.soft.is_none() && !covered).then(waiting_tween);
+                e.soft_fade = (e.soft.is_none() && !covered).then(|| {
+                    let mut t = waiting_tween();
+                    t.to(1.0);
+                    t
+                });
                 e.under = stood;
                 e.soft = Some(px);
             }
@@ -666,6 +672,39 @@ mod tests {
         assert_eq!(shown(&gallery), [1.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
         run(&mut gallery);
         assert_eq!(shown(&gallery), [1.0; 6]);
+    }
+
+    #[test]
+    fn a_soft_copy_never_waits_its_turn() {
+        if !config::motion_on() {
+            return;
+        }
+        let paths: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("{i}.png"))).collect();
+        let mut gallery = Gallery::default();
+        let land = |gallery: &mut Gallery, i: usize, kind| {
+            gallery.keep.insert(paths[i].clone());
+            gallery.receive(Ready {
+                path: paths[i].clone(),
+                kind,
+                px: Some(vec![0xffc0_c0c0; 64 * 36].into()),
+                w: 64,
+                h: 36,
+            });
+        };
+        let g = layout(1920, 1080);
+        // The middle card has its turn coming; the far right one has nothing.
+        land(&mut gallery, 10, Kind::Sharp);
+        land(&mut gallery, 12, Kind::Soft);
+        gallery.release(&paths, 10.0, false);
+        gallery.step(0.02, Instant::now(), &g);
+        assert!(gallery.picture(&paths[12]).soft_t > 0.0);
+        assert_eq!(gallery.picture(&paths[10]).sharp_t, 0.0);
+        while gallery.is_active() {
+            gallery.step(0.02, Instant::now(), &g);
+        }
+        gallery.release(&paths, 10.0, false);
+        gallery.step(0.02, Instant::now(), &g);
+        assert!(gallery.picture(&paths[10]).sharp_t > 0.0);
     }
 
     #[test]
