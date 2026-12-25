@@ -713,7 +713,9 @@ impl<'a> Buf<'a> {
     /// could not tell a 387×205 picture from a 384×202 rect, and the old
     /// aspect guess silently drew nothing when the count did not divide.
     pub fn blit_rounded(&mut self, r: Rect, radius: f32, px: &[u32], sw: u32, sh: u32) {
-        if px.len() == (r.w * r.h) as usize {
+        // Only a source of exactly the rect's shape is copied as it is: the
+        // same pixel count can be another shape (2×8 into 4×4).
+        if sw == r.w && sh == r.h && px.len() == (sw * sh) as usize {
             self.round_rect_with(r, radius, |b, x, y, cov| {
                 b.blend_cov(r.x + x, r.y + y, px[(y * r.w + x) as usize], cov)
             });
@@ -1203,6 +1205,25 @@ mod tests {
             .blit_rounded(Rect::new(0, 0, 2, 1), 0.0, &exact, 2, 1);
         assert_eq!(half.pixel(0, 0), 0xFF_12_34_56);
         assert_eq!(half.pixel(1, 0), 0xFF_12_34_56);
+        // An equal-area source of another shape (4x4 left-green/right-red
+        // into 2x8) is resampled, not copied with the rect's stride: a copy
+        // would read index 1*2+0 = source (2,0), red, at dest (0,1) where the
+        // source's left half is green.
+        let mut shape = Framebuf::new(2, 8);
+        shape.view().fill(0xFF_00_00_FF);
+        let mut wide = vec![0xFF_00_FF_00u32; 16]; // 4x4
+        for y in 0..4 {
+            for x in 0..4 {
+                wide[y * 4 + x] = if x < 2 { 0xFF_00_FF_00 } else { 0xFF_FF_00_00 };
+            }
+        }
+        shape.view().blit_rounded(Rect::new(0, 0, 2, 8), 0.0, &wide, 4, 4);
+        assert_eq!(
+            shape.pixel(0, 1),
+            0xFF_00_FF_00,
+            "left column resampled, not stride-copied"
+        );
+        assert_eq!(shape.pixel(1, 1), 0xFF_FF_00_00);
         // A count that is not sw*sh draws nothing rather than reading past.
         let mut bad = Framebuf::new(2, 1);
         bad.view().fill(0xFF_00_00_FF);

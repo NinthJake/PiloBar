@@ -735,20 +735,17 @@ impl AppState {
     /// Mark the tiles whose monitor shows a frozen copy. Returns whether any
     /// tile changed, so a copy that lands after the hold still flips its chip.
     fn mark_still(&mut self) -> bool {
-        let still: Vec<bool> = self
-            .model
-            .ws_tiles
-            .iter()
-            .map(|t| {
-                t.on.as_ref()
-                    .and_then(|n| self.outs.iter().position(|o| o.connected && &o.name == n))
-                    .is_some_and(services::capture::is_frozen)
-            })
-            .collect();
+        let Self { outs, model, .. } = self;
         let mut changed = false;
-        for (t, s) in self.model.ws_tiles.iter_mut().zip(still) {
-            if t.still != s {
-                t.still = s;
+        // No temporary list: this runs every overview step.
+        for t in &mut model.ws_tiles {
+            let still = t
+                .on
+                .as_ref()
+                .and_then(|n| outs.iter().position(|o| o.connected && &o.name == n))
+                .is_some_and(services::capture::is_frozen);
+            if t.still != still {
+                t.still = still;
                 changed = true;
             }
         }
@@ -1663,25 +1660,29 @@ impl AppState {
         // (`overlay_held`, enforced in the renderer); its bar is redrawn, for
         // the compositor to draw and answer the copy.
         if self.model.panel == Some(Panel::Workspaces) {
+            let mut dirty = false;
             if let Some(dead) = self.ws_hold {
                 let out = self.model.panel_out;
                 if services::capture::is_frozen(out) || Instant::now() >= dead {
                     self.ws_hold = None;
-                    self.mark_still();
                     // The fade may have run its course while held: show it now.
-                    self.dirty_overlay();
+                    dirty = true;
                 } else if let Some(o) = self.outs.get_mut(out) {
                     o.overlay.change = Change::Nothing;
                     o.bar.change = Change::Full;
                 }
             }
+            // A frozen copy that lands after `WS_HOLD` still marks its tile
+            // (and repaints the chip): the hold only bounds the first wait.
+            // One call per step, only once the hold is over.
+            if self.ws_hold.is_none() && self.mark_still() {
+                dirty = true;
+            }
+            if dirty {
+                self.dirty_overlay();
+            }
         } else {
             self.ws_hold = None;
-        }
-        // A frozen copy that lands after `WS_HOLD` still marks its tile (and
-        // repaints the chip): the hold only bounds the first frame's wait.
-        if self.model.panel == Some(Panel::Workspaces) && self.mark_still() {
-            self.dirty_overlay();
         }
     }
 
