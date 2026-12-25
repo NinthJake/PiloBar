@@ -35,14 +35,17 @@ kill $(pgrep -x qs)            # or the specific PID from pgrep -ax qs
 pilo &
 ```
 
-Hyprland keybinds can call the built-in client:
+Hyprland keybinds can call the built-in client. Spell out `~/.local/bin/pilo`:
+Hyprland's exec PATH does not include it. This Hyprland (0.57) takes Lua binds
+in `~/.config/hypr/hyprland.lua`, where the user's config has:
 
-```conf
-bind = SUPER, Space, exec, pilo toggle launcher
-bind = SUPER, C,     exec, pilo toggle calendar
-bind = SUPER, TAB,   exec, pilo toggle workspaces
-bind = SUPER, Escape, exec, pilo close
+```lua
+hl.bind("SUPER + Tab", hl.dsp.exec_cmd("~/.local/bin/pilo toggle workspaces"))
 ```
+
+The other panels follow the same form (`hl.bind("SUPER + Space", ... launcher)`,
+`SUPER + W` wallpaper picker, `SUPER + C` calendar, `SUPER + Escape` `pilo
+close`).
 
 ## What works
 

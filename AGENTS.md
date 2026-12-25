@@ -17,6 +17,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   spells the path out. The QML shell and pilo cannot both own
   `org.freedesktop.Notifications`; stop `qs -c pilo` before starting pilo for
   Rust toasts.
+- Installed bind (`~/.config/hypr/hyprland.lua`, the same file as
+  `~/.config/fedup/dotfiles/hypr/hyprland.lua`): `hl.bind("SUPER + Tab",
+  hl.dsp.exec_cmd("~/.local/bin/pilo toggle workspaces"))`. The binary under
+  `~/.local/bin/pilo` is the release build from this worktree; restart only
+  that process after installing (`cp` into the run binary fails with "Text
+  file busy", write a temp name and `mv`).
 - IPC: `pilo toggle <launcher|calendar|network|sound|windows|workspaces|dashboard|settings>`,
   `pilo close`, `pilo volume up|down|set|mute|toggle-mute`,
   `pilo bar open|close|toggle`, `pilo workspace <id>`,
