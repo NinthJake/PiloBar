@@ -116,11 +116,14 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     until `capture::unfreeze` (`Shared::still` in `sync`; `until_due`
     ignores it), so the still tile costs no wakeups and allocates nothing.
     `begin_ws_capture` also sets `ws_hold`: for at most `WS_HOLD`
-    (250 ms) the overview's first frame on that output is not committed
-    (its overlay change is cleared at the end of `step`; the bar is redrawn
-    so the compositor draws and answers the copy), which is how the copy is
-    taken before the overlay is on screen. On release `mark_still` sets
-    `WsTile.still` and the overlay is dirtied. The tile's chip reads
+    (250 ms) the overlay on that output is not mapped or committed at all
+    (`AppState::overlay_held`, checked first in the renderer's overlay
+    branch — `overlay.change` does not gate an overlay job — and
+    `next_deadline_ms` wakes at the deadline). Only the bar is redrawn, so
+    the compositor draws and answers the copy before anything of the
+    overview can reach it; sending `capture_output` in the same dispatch as
+    an overlay commit put the overview in the copy. On release `mark_still`
+    sets `WsTile.still` and the overlay is dirtied. The tile's chip reads
     "not live" ("still" on a narrow tile).
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge

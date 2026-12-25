@@ -718,6 +718,20 @@ impl AppState {
         self.ws_hold = Some(Instant::now() + Self::WS_HOLD);
     }
 
+    /// Whether `out`'s overlay must stay unmapped and uncommitted while the
+    /// frozen copy of the overview's output is taken: anything the overlay
+    /// commits before the compositor answers the copy lands in the copy.
+    /// The renderer must not push an overlay job for it either (`Change` is
+    /// not what decides an overlay frame).
+    pub fn overlay_held(&self, out: usize) -> bool {
+        self.model.panel == Some(Panel::Workspaces)
+            && self.ws_hold.is_some_and(|dead| {
+                out == self.model.panel_out
+                    && Instant::now() < dead
+                    && !services::capture::is_frozen(out)
+            })
+    }
+
     /// Mark the tiles whose monitor shows a frozen copy.
     fn mark_still(&mut self) {
         let still: Vec<bool> = self
@@ -1341,6 +1355,11 @@ impl AppState {
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
         // A capture request waits for its turn, never longer than the poll.
+        if let Some(at) = self.ws_hold {
+            if self.overlay_held(self.model.panel_out) {
+                soon = Some(soon.map_or(at, |s| s.min(at)));
+            }
+        }
         if let Some(d) = self.cap.until_due() {
             let at = now + d;
             soon = Some(soon.map_or(at, |s| s.min(at)));
@@ -1390,8 +1409,9 @@ impl AppState {
         }
         // The overview's first frame waits (at most `WS_HOLD`) for the copy
         // of the output it is opened on, so that copy shows the screen
-        // without the overview. Until then that output's overlay is not
-        // redrawn; its bar is, for the compositor to draw and answer the copy.
+        // without the overview. Until then that output's overlay is held
+        // (`overlay_held`, enforced in the renderer); its bar is redrawn, for
+        // the compositor to draw and answer the copy.
         let scale = config::motion_scale();
         self.step_feedback(dt, scale);
         let bar_moving = self.slide.is_active() || self.flare.is_active();
@@ -1633,8 +1653,9 @@ impl AppState {
         );
         // The overview's first frame waits (at most `WS_HOLD`) for the copy
         // of the output it is opened on, so that copy shows the screen
-        // without the overview. Until then that output's overlay is not
-        // redrawn; its bar is, for the compositor to draw and answer the copy.
+        // without the overview. Until then that output's overlay is held
+        // (`overlay_held`, enforced in the renderer); its bar is redrawn, for
+        // the compositor to draw and answer the copy.
         if self.model.panel == Some(Panel::Workspaces) {
             if let Some(dead) = self.ws_hold {
                 let out = self.model.panel_out;

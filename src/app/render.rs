@@ -122,7 +122,10 @@ impl AppState {
             // ------------------------------------------------ overlay --
             {
                 let overlay = &self.outs[i].overlay;
-                if overlay_wanted(self, i) {
+                if self.overlay_held(i) {
+                    // The frozen copy is still being taken: nothing of the
+                    // overview may reach the compositor before it is answered.
+                } else if overlay_wanted(self, i) {
                     if overlay.conf_px.is_none() {
                         map.push((i, Kind::Overlay));
                     } else if overlay.ready() || overlay.prev_items.is_empty() {
