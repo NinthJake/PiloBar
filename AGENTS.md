@@ -17,6 +17,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   spells the path out. The QML shell and pilo cannot both own
   `org.freedesktop.Notifications`; stop `qs -c pilo` before starting pilo for
   Rust toasts.
+- Installed bind (`~/.config/hypr/hyprland.lua`, the same file as
+  `~/.config/fedup/dotfiles/hypr/hyprland.lua`): `hl.bind("SUPER + Tab",
+  hl.dsp.exec_cmd("~/.local/bin/pilo toggle workspaces"))`. The binary under
+  `~/.local/bin/pilo` is the release build from this worktree; restart only
+  that process after installing (`cp` into the run binary fails with "Text
+  file busy", write a temp name and `mv`).
 - IPC: `pilo toggle <launcher|calendar|network|sound|windows|workspaces|dashboard|settings>`,
   `pilo close`, `pilo volume up|down|set|mute|toggle-mute`,
   `pilo bar open|close|toggle`, `pilo workspace <id>`,
@@ -64,13 +70,87 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     hits and all.
   - Power buttons sit on the left and the confirm's Yes on the right, so a
     double click cannot confirm.
-- The workspace switcher (`Panel::Workspaces`, `src/panels/workspaces.rs`,
-  `pilo toggle workspaces`) snapshots every normal non-empty workspace at
-  open, ordered by id, and marks the one active on the compositor-focused
-  output. Selecting moves that workspace there and focuses it; the invoking
-  monitor's workspace is moved back so the two swap. Hyprland's Lua
-  `hl.dsp.workspace.move` only moves (and does not swap), so
-  `compositor::swap_workspace_into` issues move, move-back, focus, focus.
+- The workspace overview (`Panel::Workspaces`, `src/panels/workspaces.rs`,
+  `pilo toggle workspaces`) is a full-screen panel on the invoking output: a
+  dimmed click-outside scrim with the tiles floating straight on it (no outer
+  panel). The bare `Workspaces` title sits above the tile grid and the key
+  hint below it. The grid has one tile per normal non-empty workspace ordered
+  by id, each tile a rounded dark card (no grey outline; selected/active keep
+  a primary ring) with a soft drop shadow stack (`push_shadow` in
+  `workspaces.rs`, clipped to the output) like the wallpaper picker's cards.
+  Each tile is a scaled picture of its workspace (every window a card at its
+  tiled position, scaled from its monitor's logical size with a 1 px seam; the
+  focused window's card is highlighted). A transparent `PanelBody` rect over
+  `layout.card` absorbs clicks on the bare title, hint and gaps between tiles
+  so a click outside the content bounds is still what closes the overview;
+  the entrance transform still scales/fades every item about that rect. The
+  tile grid, card rects, hit testing and keyboard selection are pure functions
+  with unit tests in `workspaces.rs` (`tile_grid`, `overview_layout`,
+  `window_rect`, `hit_test`, `select_nav`, `decide`, plus drag `drag_started`,
+  `drop_target`, `hover_target`, `decide_drop`, `decide_target_drop`,
+  `target_rect`, `ghost_rect`, `pointer_in_surface`). Arrows
+  move the selection across the grid, Enter or a click on a tile/window
+  opens it, Escape closes. A window card can be dragged onto another tile to
+  move that window there, or onto another card of its own tile to swap the
+  two windows in place: a press becomes a drag after `DRAG_THRESHOLD` (6 px)
+  of movement so a shorter release is still a click; the ghost card follows
+  the pointer after every tile with the original size and grab offset and a
+  primary ring, and the valid target under the pointer gets a primary
+  highlight (`target_rect`: the whole target tile, or the target card inside
+  the source tile). On drop `decide_target_drop` uses the live compositor
+  state: the source tile's empty space or header (anything not a card) or
+  outside the tiles does nothing; another card of the source tile swaps the
+  two windows by one `hl.dsp.window.swap` (Hyprland refuses the swap while
+  either window is fullscreen); the invoking monitor's active workspace
+  tile moves the window and then focuses it; any other tile (inactive, or
+  active on another monitor) only moves the window by one
+  `hl.dsp.window.move({ window = address, workspace = selector, follow = false })`
+  with no swap. The drop waits for a roundtrip after the frame in
+  `main.rs` (`PendingWindowDrop`) before dispatching. The focusing drop closes
+  the overview first so Hyprland has the exclusive keyboard released before
+  the focus dispatch; a move-only drop or swap keeps the overview open and
+  its tiles follow the compositor. Escape or the pointer leaving the surface
+  cancels a drag, clearing the press so no click fires on release; while a
+  button is held Hyprland sends motion past the surface's edge instead of
+  `wl_pointer.leave`, so out-of-bounds motion cancels there too. Selecting
+  moves that workspace to the invoking monitor and focuses it; when it is
+  active on another monitor the invoking monitor's workspace is moved back so
+  the two swap. Hyprland's Lua `hl.dsp.workspace.move` only moves (and does
+  not swap), so `compositor::swap_workspace_into` issues move, move-back,
+  focus, focus. While open the tiles follow the live compositor state
+  (`refresh_workspaces`), and each card draws the live capture preview from
+  `services/capture` (window icon + title over it, a plain themed rect until
+  the first frame). `capture::start` runs on open, `stop` once the close fade
+  is over (or on an instant close/replacement), `set_tile` gets the tile
+  picture size, and `capture::revision` is polled in `step` so the overlay is
+  dirtied only when a new capture frame lands or compositor state changes;
+  the item sequence per tile/card is fixed so a landing preview damages only
+  that card.
+  - The workspace active on the invoking monitor would show the overview
+    itself: Hyprland 0.57.2 cannot leave one layer out of a monitor copy
+    (only the `noScreenShare` rule, which paints black), so that one tile is
+    a frozen copy. `begin_ws_capture` calls `capture::start` and then
+    `capture::freeze(out)`: the service copies that output once, marks it
+    landed in `land` (`capture::is_frozen`), and asks for nothing more for it
+    until `capture::unfreeze` (`Shared::still` in `sync`; `until_due`
+    ignores it), so the still tile costs no wakeups and allocates nothing.
+    `begin_ws_capture` also sets `ws_hold`: for at most `WS_HOLD`
+    (250 ms) the overlay on that output is not mapped or committed at all
+    (`AppState::overlay_held`, checked first in the renderer's overlay
+    branch — `overlay.change` does not gate an overlay job — and
+    `next_deadline_ms` wakes at the deadline). Only the bar is redrawn, so
+    the compositor draws and answers the copy before anything of the
+    overview can reach it; sending `capture_output` in the same dispatch as
+    an overlay commit put the overview in the copy. On release `mark_still`
+    sets `WsTile.still` and the overlay is dirtied; `step` calls it every
+    overview frame too, so a copy answered after `WS_HOLD` still flips the
+    chip. The tile's chip reads "not live" ("still" on a narrow tile).
+    - A tile preview's pixels come from the window's share of the
+      whole-output tile, which can miss the drawn card rect by a pixel or two
+      after the 1 px seam and scale rounding (387×205 into 384×202). The
+      scene's `blit_rounded` takes the source's `w`×`h` (from `IconPx`)
+      explicitly and resamples; inferring the size from the pixel count drew
+      nothing ("silently returned") for most cards.
 - The control dashboard (`Panel::Dashboard`, `src/panels/dashboard/`,
   `pilo toggle dashboard`) is the bar's network/sound icons' right-edge
   sidebar, laid out like a phone's quick settings. Its root page, top to

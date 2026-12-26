@@ -14,6 +14,7 @@ pub mod render;
 pub mod surface;
 pub mod wallpaper;
 
+use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -55,6 +56,73 @@ pub enum Change {
     Full,
 }
 
+/// A workspace focus/move/swap chosen in the overview, run once the
+/// compositor has seen the exclusive layer give the keyboard up. Hyprland
+/// ignores focus dispatches while an exclusive layer still holds it, and the
+/// `set_keyboard_interactivity(None)` sent by `close_panel` only reaches it on
+/// the next roundtrip.
+pub struct PendingWorkspace {
+    pub action: crate::panels::workspaces::Apply,
+    pub selector: String,
+    pub monitor: String,
+    /// The monitor the chosen workspace was active on (the swap's other side).
+    pub other: String,
+}
+
+impl PendingWorkspace {
+    pub fn dispatch(&self) {
+        use crate::panels::workspaces::Apply;
+        match &self.action {
+            Apply::Focus => compositor::focus_workspace_sel(&self.selector),
+            Apply::Move => compositor::move_workspace_to_monitor(&self.selector, &self.monitor),
+            Apply::Swap(old) => compositor::swap_workspace_into(
+                &self.selector,
+                &self.monitor,
+                old,
+                &self.other,
+            ),
+        }
+    }
+}
+
+/// A window changed from its overview card: dropping on another workspace
+/// tile moves the window by address (focusing it there when the drop is on
+/// the invoking monitor's own workspace), dropping on another card of the
+/// same tile swaps the two windows in place. The dispatch waits for a
+/// roundtrip after the frame (and, for a focusing drop, after the overview
+/// releases the keyboard by closing).
+pub enum PendingWindowDrop {
+    Move {
+        address: String,
+        selector: String,
+        focus: bool,
+    },
+    Swap {
+        address: String,
+        other: String,
+    },
+}
+
+impl PendingWindowDrop {
+    pub fn dispatch(&self) {
+        match self {
+            PendingWindowDrop::Move {
+                address,
+                selector,
+                focus,
+            } => {
+                compositor::move_window_to_workspace(address, selector);
+                if *focus {
+                    compositor::focus_window(address);
+                }
+            }
+            PendingWindowDrop::Swap { address, other } => {
+                compositor::swap_windows(address, other);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToastView {
     pub id: u32,
@@ -94,6 +162,9 @@ pub struct AppState {
     pub worker: Worker,
     pub comp_backend: Option<compositor::Backend>,
     pub comp_state: Arc<Mutex<CompState>>,
+    /// The overview's live output capture; it holds buffers only while the
+    /// workspace panel is open.
+    pub cap: services::capture::Capture,
 
     pub start: Instant,
     pub hidden: bool,
@@ -122,6 +193,12 @@ pub struct AppState {
     pub file_search: crate::file_search::FileSearch,
     /// A window to focus once the launcher has let go of the keyboard.
     pub pending_focus: Option<String>,
+    /// A workspace dispatch waiting for the overview's keyboard release.
+    pub pending_workspace: Option<PendingWorkspace>,
+    /// A window dropped from the overview, waiting for its roundtrip.
+    pub pending_window_drop: Option<PendingWindowDrop>,
+    /// A window card being dragged in the overview.
+    pub ws_drag: Option<crate::panels::workspaces::WsDrag>,
     pub wall: wallpaper::WallSettings,
     pub wall_loader: Option<crate::services::wallpaper::Loader>,
     /// The fade painter: blends run there, the frame loop only commits.
@@ -149,6 +226,13 @@ pub struct AppState {
     pub wall_preview_asked: Option<(usize, PathBuf, u32, u32)>,
     /// Last quick-controls revision seen, to repaint when a tile changes.
     pub quick_rev: u64,
+    /// Last capture revision seen by the workspace overview, and the physical
+    /// tile pixel size last handed to `capture::set_tile` for each output.
+    pub ws_capture_rev: u64,
+    /// Until when the overview's first frame is held back on the output it
+    /// was opened on, so that output's frozen copy is taken first.
+    pub ws_hold: Option<Instant>,
+    pub ws_tile: HashMap<usize, (u32, u32)>,
     /// Offscreen pixels for the dashboard's scrolled section column.
     pub dash_off: Vec<u32>,
 }
@@ -188,6 +272,7 @@ impl AppState {
             worker,
             comp_backend: backend,
             comp_state: comp_arc,
+            cap: services::capture::Capture::default(),
             start: Instant::now(),
             hidden: false,
             hide_at: None,
@@ -207,6 +292,9 @@ impl AppState {
             notif: None,
             file_search: crate::file_search::FileSearch::new(),
             pending_focus: None,
+            pending_workspace: None,
+            pending_window_drop: None,
+            ws_drag: None,
             wall: wallpaper::WallSettings::load(),
             wall_loader: crate::services::wallpaper::Loader::spawn(),
             wall_blend: crate::services::wallpaper::Blender::spawn(),
@@ -221,6 +309,9 @@ impl AppState {
             arrange_notice: String::new(),
             wall_preview_asked: None,
             quick_rev: 0,
+            ws_capture_rev: 0,
+            ws_hold: None,
+            ws_tile: HashMap::new(),
             dash_off: Vec::new(),
         };
         // A previous pilo may have been killed while the picker owned a
@@ -443,6 +534,11 @@ impl AppState {
                     }
                 }
             }
+            // The overview follows the compositor live while it is open (its
+            // tiles, focused card and active markers are all snapshot state).
+            if self.model.panel == Some(Panel::Workspaces) && !self.panel_closing {
+                self.refresh_workspaces();
+            }
             // The dashboard is NOT dismissed here. The overlay backdrop owns
             // outside clicks (and the bar icon toggles it); closing on a
             // compositor focus change made the panel vanish when focus moved
@@ -557,9 +653,10 @@ impl AppState {
         }
     }
 
-    /// The workspace switcher: snapshot every non-empty workspace for the
-    /// monitor the compositor has focused (same rule as the wallpaper picker)
-    /// and open the panel there. Re-opening refreshes the snapshot.
+    /// The workspace overview: open on the monitor the compositor has focused
+    /// (same rule as the wallpaper picker) with a live snapshot of every
+    /// non-empty workspace. Starting the capture worker is paired with
+    /// `stop_workspaces` once the panel is really gone (after its fade).
     pub fn open_workspaces(&mut self) {
         // Pick up anything the compositor worker saw since the last frame.
         self.sync_comp();
@@ -568,68 +665,366 @@ impl AppState {
             .comp
             .focused_monitor
             .as_ref()
-            .and_then(|n| self.outs.iter().position(|o| &o.name == n))
+            .and_then(|n| self.outs.iter().position(|o| o.connected && &o.name == n))
             .unwrap_or(0);
         let name = self
             .outs
             .get(out)
             .map(|o| o.name.clone())
             .unwrap_or_default();
-        self.model.ws_cards = crate::panels::workspaces::cards(&self.model.comp, &name);
-        self.model.ws_sel = self
-            .model
-            .ws_cards
-            .iter()
-            .position(|c| c.current)
-            .unwrap_or(0);
-        self.model.ws_monitor = name;
-        self.model.ws_old = self
-            .model
-            .comp
-            .active_workspace_selector(&self.model.ws_monitor);
-        if self.model.panel != Some(Panel::Workspaces) || self.panel_closing {
+        let was_open = self.model.panel == Some(Panel::Workspaces);
+        if !was_open {
+            self.begin_ws_capture(out);
+            self.ws_drag = None;
+            self.ws_tile.clear();
+            self.ws_capture_rev = crate::services::capture::revision();
+            self.model.ws_monitor = name.clone();
+            self.model.ws_tiles = crate::panels::workspaces::tiles(&self.model.comp, &name);
+            self.mark_still();
+            self.model.ws_sel = self
+                .model
+                .ws_tiles
+                .iter()
+                .position(|t| t.current)
+                .unwrap_or(0);
             self.toggle_panel(Panel::Workspaces, out, None);
         } else {
-            self.dirty_all();
+            self.model.ws_monitor = name;
+            if self.panel_closing {
+                // A toggle during the close fade reopens the overview it still
+                // holds the tiles for instead of starting a second capture.
+                self.toggle_panel(Panel::Workspaces, out, None);
+            }
+        }
+        self.refresh_workspaces();
+        self.model.ws_sel = self.model.ws_sel.min(self.model.ws_tiles.len().saturating_sub(1));
+        self.dirty_overlay();
+    }
+
+    /// Mark only the overview's overlay dirty (the bar and other surfaces
+    /// have not changed).
+    pub fn dirty_overlay(&mut self) {
+        if let Some(o) = self.outs.get_mut(self.model.panel_out) {
+            o.overlay.change = Change::Full;
         }
     }
 
-    /// Move the switcher's selection and redraw.
-    pub fn ws_nav(&mut self, delta: isize) {
-        let n = self.model.ws_cards.len();
+    /// Rebuild the overview's tiles from the live compositor state, keeping
+    /// the selection on the same workspace when it still exists.
+    pub fn refresh_workspaces(&mut self) {
+        let monitor = self.model.ws_monitor.clone();
+        let old_sel = self.model.ws_sel;
+        let old_key = self
+            .model
+            .ws_tiles
+            .get(old_sel)
+            .map(|t| t.selector.clone());
+        self.model.ws_tiles = crate::panels::workspaces::tiles(&self.model.comp, &monitor);
+        self.mark_still();
+        self.model.ws_sel = old_key
+            .and_then(|k| self.model.ws_tiles.iter().position(|t| t.selector == k))
+            .unwrap_or_else(|| old_sel.min(self.model.ws_tiles.len().saturating_sub(1)));
+        self.sync_ws_capture();
+    }
+
+    /// How long the overview's first frame may wait for its output's frozen
+    /// copy (the compositor answers a copy when it next draws).
+    const WS_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// Start capturing for the overview opened on `out`: one copy of that
+    /// output before anything of the overview is on it, then none more.
+    fn begin_ws_capture(&mut self, out: usize) {
+        services::capture::start();
+        services::capture::freeze(out);
+        self.ws_hold = Some(Instant::now() + Self::WS_HOLD);
+    }
+
+    /// Whether `out`'s overlay must stay unmapped and uncommitted while the
+    /// frozen copy of the overview's output is taken: anything the overlay
+    /// commits before the compositor answers the copy lands in the copy.
+    /// The renderer must not push an overlay job for it either (`Change` is
+    /// not what decides an overlay frame).
+    pub fn overlay_held(&self, out: usize) -> bool {
+        self.model.panel == Some(Panel::Workspaces)
+            && self.ws_hold.is_some_and(|dead| {
+                out == self.model.panel_out
+                    && Instant::now() < dead
+                    && !services::capture::is_frozen(out)
+            })
+    }
+
+    /// Mark the tiles whose monitor shows a frozen copy. Returns whether any
+    /// tile changed, so a copy that lands after the hold still flips its chip.
+    fn mark_still(&mut self) -> bool {
+        let Self { outs, model, .. } = self;
+        let mut changed = false;
+        // No temporary list: this runs every overview step.
+        for t in &mut model.ws_tiles {
+            let still = t
+                .on
+                .as_ref()
+                .and_then(|n| outs.iter().position(|o| o.connected && &o.name == n))
+                .is_some_and(services::capture::is_frozen);
+            if t.still != still {
+                t.still = still;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Tell the capture worker the tile picture size the overview draws at
+    /// (only when it changes) and pull the current previews into the model.
+    fn sync_ws_capture(&mut self) {
+        if self.model.panel != Some(Panel::Workspaces) {
+            return;
+        }
+        let out_idx = self.model.panel_out;
+        let Some((sw, sh, scale)) = self
+            .outs
+            .get(out_idx)
+            .map(|o| (o.screen_w.max(1), o.screen_h.max(1), o.sc()))
+        else {
+            return;
+        };
+        let aspect =
+            crate::panels::workspaces::monitor_aspect(&self.model.comp, &self.model.ws_monitor);
+        let layout = crate::panels::workspaces::overview_layout(
+            sw,
+            sh,
+            self.model.ws_tiles.len(),
+            aspect,
+        );
+        if layout.tile_w > 0 && layout.tile_h > 0 {
+            // Capture's tile is the pixel size the whole-output picture is
+            // filtered to: the overview draws it on this output's buffer, so
+            // its physical pixels are the logical tile times this scale.
+            let tile = (
+                ((layout.tile_w as f32 * scale).round() as u32).max(1),
+                ((layout.tile_h as f32 * scale).round() as u32).max(1),
+            );
+            // A preview comes from the output showing the tile's workspace;
+            // each queried output needs its tile size set before preview().
+            let mut queried: Vec<usize> = Vec::new();
+            for tile in &self.model.ws_tiles {
+                let Some(name) = tile.on.as_deref() else {
+                    continue;
+                };
+                if let Some(i) = self
+                    .outs
+                    .iter()
+                    .position(|o| o.connected && o.name == name)
+                {
+                    if !queried.contains(&i) {
+                        queried.push(i);
+                    }
+                }
+            }
+            for i in queried {
+                if self.ws_tile.get(&i) != Some(&tile) {
+                    crate::services::capture::set_tile(i, tile);
+                    self.ws_tile.insert(i, tile);
+                }
+            }
+        }
+        self.fetch_ws_previews();
+    }
+
+    /// Copy the latest captured previews into the overview's window cards.
+    /// Only a tile whose workspace is shown on a connected output has a
+    /// frame to crop from (from that output, not the invoking one); a hidden
+    /// workspace keeps the plain placeholder. Cheap until the capture
+    /// revision moves; the frames stay owned by the capture worker and only
+    /// their `Arc` is shared.
+    fn fetch_ws_previews(&mut self) {
+        if self.model.panel != Some(Panel::Workspaces) {
+            return;
+        }
+        let Self { outs, model, .. } = self;
+        let crate::model::Model { comp, ws_tiles, .. } = model;
+        for tile in ws_tiles.iter_mut() {
+            let source = tile
+                .on
+                .as_deref()
+                .and_then(|name| outs.iter().position(|o| o.connected && o.name == name));
+            for w in tile.windows.iter_mut() {
+                w.preview = source.and_then(|out_idx| {
+                    comp.clients
+                        .iter()
+                        .find(|c| c.address == w.address)
+                        .and_then(|c| crate::services::capture::preview(out_idx, c))
+                });
+            }
+        }
+    }
+
+    /// Stop the capture worker and drop the previews once the overview is
+    /// gone (its close fade is over, or it closed instantly).
+    fn stop_workspaces(&mut self) {
+        crate::services::capture::stop();
+        self.ws_tile.clear();
+        for tile in &mut self.model.ws_tiles {
+            for w in &mut tile.windows {
+                w.preview = None;
+            }
+        }
+        self.model.ws_tiles.clear();
+        self.model.ws_sel = 0;
+        self.ws_drag = None;
+    }
+
+    /// Move the overview's selection across the tile grid and redraw.
+    pub fn ws_nav(&mut self, nav: crate::panels::workspaces::Nav) {
+        let n = self.model.ws_tiles.len();
         if n == 0 {
             return;
         }
-        self.model.ws_sel = crate::panels::workspaces::step(self.model.ws_sel, delta, n);
-        self.dirty_all();
+        let (sw, sh) = self
+            .outs
+            .get(self.model.panel_out)
+            .map(|o| (o.screen_w.max(1), o.screen_h.max(1)))
+            .unwrap_or((1920, 1080));
+        let aspect =
+            crate::panels::workspaces::monitor_aspect(&self.model.comp, &self.model.ws_monitor);
+        let layout = crate::panels::workspaces::overview_layout(sw, sh, n, aspect);
+        let sel = crate::panels::workspaces::select_nav(self.model.ws_sel, nav, layout.cols, n);
+        if sel != self.model.ws_sel {
+            self.model.ws_sel = sel;
+            self.dirty_overlay();
+        }
     }
 
-    /// Take the selected card: its workspace comes to the monitor the panel was
-    /// opened on and is focused there, and that monitor's workspace takes its
-    /// place (when it is already there, just focus it).
-    pub fn apply_workspace_selection(&mut self) {
-        let Some(card) = self.model.ws_cards.get(self.model.ws_sel) else {
+    /// Cancel an in-progress card drag (Escape, closing the overview, the
+    /// pointer leaving the surface) and repaint the ghost/highlight away.
+    pub fn cancel_ws_drag(&mut self) {
+        if self.ws_drag.take().is_some() {
+            // The press that began the drag must not turn the next release
+            // into a click on the stale card target.
+            self.input.pressed = None;
+            self.dirty_overlay();
+        }
+    }
+
+    /// A drag motion: after the threshold the ghost follows the pointer and
+    /// the overlay repaints; below it nothing is drawn yet. Motion past the
+    /// overlay's bounds cancels the drag like a pointer leave (a held button
+    /// keeps pointer focus on the surface, so no leave arrives).
+    pub fn ws_drag_motion(&mut self, x: f32, y: f32) {
+        if self.ws_drag.is_none() {
+            return;
+        }
+        let Some((sw, sh)) = self
+            .outs
+            .get(self.model.panel_out)
+            .map(|o| (o.screen_w.max(1), o.screen_h.max(1)))
+        else {
+            self.cancel_ws_drag();
             return;
         };
-        let (selector, here, source) = (card.selector.clone(), card.current, card.monitor.clone());
+        if !crate::panels::workspaces::pointer_in_surface((x, y), sw, sh) {
+            self.cancel_ws_drag();
+            return;
+        }
+        let Some(d) = self.ws_drag.as_mut() else {
+            return;
+        };
+        d.pos = (x, y);
+        if !d.started && crate::panels::workspaces::drag_started(d.start, d.pos) {
+            d.started = true;
+        }
+        if d.started {
+            self.dirty_overlay();
+        }
+    }
+
+    /// A release ending a drag candidate. Returns `true` when the threshold
+    /// was crossed (the release is a drop); `false` leaves an unmoved press
+    /// to the ordinary click path.
+    pub fn ws_drag_release(&mut self) -> bool {
+        let Some(drag) = self.ws_drag.take() else {
+            return false;
+        };
+        if !drag.started {
+            return false;
+        }
+        self.dirty_overlay();
+        self.finish_ws_drop(&drag);
+        true
+    }
+
+    /// Run the drop decision for a dropped card from the live compositor
+    /// state. Dropping on the source tile's empty space or outside the tiles
+    /// does nothing; another card of the source tile swaps the two windows;
+    /// a move to the invoking monitor's active workspace closes the overview
+    /// so the window can be focused there after the move.
+    fn finish_ws_drop(&mut self, drag: &crate::panels::workspaces::WsDrag) {
+        use crate::panels::workspaces::{decide_target_drop, hover_target, DropDecision};
+        self.sync_comp();
+        let out_idx = self.model.panel_out;
+        let Some((sw, sh)) = self
+            .outs
+            .get(out_idx)
+            .map(|o| (o.screen_w.max(1), o.screen_h.max(1)))
+        else {
+            return;
+        };
         let monitor = self.model.ws_monitor.clone();
-        let action = crate::panels::workspaces::decide(
-            &source,
-            &monitor,
-            here,
-            self.model.ws_old.as_deref(),
-            &selector,
-        );
-        self.close_panel();
-        match action {
-            crate::panels::workspaces::Apply::Focus => compositor::focus_workspace_sel(&selector),
-            crate::panels::workspaces::Apply::Move => {
-                compositor::move_workspace_to_monitor(&selector, &monitor)
+        let tiles = &self.model.ws_tiles;
+        let aspect = crate::panels::workspaces::monitor_aspect(&self.model.comp, &monitor);
+        let layout = crate::panels::workspaces::overview_layout(sw, sh, tiles.len(), aspect);
+        let target = hover_target(drag, tiles, &layout.tiles, &monitor);
+        let decision = decide_target_drop(drag, target, tiles, &monitor);
+        match decision {
+            DropDecision::Noop => {}
+            DropDecision::Move { selector, focus } => {
+                self.pending_window_drop = Some(PendingWindowDrop::Move {
+                    address: drag.address.clone(),
+                    selector,
+                    focus,
+                });
+                if focus {
+                    self.close_panel();
+                }
             }
-            crate::panels::workspaces::Apply::Swap(old) => {
-                compositor::swap_workspace_into(&selector, &monitor, &old, &source)
+            DropDecision::Swap { address } => {
+                self.pending_window_drop = Some(PendingWindowDrop::Swap {
+                    address: drag.address.clone(),
+                    other: address,
+                });
             }
         }
+    }
+
+    /// Take the selected tile: its workspace comes to the monitor the panel
+    /// was opened on and is focused there; when it is active on another
+    /// monitor the two swap places (as the panel has always done). The whole
+    /// decision is read from the live compositor state.
+    pub fn apply_workspace_selection(&mut self) {
+        self.sync_comp();
+        let Some(tile) = self.model.ws_tiles.get(self.model.ws_sel).cloned() else {
+            return;
+        };
+        let monitor = self.model.ws_monitor.clone();
+        let old = self.model.comp.active_workspace_selector(&monitor);
+        let action = crate::panels::workspaces::decide(
+            tile.on.as_deref(),
+            &tile.monitor,
+            &monitor,
+            old.as_deref(),
+            &tile.selector,
+        );
+        let other = tile.on.clone().unwrap_or_default();
+        let selector = tile.selector.clone();
+        // The overview holds keyboard focus exclusively until the close has
+        // gone through a roundtrip; run the dispatch from the frame loop
+        // (like the launcher's pending focus) once the compositor has seen it.
+        self.pending_workspace = Some(PendingWorkspace {
+            action,
+            selector,
+            monitor,
+            other,
+        });
+        self.close_panel();
     }
 
     pub fn on_output_named(&mut self, idx: usize) {
@@ -991,6 +1386,16 @@ impl AppState {
         if let Some(at) = self.wall_next_at {
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
+        // A capture request waits for its turn, never longer than the poll.
+        if let Some(at) = self.ws_hold {
+            if self.overlay_held(self.model.panel_out) {
+                soon = Some(soon.map_or(at, |s| s.min(at)));
+            }
+        }
+        if let Some(d) = self.cap.until_due() {
+            let at = now + d;
+            soon = Some(soon.map_or(at, |s| s.min(at)));
+        }
         for o in &self.outs {
             if let Some(at) = o.wall_state.drop_at {
                 soon = Some(soon.map_or(at, |s| s.min(at)));
@@ -1017,6 +1422,28 @@ impl AppState {
 
     /// Advance animations. `dt` is 0 on the first frame after an idle wake.
     pub fn step(&mut self, dt: f32) {
+        // The overview captures while it is the panel, close fade included,
+        // and lets go of every buffer the moment it is not (any way it ended:
+        // a close, another panel, its output unplugging).
+        let overview = self.model.panel == Some(Panel::Workspaces);
+        if overview != services::capture::is_on() {
+            if overview {
+                let out = self.model.panel_out;
+                self.begin_ws_capture(out);
+            } else {
+                services::capture::stop();
+                self.ws_hold = None;
+            }
+        }
+        if let (Some(shm), Some(qh)) = (self.shm.as_ref(), self.qh.as_ref()) {
+            self.cap
+                .sync(&self.outs, &self.comp_state, Some(shm), qh);
+        }
+        // The overview's first frame waits (at most `WS_HOLD`) for the copy
+        // of the output it is opened on, so that copy shows the screen
+        // without the overview. Until then that output's overlay is held
+        // (`overlay_held`, enforced in the renderer); its bar is redrawn, for
+        // the compositor to draw and answer the copy.
         let scale = config::motion_scale();
         self.step_feedback(dt, scale);
         let bar_moving = self.slide.is_active() || self.flare.is_active();
@@ -1085,6 +1512,17 @@ impl AppState {
         // The picker comes to rest on a picture: fetch its full-size decode
         // now, so Enter can grow the card at once (T30).
         self.step_wall_preview();
+
+        // The overview repaints only when the capture worker publishes a new
+        // frame; at rest nothing here marks its surface dirty.
+        if self.model.panel == Some(Panel::Workspaces) && !self.panel_closing {
+            let rev = crate::services::capture::revision();
+            if rev != self.ws_capture_rev {
+                self.ws_capture_rev = rev;
+                self.fetch_ws_previews();
+                self.dirty_overlay();
+            }
+        }
 
         self.sync_ws_pills();
         for out in &mut self.outs {
@@ -1157,11 +1595,15 @@ impl AppState {
 
         if self.panel_closing && !self.panel_t.is_active() && self.picker_open.is_none() {
             let was_wallpaper = self.model.panel == Some(Panel::Wallpaper);
+            let was_workspaces = self.model.panel == Some(Panel::Workspaces);
             self.model.panel = None;
             self.panel_closing = false;
             if was_wallpaper {
                 // The close fade has painted its last frame: the cards can go.
                 self.gallery.close();
+            }
+            if was_workspaces {
+                self.stop_workspaces();
             }
             // The last step of the close restores the monitor in the same
             // frame the panel goes away, not on the next loop iteration
@@ -1226,6 +1668,36 @@ impl AppState {
             matches!(panel, Some(Panel::Sound | Panel::Dashboard)),
             matches!(panel, Some(Panel::Network | Panel::Dashboard)),
         );
+        // The overview's first frame waits (at most `WS_HOLD`) for the copy
+        // of the output it is opened on, so that copy shows the screen
+        // without the overview. Until then that output's overlay is held
+        // (`overlay_held`, enforced in the renderer); its bar is redrawn, for
+        // the compositor to draw and answer the copy.
+        if self.model.panel == Some(Panel::Workspaces) {
+            let mut dirty = false;
+            if let Some(dead) = self.ws_hold {
+                let out = self.model.panel_out;
+                if services::capture::is_frozen(out) || Instant::now() >= dead {
+                    self.ws_hold = None;
+                    // The fade may have run its course while held: show it now.
+                    dirty = true;
+                } else if let Some(o) = self.outs.get_mut(out) {
+                    o.overlay.change = Change::Nothing;
+                    o.bar.change = Change::Full;
+                }
+            }
+            // A frozen copy that lands after `WS_HOLD` still marks its tile
+            // (and repaints the chip): the hold only bounds the first wait.
+            // One call per step, only once the hold is over.
+            if self.ws_hold.is_none() && self.mark_still() {
+                dirty = true;
+            }
+            if dirty {
+                self.dirty_overlay();
+            }
+        } else {
+            self.ws_hold = None;
+        }
     }
 
     pub fn apply_zones(&mut self) {
@@ -1454,6 +1926,10 @@ impl AppState {
             // thumbnails are no longer used.
             self.gallery.close();
         }
+        if self.model.panel == Some(Panel::Workspaces) && panel != Panel::Workspaces {
+            // Another panel replaced the overview: stop capturing at once.
+            self.stop_workspaces();
+        }
         let reversing = self.panel_closing
             && self.model.panel == Some(panel)
             && self.model.panel_out == out_idx;
@@ -1498,7 +1974,10 @@ impl AppState {
         }
         // The launcher gets immediate keyboard focus; other panels take it on
         // demand (clicking a text field).
-        let kb = if matches!(panel, Panel::Launcher | Panel::Wallpaper | Panel::Arrange) {
+        let kb = if matches!(
+            panel,
+            Panel::Launcher | Panel::Wallpaper | Panel::Workspaces | Panel::Arrange
+        ) {
             KeyboardInteractivity::Exclusive
         } else {
             KeyboardInteractivity::OnDemand
@@ -1597,6 +2076,7 @@ impl AppState {
         if self.model.panel.is_none() {
             return;
         }
+        self.ws_drag = None;
         // A close during the fill's sequence cancels it: the picker goes now
         // and the committed wallpaper lands when it lands (no grow, no bar
         // reveal) — the same instant close any other path gets.
@@ -1672,8 +2152,13 @@ impl AppState {
     /// the end of the picker's fill, where the card has already become the
     /// wallpaper and must not be faded out over the old one.
     pub(crate) fn close_panel_now(&mut self) {
+        let was_workspaces = self.model.panel == Some(Panel::Workspaces);
+        self.ws_drag = None;
         self.model.panel = None;
         self.panel_closing = false;
+        if was_workspaces {
+            self.stop_workspaces();
+        }
         // A fill freezes the panel tween at the entrance value it captured;
         // the panel is gone now, so settle it instead of leaving it active.
         self.panel_t.set(1.0);

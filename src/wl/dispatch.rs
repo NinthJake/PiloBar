@@ -89,6 +89,10 @@ impl AppState {
                     self.outs[idx].connect(output, name, ver);
                 }
             }
+            "zwlr_screencopy_manager_v1" => {
+                let qh = qh.clone();
+                self.cap.bind(registry, name, version, &qh);
+            }
             _ => {}
         }
     }
@@ -438,7 +442,7 @@ impl Dispatch<WlPointer, ()> for AppState {
                 }
                 match bs {
                     wl_pointer::ButtonState::Pressed => state.on_press(button),
-                    wl_pointer::ButtonState::Released => state.on_release(),
+                    wl_pointer::ButtonState::Released => state.on_release(button),
                     _ => {}
                 }
             }

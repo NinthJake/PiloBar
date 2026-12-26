@@ -56,8 +56,10 @@ pub enum Target {
     Taskbar(usize),
     TaskbarOverflow,
     Workspace(i32),
-    /// Pick a card in the workspace switcher (index into `ws_cards`).
+    /// Pick a workspace tile in the overview (index into `ws_tiles`).
     WsSelect(usize),
+    /// A window card on a workspace tile: tile index, window index.
+    WsWindow(usize, usize),
     Clock,
     Network,
     Sound,
@@ -745,36 +747,58 @@ impl Panel {
     }
 }
 
-/// One window line inside a workspace card of the switcher.
+/// One window card inside a workspace tile of the overview.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WsWindow {
+    pub address: String,
     /// Window class (used for the app icon), falling back to the title.
     pub class: String,
     pub title: String,
+    /// Client rect relative to its workspace monitor's layout origin, in
+    /// logical pixels (what the tile scales from the monitor size).
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub floating: bool,
+    /// This is the compositor's focused window (`CompState::active`).
+    pub focused: bool,
+    /// Latest capture preview; `None` until the first frame (a plain themed
+    /// rect is drawn in its place).
+    pub preview: Option<IconPx>,
 }
 
-/// A non-empty workspace shown by the workspace switcher. Built when the
-/// panel opens, so it stays still while it is up.
+/// A normal non-empty workspace shown as one tile of the overview. Rebuilt
+/// while the panel is open when the compositor state changes, so the tiles
+/// follow workspace moves, focus and window layout live.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct WsCard {
+pub struct WsTile {
     pub id: i32,
     /// The workspace name: "1" for a numbered workspace, its name for a named
     /// one (named workspaces have no id in Hyprland's JSON).
     pub name: String,
     /// The selector the Lua move/focus dispatchers take.
     pub selector: String,
-    /// The monitor the workspace was on when the panel opened.
+    /// The monitor the workspace belongs to (the one showing it when active).
     pub monitor: String,
-    /// Windows in the workspace (mapped ones), at most a few are drawn.
+    /// Logical size of that monitor, the size the window rects are scaled from.
+    pub mon_w: u32,
+    pub mon_h: u32,
+    /// Mapped windows on the workspace, focused last so it draws on top.
     pub windows: Vec<WsWindow>,
     /// The count Hyprland reports, so hidden windows are still counted.
     pub count: usize,
-    /// This workspace is the one on the monitor the panel was opened on.
+    /// The monitor showing this workspace right now, if any (it is active).
+    pub on: Option<String>,
+    /// This workspace is the one shown on the monitor the panel was opened on.
     pub current: bool,
+    /// Its picture is a copy taken before the overview was shown and is not
+    /// live (the overview would otherwise show itself).
+    pub still: bool,
 }
 
-impl WsCard {
-    /// What the card shows as its heading: the number, or the name when the
+impl WsTile {
+    /// What the tile shows as its heading: the number, or the name when the
     /// workspace has no number.
     pub fn label(&self) -> String {
         if self.id > 0 {
@@ -811,15 +835,11 @@ pub struct Model {
     /// Group keys shown in the window/actions menu (one for an app menu, all
     /// for the overflow menu).
     pub win_groups: Vec<String>,
-    /// Workspace switcher: the cards snapshotted at open, the selected one and
-    /// the monitor it was opened on (where the choice is moved to).
-    pub ws_cards: Vec<WsCard>,
+    /// Workspace overview: the live tiles, the selected one and the monitor
+    /// it was opened on (where the choice is moved to).
+    pub ws_tiles: Vec<WsTile>,
     pub ws_sel: usize,
     pub ws_monitor: String,
-    /// The workspace on `ws_monitor` when the switcher opened; it is what the
-    /// selected workspace swaps places with. `None` when the monitor had no
-    /// active workspace to swap back.
-    pub ws_old: Option<String>,
     pub panel: Option<Panel>,
     pub panel_open: bool,
     pub panel_out: usize,
@@ -863,10 +883,9 @@ impl Model {
             wallpapers: Vec::new(),
             wall_sel: 0,
             win_groups: Vec::new(),
-            ws_cards: Vec::new(),
+            ws_tiles: Vec::new(),
             ws_sel: 0,
             ws_monitor: String::new(),
-            ws_old: None,
             panel: None,
             panel_open: false,
             panel_out: 0,

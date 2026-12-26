@@ -314,6 +314,12 @@ pub fn detect() -> Option<Backend> {
     })
 }
 
+/// Whether an event line is a screencast one (`screencast>>`, `screencastv2>>`):
+/// one per screen copy by any client, saying nothing about windows.
+fn is_screencast_event(line: &[u8]) -> bool {
+    line.starts_with(b"screencast")
+}
+
 /// The events are queried for once the socket has been quiet this long.
 const QUIET: Duration = Duration::from_millis(60);
 /// A stream that never goes quiet (a title rewritten every few ms, screencast
@@ -372,11 +378,18 @@ fn run(stream: UnixStream, state: Arc<Mutex<CompState>>, wake: OwnedFd) {
         match reader.read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(_) => {
+                let screencast = is_screencast_event(&line);
                 if let Ok(mut s) = state.lock() {
                     s.urgency_event(&String::from_utf8_lossy(&line));
                 }
                 line.clear();
-                pending.event(Instant::now());
+                // Every screencopy capture (`screencast>>`, `screencastv2>>`)
+                // is one screencast event, so at ~30 a second per output they
+                // would keep the query running; they say nothing about windows
+                // or workspaces.
+                if !screencast {
+                    pending.event(Instant::now());
+                }
             }
             Err(e)
                 if matches!(
@@ -653,6 +666,23 @@ pub fn focus_window(addr: &str) {
     dispatch(format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"));
 }
 
+/// Move one window to workspace `selector` without following it: the focused
+/// workspace, the active window and the monitor layout stay as they are.
+pub fn move_window_to_workspace(addr: &str, selector: &str) {
+    dispatch(format!(
+        "hl.dsp.window.move({{ window = \"address:{addr}\", workspace = {selector:?}, follow = false }})"
+    ));
+}
+
+/// Swap two windows in place: Hyprland exchanges their places in the tiling
+/// layout tree, so the rest of the layout stays where it is. Both windows
+/// keep their workspace.
+pub fn swap_windows(addr: &str, other: &str) {
+    dispatch(format!(
+        "hl.dsp.window.swap({{ window = \"address:{addr}\", with = \"address:{other}\" }})"
+    ));
+}
+
 /// Log out of Hyprland (the Lua dispatcher; the classic form is rejected).
 pub fn exit_session() {
     dispatch("hl.dsp.exit()".into());
@@ -699,6 +729,15 @@ pub fn write_line(stream: &mut std::os::unix::net::UnixStream, s: &str) -> std::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screencast_events_are_told_from_the_rest() {
+        use super::is_screencast_event;
+        assert!(is_screencast_event(b"screencast>>1,monitor\n"));
+        assert!(is_screencast_event(b"screencastv2>>1,monitor,WAYLAND-1,0\n"));
+        assert!(!is_screencast_event(b"activewindowv2>>address\n"));
+        assert!(!is_screencast_event(b"\n"));
+    }
+
     use super::*;
 
     fn state() -> CompState {

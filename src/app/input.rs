@@ -404,6 +404,11 @@ impl AppState {
             if self.input.dragging_set.take().is_some() {
                 crate::settings::save_now();
             }
+            if kind == Kind::Overlay {
+                // The pointer left the overview with a card held: cancel the
+                // drag instead of leaving its ghost behind.
+                self.cancel_ws_drag();
+            }
         }
         match kind {
             Kind::Bar => self.schedule_hide(),
@@ -474,6 +479,9 @@ impl AppState {
         if self.arrange_drag.is_some() {
             self.arrange_motion(x as f32, y as f32);
         }
+        if self.ws_drag.is_some() {
+            self.ws_drag_motion(x as f32, y as f32);
+        }
         self.update_hover();
     }
 
@@ -519,6 +527,19 @@ impl AppState {
                 }
             }
             self.input.pressed = Some((hit.target.clone(), hit.rect, button, self.input.pos));
+            if button == 0x110 {
+                if let Target::WsWindow(ti, wi) = &hit.target {
+                    if self.model.panel == Some(Panel::Workspaces) && !self.panel_closing {
+                        self.ws_drag = crate::panels::workspaces::begin_drag(
+                            self,
+                            *ti,
+                            *wi,
+                            self.input.pos.0,
+                            self.input.pos.1,
+                        );
+                    }
+                }
+            }
             self.input.dragging_volume = matches!(hit.target, Target::VolSlider);
             self.input.dragging_mic = matches!(hit.target, Target::MicSlider);
             self.input.dragging_brightness = matches!(hit.target, Target::DashBright);
@@ -557,15 +578,21 @@ impl AppState {
         }
     }
 
-    pub fn on_release(&mut self) {
+    pub fn on_release(&mut self, button: u32) {
         if self.input.settings {
             if let Some(mut w) = self.settings_win.take() {
-                w.on_release(self, self.input.pos.0, self.input.pos.1, 0);
+                w.on_release(self, self.input.pos.0, self.input.pos.1, button);
                 self.settings_win = Some(w);
             }
             return;
         }
         if self.arrange_release() {
+            self.input.pressed = None;
+            return;
+        }
+        // Only the left button ends a card drag; another button's release
+        // leaves it held until the left button comes up.
+        if button == 0x110 && self.ws_drag_release() {
             self.input.pressed = None;
             return;
         }
@@ -599,7 +626,12 @@ impl AppState {
             return;
         }
         if self.model.panel == Some(Panel::Workspaces) {
-            self.ws_nav(if up { -1 } else { 1 });
+            let nav = if up {
+                crate::panels::workspaces::Nav::Up
+            } else {
+                crate::panels::workspaces::Nav::Down
+            };
+            self.ws_nav(nav);
             return;
         }
         let history_hover = matches!(
@@ -1010,8 +1042,14 @@ impl AppState {
             }
             Target::Workspace(id) => compositor::focus_workspace(id),
             Target::WsSelect(i) => {
-                if i < self.model.ws_cards.len() {
+                if i < self.model.ws_tiles.len() {
                     self.model.ws_sel = i;
+                    self.apply_workspace_selection();
+                }
+            }
+            Target::WsWindow(ti, _) => {
+                if ti < self.model.ws_tiles.len() {
+                    self.model.ws_sel = ti;
                     self.apply_workspace_selection();
                 }
             }
@@ -1484,6 +1522,10 @@ impl AppState {
             if self.arrange_cancel() {
                 return;
             }
+            if self.ws_drag.is_some() {
+                self.cancel_ws_drag();
+                return;
+            }
             // The launcher's power confirm goes first: it covers the rest.
             if self.model.panel == Some(Panel::Launcher) && self.model.power_confirm.take().is_some()
             {
@@ -1639,22 +1681,25 @@ impl AppState {
     }
 
     fn workspaces_key(&mut self, key: Key) {
-        match key {
-            Key::Left | Key::Up | Key::BackTab => self.ws_nav(-1),
-            Key::Right | Key::Down | Key::Tab => self.ws_nav(1),
-            Key::PageUp => self.ws_nav(-2),
-            Key::PageDown => self.ws_nav(2),
-            Key::Home => {
-                self.model.ws_sel = 0;
-                self.dirty_all();
+        use crate::panels::workspaces::Nav;
+        let nav = match key {
+            Key::Left => Nav::Left,
+            Key::Right => Nav::Right,
+            Key::Up => Nav::Up,
+            Key::Down => Nav::Down,
+            Key::BackTab => Nav::Left,
+            Key::Tab => Nav::Right,
+            Key::PageUp => Nav::PageUp,
+            Key::PageDown => Nav::PageDown,
+            Key::Home => Nav::Home,
+            Key::End => Nav::End,
+            Key::Enter => {
+                self.apply_workspace_selection();
+                return;
             }
-            Key::End => {
-                self.model.ws_sel = self.model.ws_cards.len().saturating_sub(1);
-                self.dirty_all();
-            }
-            Key::Enter => self.apply_workspace_selection(),
-            _ => {}
-        }
+            _ => return,
+        };
+        self.ws_nav(nav);
     }
 
     fn wallpaper_key(&mut self, key: Key) {

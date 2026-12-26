@@ -293,11 +293,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         last = now;
         app.step(dt);
         app.render(&qh);
-        // A window the launcher switches to can only take the focus once the
-        // compositor has seen the launcher give the keyboard up.
+        // A window the launcher switches to, or the workspace chosen in the
+        // overview, can only take effect once the compositor has seen the
+        // panel give the keyboard up: both wait for a roundtrip first.
+        if let Some(action) = app.pending_workspace.take() {
+            let _ = evq.roundtrip(&mut app);
+            action.dispatch();
+        }
         if let Some(window) = app.pending_focus.take() {
             let _ = evq.roundtrip(&mut app);
             services::compositor::focus_window(&window);
+        }
+        if let Some(dropped) = app.pending_window_drop.take() {
+            let _ = evq.roundtrip(&mut app);
+            dropped.dispatch();
+            // A window swap sends no socket2 line of its own, so the
+            // compositor state is asked for explicitly once it has run: the
+            // open overview's tiles follow the swapped cards.
+            if let Some(b) = app.comp_backend.as_ref() {
+                b.refresh_soon();
+            }
         }
     }
 
