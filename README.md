@@ -40,12 +40,16 @@ Hyprland's exec PATH does not include it. This Hyprland (0.57) takes Lua binds
 in `~/.config/hypr/hyprland.lua`, where the user's config has:
 
 ```lua
-hl.bind("SUPER + Tab", hl.dsp.exec_cmd("~/.local/bin/pilo toggle workspaces"))
+hl.bind("SUPER + Space", hl.dsp.exec_cmd("~/.local/bin/pilo toggle launcher"))
+hl.bind("SUPER + Tab",   hl.dsp.exec_cmd("~/.local/bin/pilo toggle workspaces"))
+hl.bind("SUPER + W",     hl.dsp.exec_cmd("~/.local/bin/pilo wallpaper picker"))
 ```
 
-The other panels follow the same form (`hl.bind("SUPER + Space", ... launcher)`,
-`SUPER + W` wallpaper picker, `SUPER + C` calendar, `SUPER + Escape` `pilo
-close`).
+Those are the main pilo panel binds in the user's config; it also wires a bare
+SUPER tap (release) to the same launcher. The other panels and actions follow
+the same form and can be added as examples, e.g.
+`hl.bind("SUPER + C", ... "~/.local/bin/pilo toggle calendar")`,
+`hl.bind("SUPER + Escape", ... "~/.local/bin/pilo close")`.
 
 ## What works
 
