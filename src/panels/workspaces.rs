@@ -5,11 +5,12 @@
 //! Choosing a tile (Enter or a click) focuses that workspace on the invoking
 //! monitor, swapping with the workspace it replaces when the chosen one is
 //! active on another monitor. A window card can be dragged from its tile and
-//! dropped on another tile to move that window to the target workspace.
+//! dropped on another tile to move that window to the target workspace, or
+//! dropped on another card of its own tile to swap the two windows there.
 //!
 //! All layout and drag maths is pure (tile grid, card rects, hit testing,
-//! selection order, drag threshold, drop decision) and unit tested below;
-//! [`build`] only draws the model.
+//! selection order, drag threshold, drop target and decision) and unit
+//! tested below; [`build`] only draws the model.
 
 use crate::app::surface::Hit;
 use crate::app::AppState;
@@ -214,12 +215,24 @@ pub struct WsDrag {
 /// What dropping a dragged window does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropDecision {
-    /// Released back on its own tile (or outside the tile grid): nothing.
+    /// Released back on its own tile's empty space (or outside the tile
+    /// grid): nothing.
     Noop,
     /// Move the window to `selector`. `focus` is set when the target is the
     /// workspace active on the invoking monitor: the window is focused there
     /// after the move.
     Move { selector: String, focus: bool },
+    /// Swap the dragged window with the card of the window at `address` in
+    /// the same workspace (their places in the tiling layout).
+    Swap { address: String },
+}
+
+/// What a drag is over: another workspace tile, or another window card on
+/// the source tile (index into `ws_tiles`, index into its `windows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    Tile(usize),
+    Card(usize, usize),
 }
 
 /// Pick the tile under `(x, y)` for a drop. Gaps between tiles are not
@@ -251,27 +264,100 @@ pub fn decide_drop(
     }
 }
 
-/// The tile highlighted under a drag: `None` until the threshold is crossed,
-/// outside the tiles, or over the source tile.
-pub fn hovered_drop_target(
+/// The valid target under a drag: `None` before the threshold is crossed,
+/// outside the tiles, over the source tile's empty space, or over the dragged
+/// card itself. Over another tile it is the tile; over another card of the
+/// source tile it is that card (topmost card wins, like a click).
+pub fn hover_target(
     drag: &WsDrag,
     tiles: &[WsTile],
     tile_rects: &[Rect],
     invoking: &str,
-) -> Option<usize> {
+) -> Option<DropTarget> {
     if !drag.started {
         return None;
     }
     let ti = drop_target(tile_rects, drag.pos.0, drag.pos.1)?;
     let tile = tiles.get(ti)?;
+    if tile.selector == drag.source_selector {
+        let tr = *tile_rects.get(ti)?;
+        for (wi, w) in tile.windows.iter().enumerate().rev() {
+            let r = window_rect(w, tr, tile.mon_w, tile.mon_h);
+            if !contains(r, drag.pos.0, drag.pos.1) {
+                continue;
+            }
+            if w.address == drag.address {
+                return None;
+            }
+            return Some(DropTarget::Card(ti, wi));
+        }
+        return None;
+    }
     match decide_drop(
         &drag.source_selector,
         Some(&tile.selector),
         tile.on.as_deref(),
         invoking,
     ) {
-        DropDecision::Move { .. } => Some(ti),
-        DropDecision::Noop => None,
+        DropDecision::Move { .. } => Some(DropTarget::Tile(ti)),
+        DropDecision::Noop | DropDecision::Swap { .. } => None,
+    }
+}
+
+/// Decide what releasing a dragged card over `target` does against the live
+/// tiles: another tile moves the window there (as before), another card of
+/// the source tile swaps the two windows, anything else does nothing.
+pub fn decide_target_drop(
+    drag: &WsDrag,
+    target: Option<DropTarget>,
+    tiles: &[WsTile],
+    invoking: &str,
+) -> DropDecision {
+    match target {
+        None => DropDecision::Noop,
+        Some(DropTarget::Tile(ti)) => {
+            let Some(tile) = tiles.get(ti) else {
+                return DropDecision::Noop;
+            };
+            decide_drop(
+                &drag.source_selector,
+                Some(&tile.selector),
+                tile.on.as_deref(),
+                invoking,
+            )
+        }
+        Some(DropTarget::Card(ti, wi)) => {
+            let Some(tile) = tiles.get(ti) else {
+                return DropDecision::Noop;
+            };
+            if tile.selector != drag.source_selector {
+                return DropDecision::Noop;
+            }
+            let Some(w) = tile.windows.get(wi) else {
+                return DropDecision::Noop;
+            };
+            if w.address == drag.address {
+                return DropDecision::Noop;
+            }
+            DropDecision::Swap {
+                address: w.address.clone(),
+            }
+        }
+    }
+}
+
+/// The rect the drop highlight covers for `target`: the tile or the target
+/// card (same size as its drawn card). `None` when the target is stale.
+pub fn target_rect(target: DropTarget, tiles: &[WsTile], tile_rects: &[Rect]) -> Option<Rect> {
+    match target {
+        DropTarget::Tile(ti) => tile_rects.get(ti).copied(),
+        DropTarget::Card(ti, wi) => {
+            let tr = *tile_rects.get(ti)?;
+            let tile = tiles.get(ti)?;
+            let w = tile.windows.get(wi)?;
+            let r = window_rect(w, tr, tile.mon_w, tile.mon_h);
+            (r.w > 0 && r.h > 0).then_some(r)
+        }
     }
 }
 
@@ -1041,9 +1127,9 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     // ghost is drawn over everything else and the fixed item sequence below
     // it never shifts while dragging. Both carry no hit target.
     if let Some(drag) = app.ws_drag.as_ref().filter(|d| d.started) {
-        let target = hovered_drop_target(drag, tiles, &layout.tiles, &app.model.ws_monitor);
+        let target = hover_target(drag, tiles, &layout.tiles, &app.model.ws_monitor);
         let hi = target
-            .and_then(|ti| layout.tiles.get(ti).copied())
+            .and_then(|t| target_rect(t, tiles, &layout.tiles))
             .unwrap_or_else(|| Rect::new(0, 0, 0, 0));
         body.push(Item::Rect {
             rect: hi,
@@ -1666,8 +1752,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_hovered_drop_target_skips_the_source_and_pre_threshold_drags() {
+    fn drag_over_tiles() -> (Vec<WsTile>, Vec<Rect>, WsDrag) {
+        let win = |addr: &str, x: i32| WsWindow {
+            address: addr.into(),
+            x,
+            y: 0,
+            w: 500,
+            h: 1000,
+            ..WsWindow::default()
+        };
         let tiles = vec![
             WsTile {
                 selector: "1".into(),
@@ -1676,7 +1769,10 @@ mod tests {
             },
             WsTile {
                 selector: "2".into(),
-                on: None,
+                on: Some("DP-1".into()),
+                mon_w: 1000,
+                mon_h: 1000,
+                windows: vec![win("0xa", 0), win("0xb", 500)],
                 ..WsTile::default()
             },
             WsTile {
@@ -1690,44 +1786,157 @@ mod tests {
             Rect::new(110, 0, 100, 100),
             Rect::new(220, 0, 100, 100),
         ];
-        let mut drag = WsDrag {
+        let drag = WsDrag {
             source_selector: "2".into(),
             window: WsWindow::default(),
             address: "0xa".into(),
             grab: (10.0, 10.0),
-            start: (160.0, 50.0),
+            start: (130.0, 50.0),
             pos: (50.0, 50.0),
             size: (50, 50),
             started: false,
         };
+        (tiles, rects, drag)
+    }
+
+    #[test]
+    fn the_hover_target_skips_the_source_empty_space_and_pre_threshold_drags() {
+        let (tiles, rects, mut drag) = drag_over_tiles();
         assert_eq!(
-            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
+            hover_target(&drag, &tiles, &rects, "DP-1"),
             None,
             "not dragged past the threshold yet"
         );
         drag.started = true;
+        drag.pos = (50.0, 50.0);
         assert_eq!(
-            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
-            Some(0),
+            hover_target(&drag, &tiles, &rects, "DP-1"),
+            Some(DropTarget::Tile(0)),
             "the invoking monitor's tile is a target"
         );
-        drag.pos = (160.0, 50.0);
+        drag.pos = (130.0, 50.0);
         assert_eq!(
-            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
+            hover_target(&drag, &tiles, &rects, "DP-1"),
             None,
-            "the source tile is not highlighted"
+            "the dragged card itself is not a target"
+        );
+        drag.pos = (159.5, 50.0);
+        assert_eq!(
+            hover_target(&drag, &tiles, &rects, "DP-1"),
+            None,
+            "the seam (empty space) of the source tile is not a target"
+        );
+        drag.pos = (180.0, 50.0);
+        assert_eq!(
+            hover_target(&drag, &tiles, &rects, "DP-1"),
+            Some(DropTarget::Card(1, 1)),
+            "another card on the source tile is the swap target"
         );
         drag.pos = (270.0, 50.0);
         assert_eq!(
-            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
-            Some(2),
+            hover_target(&drag, &tiles, &rects, "DP-1"),
+            Some(DropTarget::Tile(2)),
             "a tile active on another monitor is a target"
         );
         drag.pos = (105.0, 50.0);
         assert_eq!(
-            hovered_drop_target(&drag, &tiles, &rects, "DP-1"),
+            hover_target(&drag, &tiles, &rects, "DP-1"),
             None,
             "the gap is no target"
+        );
+        // A card on another tile still targets that tile, not a single card.
+        drag.pos = (50.0, 50.0);
+        let mut with_card = tiles.clone();
+        with_card[0].mon_w = 1000;
+        with_card[0].mon_h = 1000;
+        with_card[0].windows.push(WsWindow {
+            address: "0xc".into(),
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 1000,
+            ..WsWindow::default()
+        });
+        assert_eq!(
+            hover_target(&drag, &with_card, &rects, "DP-1"),
+            Some(DropTarget::Tile(0)),
+            "another tile is highlighted as a whole tile"
+        );
+    }
+
+    #[test]
+    fn the_target_drop_swaps_on_another_card_of_the_source_tile() {
+        let (mut tiles, _rects, drag) = drag_over_tiles();
+        tiles[0].windows.push(WsWindow {
+            address: "0xc".into(),
+            ..WsWindow::default()
+        });
+        assert_eq!(
+            decide_target_drop(&drag, None, &tiles, "DP-1"),
+            DropDecision::Noop
+        );
+        assert_eq!(
+            decide_target_drop(&drag, Some(DropTarget::Card(1, 1)), &tiles, "DP-1"),
+            DropDecision::Swap {
+                address: "0xb".into()
+            }
+        );
+        assert_eq!(
+            decide_target_drop(&drag, Some(DropTarget::Card(1, 0)), &tiles, "DP-1"),
+            DropDecision::Noop,
+            "dropping on its own card does nothing"
+        );
+        assert_eq!(
+            decide_target_drop(&drag, Some(DropTarget::Card(0, 0)), &tiles, "DP-1"),
+            DropDecision::Noop,
+            "a card on another tile is not a swap"
+        );
+        assert_eq!(
+            decide_target_drop(&drag, Some(DropTarget::Tile(0)), &tiles, "DP-1"),
+            DropDecision::Move {
+                selector: "1".into(),
+                focus: true
+            },
+            "another tile still moves the window there"
+        );
+        assert_eq!(
+            decide_target_drop(&drag, Some(DropTarget::Tile(2)), &tiles, "DP-1"),
+            DropDecision::Move {
+                selector: "3".into(),
+                focus: false
+            },
+            "a tile active on another monitor is a move-only drop"
+        );
+        assert_eq!(
+            decide_target_drop(&drag, Some(DropTarget::Tile(1)), &tiles, "DP-1"),
+            DropDecision::Noop,
+            "the source tile itself is a no-op"
+        );
+        assert_eq!(
+            decide_target_drop(&drag, Some(DropTarget::Card(9, 0)), &tiles, "DP-1"),
+            DropDecision::Noop,
+            "a stale target does nothing"
+        );
+    }
+
+    #[test]
+    fn the_highlight_rect_covers_the_target_tile_or_card() {
+        let (tiles, rects, _) = drag_over_tiles();
+        assert_eq!(
+            target_rect(DropTarget::Tile(0), &tiles, &rects),
+            Some(rects[0])
+        );
+        assert_eq!(
+            target_rect(DropTarget::Card(1, 1), &tiles, &rects),
+            Some(Rect::new(160, 0, 49, 99)),
+            "the card's own drawn rect (with its 1 px seam)"
+        );
+        assert_eq!(target_rect(DropTarget::Tile(7), &tiles, &rects), None);
+        assert_eq!(target_rect(DropTarget::Card(1, 7), &tiles, &rects), None);
+        assert_eq!(
+            target_rect(DropTarget::Card(0, 0), &tiles, &rects),
+            None,
+            "a tile with no windows has no card to highlight"
         );
     }
 

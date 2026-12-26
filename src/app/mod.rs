@@ -81,22 +81,40 @@ impl PendingWorkspace {
     }
 }
 
-/// A window move from dropping its overview card on a workspace tile: one
-/// dispatch moves the window by address; when the drop is on the invoking
-/// monitor's own workspace tile the window is focused there after the move.
-/// The dispatch waits for a roundtrip after the frame (and, for a focusing
-/// drop, after the overview releases the keyboard by closing).
-pub struct PendingWindowDrop {
-    pub address: String,
-    pub selector: String,
-    pub focus: bool,
+/// A window changed from its overview card: dropping on another workspace
+/// tile moves the window by address (focusing it there when the drop is on
+/// the invoking monitor's own workspace), dropping on another card of the
+/// same tile swaps the two windows in place. The dispatch waits for a
+/// roundtrip after the frame (and, for a focusing drop, after the overview
+/// releases the keyboard by closing).
+pub enum PendingWindowDrop {
+    Move {
+        address: String,
+        selector: String,
+        focus: bool,
+    },
+    Swap {
+        address: String,
+        other: String,
+    },
 }
 
 impl PendingWindowDrop {
     pub fn dispatch(&self) {
-        compositor::move_window_to_workspace(&self.address, &self.selector);
-        if self.focus {
-            compositor::focus_window(&self.address);
+        match self {
+            PendingWindowDrop::Move {
+                address,
+                selector,
+                focus,
+            } => {
+                compositor::move_window_to_workspace(address, selector);
+                if *focus {
+                    compositor::focus_window(address);
+                }
+            }
+            PendingWindowDrop::Swap { address, other } => {
+                compositor::swap_windows(address, other);
+            }
         }
     }
 }
@@ -931,11 +949,13 @@ impl AppState {
         true
     }
 
-    /// Run the move decision for a dropped card from the live compositor
-    /// state. Dropping back on the source tile or outside the tiles does
-    /// nothing; a move to the invoking monitor's active workspace closes the
-    /// overview so the window can be focused there after the move.
+    /// Run the drop decision for a dropped card from the live compositor
+    /// state. Dropping on the source tile's empty space or outside the tiles
+    /// does nothing; another card of the source tile swaps the two windows;
+    /// a move to the invoking monitor's active workspace closes the overview
+    /// so the window can be focused there after the move.
     fn finish_ws_drop(&mut self, drag: &crate::panels::workspaces::WsDrag) {
+        use crate::panels::workspaces::{decide_target_drop, hover_target, DropDecision};
         self.sync_comp();
         let out_idx = self.model.panel_out;
         let Some((sw, sh)) = self
@@ -945,22 +965,16 @@ impl AppState {
         else {
             return;
         };
+        let monitor = self.model.ws_monitor.clone();
         let tiles = &self.model.ws_tiles;
-        let aspect =
-            crate::panels::workspaces::monitor_aspect(&self.model.comp, &self.model.ws_monitor);
+        let aspect = crate::panels::workspaces::monitor_aspect(&self.model.comp, &monitor);
         let layout = crate::panels::workspaces::overview_layout(sw, sh, tiles.len(), aspect);
-        let ti = crate::panels::workspaces::drop_target(&layout.tiles, drag.pos.0, drag.pos.1);
-        let target = ti.and_then(|i| tiles.get(i));
-        let decision = crate::panels::workspaces::decide_drop(
-            &drag.source_selector,
-            target.map(|t| t.selector.as_str()),
-            target.and_then(|t| t.on.as_deref()),
-            &self.model.ws_monitor,
-        );
+        let target = hover_target(drag, tiles, &layout.tiles, &monitor);
+        let decision = decide_target_drop(drag, target, tiles, &monitor);
         match decision {
-            crate::panels::workspaces::DropDecision::Noop => {}
-            crate::panels::workspaces::DropDecision::Move { selector, focus } => {
-                self.pending_window_drop = Some(PendingWindowDrop {
+            DropDecision::Noop => {}
+            DropDecision::Move { selector, focus } => {
+                self.pending_window_drop = Some(PendingWindowDrop::Move {
                     address: drag.address.clone(),
                     selector,
                     focus,
@@ -968,6 +982,12 @@ impl AppState {
                 if focus {
                     self.close_panel();
                 }
+            }
+            DropDecision::Swap { address } => {
+                self.pending_window_drop = Some(PendingWindowDrop::Swap {
+                    address: drag.address.clone(),
+                    other: address,
+                });
             }
         }
     }

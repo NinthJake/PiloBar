@@ -300,6 +300,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Some(dropped) = app.pending_window_drop.take() {
             let _ = evq.roundtrip(&mut app);
             dropped.dispatch();
+            // A window swap sends no socket2 line of its own, so the
+            // compositor state is asked for explicitly once it has run: the
+            // open overview's tiles follow the swapped cards.
+            if let Some(b) = app.comp_backend.as_ref() {
+                b.refresh_soon();
+            }
         }
     }
 
