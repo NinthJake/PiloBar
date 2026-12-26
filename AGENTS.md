@@ -72,13 +72,21 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     double click cannot confirm.
 - The workspace overview (`Panel::Workspaces`, `src/panels/workspaces.rs`,
   `pilo toggle workspaces`) is a full-screen panel on the invoking output: a
-  grid of tiles, one per normal non-empty workspace ordered by id, each tile
-  a scaled picture of its workspace (every window a card at its tiled
-  position, scaled from its monitor's logical size with a 1 px seam; the
-  focused window's card is highlighted). The tile grid, card rects, hit
-  testing and keyboard selection are pure functions with unit tests in
-  `workspaces.rs` (`tile_grid`, `overview_layout`, `window_rect`,
-  `hit_test`, `select_nav`, `decide`, plus drag `drag_started`,
+  dimmed click-outside scrim with the tiles floating straight on it (no outer
+  panel). The bare `Workspaces` title sits above the tile grid and the key
+  hint below it. The grid has one tile per normal non-empty workspace ordered
+  by id, each tile a rounded dark card (no grey outline; selected/active keep
+  a primary ring) with a soft drop shadow stack (`push_shadow` in
+  `workspaces.rs`, clipped to the output) like the wallpaper picker's cards.
+  Each tile is a scaled picture of its workspace (every window a card at its
+  tiled position, scaled from its monitor's logical size with a 1 px seam; the
+  focused window's card is highlighted). A transparent `PanelBody` rect over
+  `layout.card` absorbs clicks on the bare title, hint and gaps between tiles
+  so a click outside the content bounds is still what closes the overview;
+  the entrance transform still scales/fades every item about that rect. The
+  tile grid, card rects, hit testing and keyboard selection are pure functions
+  with unit tests in `workspaces.rs` (`tile_grid`, `overview_layout`,
+  `window_rect`, `hit_test`, `select_nav`, `decide`, plus drag `drag_started`,
   `drop_target`, `hover_target`, `decide_drop`, `decide_target_drop`,
   `target_rect`, `ghost_rect`, `pointer_in_surface`). Arrows
   move the selection across the grid, Enter or a click on a tile/window
