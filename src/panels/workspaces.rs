@@ -24,7 +24,7 @@ use crate::ui::scene::{self, Corners, HAlign, Item, Style, TextNode, VAlign};
 use crate::ui::theme;
 
 pub const TITLE: &str = "Workspaces";
-const HINT: &str = "Arrows select · Enter or click opens / swaps · Drag a card to move · Esc close";
+const HINT: &str = "Arrows select · Enter/click opens/swaps · Drag to move; onto a card in the same tile to swap · Esc close";
 const DEFAULT_ASPECT: f32 = 16.0 / 10.0;
 const FALLBACK_MON: (u32, u32) = (1920, 1080);
 
@@ -1938,6 +1938,54 @@ mod tests {
             None,
             "a tile with no windows has no card to highlight"
         );
+    }
+
+    #[test]
+    fn the_hint_names_the_same_tile_swap_and_fits_small_outputs() {
+        assert!(HINT.contains("same tile"));
+        assert!(HINT.contains("swap"));
+        let first = |list: &[&str]| {
+            list.iter()
+                .find_map(|p| crate::ui::render::font::Painter::new(p).ok())
+                .expect("a test font")
+        };
+        let fonts = crate::ui::render::font::FontSet::new(
+            first(crate::config::MONO_FONTS),
+            first(crate::config::SANS_FONTS),
+        );
+        for (sw, sh) in [
+            (640, 360),
+            (800, 600),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+        ] {
+            for n in [0, 4, 7] {
+                let l = overview_layout(sw, sh, n, 16.0 / 9.0);
+                let w = fonts.measure(Family::Sans, HINT, theme::TYPE_LABEL_SMALL, 0.0);
+                assert!(
+                    w <= l.hint.w,
+                    "hint is {w}px wide, footer is {}px at {sw}x{sh}",
+                    l.hint.w
+                );
+                let node: crate::ui::scene::Node = TextNode::new(HINT)
+                    .size(theme::TYPE_LABEL_SMALL)
+                    .family(Family::Sans)
+                    .halign(HAlign::Left)
+                    .valign(VAlign::Center)
+                    .into();
+                let items = scene::layout(&node, l.hint, &fonts);
+                let bounds = items
+                    .first()
+                    .map(|i| scene::item_bounds(i, &fonts))
+                    .expect("the hint draws");
+                assert!(
+                    rect_inside(bounds, l.card),
+                    "hint bounds {bounds:?} spill out of the card {:?} at {sw}x{sh} n={n}",
+                    l.card
+                );
+            }
+        }
     }
 
     #[test]

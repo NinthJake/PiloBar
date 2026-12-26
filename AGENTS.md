@@ -79,26 +79,31 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   testing and keyboard selection are pure functions with unit tests in
   `workspaces.rs` (`tile_grid`, `overview_layout`, `window_rect`,
   `hit_test`, `select_nav`, `decide`, plus drag `drag_started`,
-  `drop_target`, `decide_drop`, `hovered_drop_target`, `ghost_rect`,
-  `pointer_in_surface`). Arrows
+  `drop_target`, `hover_target`, `decide_drop`, `decide_target_drop`,
+  `target_rect`, `ghost_rect`, `pointer_in_surface`). Arrows
   move the selection across the grid, Enter or a click on a tile/window
-  opens it, Escape closes. A window card can be dragged onto another tile: a
-  press becomes a drag after `DRAG_THRESHOLD` (6 px) of movement so a shorter
-  release is still a click; the ghost card follows the pointer after every
-  tile with the original size and grab offset and a primary ring, and the
-  valid tile under the pointer gets a primary highlight. On drop
-  `decide_drop` uses the live compositor state: back on the source tile or
-  outside the tiles does nothing; the invoking monitor's active workspace
+  opens it, Escape closes. A window card can be dragged onto another tile to
+  move that window there, or onto another card of its own tile to swap the
+  two windows in place: a press becomes a drag after `DRAG_THRESHOLD` (6 px)
+  of movement so a shorter release is still a click; the ghost card follows
+  the pointer after every tile with the original size and grab offset and a
+  primary ring, and the valid target under the pointer gets a primary
+  highlight (`target_rect`: the whole target tile, or the target card inside
+  the source tile). On drop `decide_target_drop` uses the live compositor
+  state: the source tile's empty space or header (anything not a card) or
+  outside the tiles does nothing; another card of the source tile swaps the
+  two windows by one `hl.dsp.window.swap` (Hyprland refuses the swap while
+  either window is fullscreen); the invoking monitor's active workspace
   tile moves the window and then focuses it; any other tile (inactive, or
   active on another monitor) only moves the window by one
   `hl.dsp.window.move({ window = address, workspace = selector, follow = false })`
   with no swap. The drop waits for a roundtrip after the frame in
   `main.rs` (`PendingWindowDrop`) before dispatching. The focusing drop closes
   the overview first so Hyprland has the exclusive keyboard released before
-  the focus dispatch; a move-only drop keeps the overview open and its tiles
-  follow the compositor. Escape or the pointer leaving the surface cancels a
-  drag, clearing the press so no click fires on release; while a button is
-  held Hyprland sends motion past the surface's edge instead of
+  the focus dispatch; a move-only drop or swap keeps the overview open and
+  its tiles follow the compositor. Escape or the pointer leaving the surface
+  cancels a drag, clearing the press so no click fires on release; while a
+  button is held Hyprland sends motion past the surface's edge instead of
   `wl_pointer.leave`, so out-of-bounds motion cancels there too. Selecting
   moves that workspace to the invoking monitor and focuses it; when it is
   active on another monitor the invoking monitor's workspace is moved back so
