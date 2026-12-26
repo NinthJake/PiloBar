@@ -674,6 +674,15 @@ pub fn move_window_to_workspace(addr: &str, selector: &str) {
     ));
 }
 
+/// Swap two windows in place: Hyprland exchanges their places in the tiling
+/// layout tree, so the rest of the layout stays where it is. Both windows
+/// keep their workspace.
+pub fn swap_windows(addr: &str, other: &str) {
+    dispatch(format!(
+        "hl.dsp.window.swap({{ window = \"address:{addr}\", with = \"address:{other}\" }})"
+    ));
+}
+
 /// Log out of Hyprland (the Lua dispatcher; the classic form is rejected).
 pub fn exit_session() {
     dispatch("hl.dsp.exit()".into());
