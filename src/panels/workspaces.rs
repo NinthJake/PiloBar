@@ -12,6 +12,8 @@
 //! selection order, drag threshold, drop target and decision) and unit
 //! tested below; [`build`] only draws the model.
 
+use std::sync::Arc;
+
 use crate::app::surface::Hit;
 use crate::app::AppState;
 use crate::config::{self, Rgba};
@@ -660,6 +662,99 @@ pub fn select_nav(sel: usize, nav: Nav, cols: usize, n: usize) -> usize {
 
 // ----------------------------------------------------------------- drawing --
 
+/// The soft-shadow scale for a tile: larger tiles get proportionally bigger
+/// shadows, tiny tiles a smaller stack (like the picker's cards).
+fn shadow_unit(tile_h: u32) -> f32 {
+    (tile_h as f32 / 480.0).clamp(0.45, 1.6)
+}
+
+/// A card's soft shadow stack: three expanding, slightly dropped quads cut to
+/// the screen (shapes have no clip of their own), fading with the tile. They
+/// sit under the tile and give it the picker cards' floating look without a
+/// blur pass.
+const SHADOW_LAYERS: [(f32, f32); 3] = [(4.0, 0.10), (9.0, 0.055), (15.0, 0.03)];
+
+fn clip_to_rect(points: &[(f32, f32)], r: Rect) -> Vec<(f32, f32)> {
+    let (x0, x1) = (r.x as f32, r.right() as f32);
+    let (y0, y1) = (r.y as f32, r.bottom() as f32);
+    let mut out = points.to_vec();
+    for edge in 0..4u8 {
+        let mut next = Vec::with_capacity(out.len() + 2);
+        for (i, a) in out.iter().enumerate() {
+            let b = &out[(i + 1) % out.len()];
+            let va = match edge {
+                0 => a.0 - x0,
+                1 => x1 - a.0,
+                2 => a.1 - y0,
+                _ => y1 - a.1,
+            };
+            let vb = match edge {
+                0 => b.0 - x0,
+                1 => x1 - b.0,
+                2 => b.1 - y0,
+                _ => y1 - b.1,
+            };
+            let ina = va >= 0.0;
+            let inb = vb >= 0.0;
+            if inb {
+                if !ina {
+                    let t = va / (va - vb);
+                    next.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+                }
+                next.push(*b);
+            } else if ina {
+                let t = va / (va - vb);
+                next.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        out = next;
+        if out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// Push the shadow stack for a tile rect, clipped to the screen; `opacity`
+/// fades with the overview entrance.
+#[allow(clippy::too_many_arguments)]
+fn push_shadow(
+    items: &mut Vec<Item>,
+    screen: Rect,
+    tile: Rect,
+    opacity: f32,
+    depth: f32,
+    unit: f32,
+) {
+    let bx = tile.x as f32;
+    let by = tile.y as f32;
+    let (bw, bh) = (tile.w as f32, tile.h as f32);
+    for (e, alpha) in SHADOW_LAYERS {
+        let e = e * unit;
+        let dy = e * 1.25;
+        let pts = [
+            (bx - e, by - e + dy),
+            (bx + bw + e, by - e + dy),
+            (bx + bw + e, by + bh + e + dy),
+            (bx - e, by + bh + e + dy),
+        ];
+        let clipped = clip_to_rect(&pts, screen);
+        if clipped.len() < 3 {
+            continue;
+        }
+        items.push(Item::Shape {
+            points: Arc::new(clipped),
+            color: [
+                0,
+                0,
+                0,
+                (alpha * opacity * depth * 255.0).round().clamp(0.0, 255.0) as u8,
+            ],
+            tag: None,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn label(
     items: &mut Vec<Item>,
@@ -868,9 +963,10 @@ fn window_card(
     );
 }
 
-/// One workspace tile: background/border, window cards at their scaled tiled
-/// positions, and its label/count/active chips on top. Six fixed chip items
-/// per tile keep damage matching stable when a chip changes.
+/// One workspace tile: rounded floating card background, window cards at
+/// their scaled tiled positions, and its label/count/active chips on top. The
+/// tile keeps no grey outline; the selected/active primary ring stays. Six
+/// fixed chip items per tile keep damage matching stable when a chip changes.
 fn tile(
     body: &mut Vec<Item>,
     app: &AppState,
@@ -889,13 +985,11 @@ fn tile(
     let mut style = Style::default()
         .bg(feedback.over(base, t.on_surface))
         .radius(theme::SHAPE_LG);
-    style = if selected {
-        style.border(2.0, t.primary)
+    if selected {
+        style = style.border(2.0, t.primary);
     } else if tile.on.is_some() {
-        style.border(1.0, t.primary)
-    } else {
-        style.border(1.0, t.outline_variant)
-    };
+        style = style.border(1.0, t.primary);
+    }
     body.push(Item::Rect {
         rect,
         style,
@@ -1055,19 +1149,21 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
     let aspect = monitor_aspect(&app.model.comp, &app.model.ws_monitor);
     let layout = overview_layout(sw, sh, tiles.len(), aspect);
 
-    // The click-outside scrim sits under the card and stays out of the
-    // entrance transform; everything else fades/scales with panel_t.
+    // The click-outside scrim sits under the whole overview and stays out of
+    // the entrance transform; everything else fades/scales with panel_t.
     let mut items: Vec<Item> = vec![Item::Rect {
         rect: Rect::new(0, 0, sw, sh),
         style: Style::default().bg(t.scrim),
         tag: Some(Target::ClosePanel),
     }];
     let mut body: Vec<Item> = Vec::new();
+    // The overview has no panel background: the title, hint and tiles float
+    // straight on the dimmed backdrop. Keep a transparent PanelBody over the
+    // content bounds so clicks between the bare items do not fall through to
+    // the close scrim; a click outside these bounds still closes.
     body.push(Item::Rect {
         rect: layout.card,
-        style: Style::default()
-            .bg(config::alpha(t.surface_container_low, 0.97))
-            .radius(theme::SHAPE_XL),
+        style: Style::default(),
         tag: Some(Target::PanelBody),
     });
     label(
@@ -1118,6 +1214,15 @@ pub fn build(app: &AppState, out_idx: usize) -> Option<PanelScene> {
         );
     }
     let sel = app.model.ws_sel.min(tiles.len().saturating_sub(1));
+    // All tile shadows go under every tile so no shadow darkens a neighbour's
+    // rounded card; the tile/card item sequences stay fixed after them.
+    if layout.tile_h > 0 {
+        let screen = Rect::new(0, 0, sw, sh);
+        let unit = shadow_unit(layout.tile_h);
+        for &rect in &layout.tiles {
+            push_shadow(&mut body, screen, rect, 1.0, 1.0, unit);
+        }
+    }
     for (ti, tile_model) in tiles.iter().enumerate() {
         if let Some(&rect) = layout.tiles.get(ti) {
             tile(&mut body, app, tile_model, rect, ti, ti == sel, &t);
@@ -1477,6 +1582,18 @@ mod tests {
                         "card inside output at {sw}x{sh}"
                     );
                     assert!(
+                        rect_inside(l.title, l.card),
+                        "title inside content bounds at {sw}x{sh}"
+                    );
+                    assert!(
+                        rect_inside(l.hint, l.card),
+                        "hint inside content bounds at {sw}x{sh}"
+                    );
+                    assert!(
+                        l.title.bottom() <= l.grid.y && l.grid.bottom() <= l.hint.y,
+                        "title is above the grid and hint below it at {sw}x{sh}"
+                    );
+                    assert!(
                         rect_inside(l.grid, l.card),
                         "grid inside card at {sw}x{sh}"
                     );
@@ -1521,6 +1638,53 @@ mod tests {
         let t = l.tiles[0];
         assert!(t.w > 800 && t.h > 450, "one tile gets most of the output: {t:?}");
         assert!(rect_inside(t, l.grid));
+    }
+
+    #[test]
+    fn tile_shadows_are_soft_layers_clipped_to_the_screen() {
+        let screen = Rect::new(0, 0, 1000, 800);
+        let tile = Rect::new(100, 100, 400, 225);
+        let mut items = Vec::new();
+        push_shadow(&mut items, screen, tile, 1.0, 1.0, shadow_unit(tile.h));
+        assert_eq!(items.len(), SHADOW_LAYERS.len());
+        let mut alphas = Vec::new();
+        for it in &items {
+            match it {
+                Item::Shape {
+                    points,
+                    color,
+                    tag,
+                } => {
+                    assert!(tag.is_none(), "shadows do not take clicks");
+                    assert!(color[3] > 0);
+                    alphas.push(color[3]);
+                    for &(x, y) in points.iter() {
+                        assert!(
+                            x >= 0.0 && x <= 1000.0 && y >= 0.0 && y <= 800.0,
+                            "shadow point ({x},{y}) outside the screen"
+                        );
+                    }
+                }
+                _ => panic!("a shadow layer is a shape"),
+            }
+        }
+        alphas.sort_unstable();
+        alphas.dedup();
+        assert_eq!(alphas.len(), SHADOW_LAYERS.len(), "distinct soft layers");
+
+        // A tile at the screen edge has its shadow clipped to the output.
+        let mut edge = Vec::new();
+        push_shadow(&mut edge, screen, Rect::new(0, 0, 400, 225), 1.0, 1.0, 1.0);
+        assert!(!edge.is_empty());
+        for it in &edge {
+            if let Item::Shape { points, .. } = it {
+                for &(x, y) in points.iter() {
+                    assert!(x >= 0.0 && y >= 0.0, "clipped at the top-left edge");
+                    assert!(x <= 1000.0 && y <= 800.0);
+                }
+            }
+        }
+        assert!(shadow_unit(225) < shadow_unit(700));
     }
 
     #[test]
