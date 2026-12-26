@@ -103,7 +103,8 @@ impl Shared {
     /// Whether `out` is a frozen output whose copy is in flight or has
     /// landed: it is never asked for another.
     fn still(&self, out: usize, in_flight: bool) -> bool {
-        self.freeze == Some(out) && (in_flight || self.frozen[out])
+        self.freeze == Some(out)
+            && (in_flight || self.frozen.get(out).copied().unwrap_or(false))
     }
 }
 
@@ -125,14 +126,30 @@ fn shared() -> &'static Mutex<Shared> {
     })
 }
 
-/// Make room for `n` outputs. Slots are stable, like the app's.
+/// Make room for `n` outputs. Slots are stable, like the app's. `n` is
+/// sometimes only one slot's count (`freeze(out)` and `set_tile(out, _)` grow
+/// to `out + 1`): those slots are already there, and growing to a smaller
+/// count must never drop the slots above it (their tile size, frames, revision
+/// and preview cache).
 fn grow(s: &mut Shared, n: usize) {
-    s.info.resize(n, OutInfo::default());
-    s.frames.resize_with(n, Vec::new);
-    s.rev.resize(n, 0);
-    s.cache_rev.resize(n, u64::MAX);
-    s.previews.resize_with(n, Vec::new);
-    s.frozen.resize(n, false);
+    if s.info.len() < n {
+        s.info.resize(n, OutInfo::default());
+    }
+    if s.frames.len() < n {
+        s.frames.resize_with(n, Vec::new);
+    }
+    if s.rev.len() < n {
+        s.rev.resize(n, 0);
+    }
+    if s.cache_rev.len() < n {
+        s.cache_rev.resize(n, u64::MAX);
+    }
+    if s.previews.len() < n {
+        s.previews.resize_with(n, Vec::new);
+    }
+    if s.frozen.len() < n {
+        s.frozen.resize(n, false);
+    }
 }
 
 /// Whether a start was asked for and not yet stopped.
@@ -1310,6 +1327,61 @@ mod tests {
         unfreeze();
         assert!(!is_frozen(1));
         with_state(|s| s.frozen.truncate(1));
+    }
+
+    #[test]
+    fn growing_for_a_lower_slot_keeps_every_output_above_it() {
+        with_state(|s| {
+            // Two outputs in use, the second with a tile, a frame, a preview
+            // cache entry and a frozen flag.
+            grow(s, 2);
+            s.info[1].tile = Some((320, 180));
+            s.rev[1] = 7;
+            s.cache_rev[1] = 7;
+            s.frames[1].push(Arc::new(Frame {
+                w: 4,
+                h: 2,
+                px: vec![ALPHA; 8],
+            }));
+            s.previews[1].push((([0, 0, 4, 2], "0xw".into()), (Some((0, 0, 4, 2)), None)));
+            s.frozen[1] = true;
+            // `freeze(0)` and `set_tile(0, _)` grow to slot 1 only: what slot 1
+            // holds stays, or the output's previews become placeholders.
+            grow(s, 1);
+            assert_eq!(
+                s.info[1].tile,
+                Some((320, 180)),
+                "the tile size above slot 0 stays"
+            );
+            assert_eq!(s.frames[1].len(), 1, "the frame above slot 0 stays");
+            assert_eq!(s.rev[1], 7, "the revision above slot 0 stays");
+            assert_eq!(s.cache_rev[1], 7, "the preview cache revision stays");
+            assert_eq!(s.previews[1].len(), 1, "the cached preview stays");
+            assert!(s.frozen[1], "the frozen flag above slot 0 stays");
+            // Growing for a new slot keeps the existing ones and starts the
+            // new one empty.
+            grow(s, 3);
+            assert_eq!(s.info[1].tile, Some((320, 180)));
+            assert_eq!(s.info[2], OutInfo::default());
+            assert!(s.frames[2].is_empty());
+            assert_eq!(s.rev[2], 0);
+            assert_eq!(s.cache_rev[2], u64::MAX);
+            assert!(s.previews[2].is_empty());
+            assert!(!s.frozen[2]);
+            // Leave the slots above 0 as this test found them.
+            s.info[1] = OutInfo::default();
+            s.frames[1].clear();
+            s.rev[1] = 0;
+            s.cache_rev[1] = u64::MAX;
+            s.previews[1].clear();
+            s.frozen[1] = false;
+            s.info.truncate(2);
+            s.frames.truncate(2);
+            s.rev.truncate(2);
+            s.cache_rev.truncate(2);
+            s.previews.truncate(2);
+            s.frozen.truncate(2);
+        });
     }
 
     #[test]
