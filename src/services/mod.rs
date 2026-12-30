@@ -859,7 +859,7 @@ pub fn set_default_sink(shared: &Shared, name: String) {
 // ------------------------------------------------------------- network --
 
 fn read_net(prev: &NetState, full: bool) -> NetState {
-    let backend = if prev.backend != NetBackend::Unknown {
+    let backend = if prev.backend != NetBackend::Unknown && !full {
         prev.backend
     } else {
         detect_net()
@@ -897,7 +897,18 @@ fn read_net(prev: &NetState, full: bool) -> NetState {
     st
 }
 
+fn nm_running() -> bool {
+    run("nmcli", &["-t", "-f", "RUNNING", "general"])
+        .is_some_and(|out| out.trim().eq_ignore_ascii_case("running"))
+}
+
 fn detect_net() -> NetBackend {
+    // NetworkManager may use iwd as its Wi-Fi backend; in that case iwctl
+    // still lists the station, but NetworkManager owns the connection and a
+    // direct iwctl connect is aborted. Prefer NetworkManager when it runs.
+    if nm_running() {
+        return NetBackend::NetworkManager;
+    }
     if let Some(out) = run("iwctl", &["station", "list"]) {
         let text = strip_ansi(&out);
         if text.lines().any(|l| {
@@ -910,11 +921,6 @@ fn detect_net() -> NetBackend {
             return NetBackend::Iwd;
         }
     }
-    if let Some(out) = run("nmcli", &["-t", "-f", "RUNNING", "general"]) {
-        if out.trim().eq_ignore_ascii_case("running") {
-            return NetBackend::NetworkManager;
-        }
-    }
     if run("connmanctl", &["state"]).is_some() {
         return NetBackend::ConnMan;
     }
@@ -922,6 +928,32 @@ fn detect_net() -> NetBackend {
         return NetBackend::Wpa;
     }
     NetBackend::Generic
+}
+
+/// Saved Wi-Fi profiles as (connection name, SSID).
+fn nm_wifi_profiles() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(list) = run("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"]) else {
+        return out;
+    };
+    for line in list.lines() {
+        let Some((name, ty)) = line.split_once(':') else {
+            continue;
+        };
+        if ty != "802-11-wireless" {
+            continue;
+        }
+        if let Some(ssid) = run(
+            "nmcli",
+            &["-g", "802-11-wireless.ssid", "connection", "show", name],
+        ) {
+            let ssid = ssid.trim().to_string();
+            if !ssid.is_empty() {
+                out.push((name.to_string(), ssid));
+            }
+        }
+    }
+    out
 }
 
 fn read_iwd(st: &mut NetState, full: bool) {
@@ -1088,17 +1120,17 @@ fn parse_iwd_networks(text: &str, connected: &str) -> Vec<Net> {
 
 pub fn net_scan() {
     spawn(|| {
-        if let Some(dev) = iwd_device() {
+        if detect_net() == NetBackend::NetworkManager {
+            let _ = Command::new("nmcli")
+                .args(["dev", "wifi", "rescan"])
+                .stderr(Stdio::null())
+                .status();
+        } else if let Some(dev) = iwd_device() {
             let _ = Command::new("iwctl")
                 .args(["station", &dev, "scan"])
                 .stderr(Stdio::null())
                 .status();
             std::thread::sleep(Duration::from_secs(2));
-        } else {
-            let _ = Command::new("nmcli")
-                .args(["dev", "wifi", "rescan"])
-                .stderr(Stdio::null())
-                .status();
         }
     });
 }
@@ -1182,7 +1214,24 @@ pub fn net_connect(shared: &Arc<Shared>, ssid: String, passphrase: Option<String
     let sh = shared.clone();
     spawn(move || {
         let pass = passphrase.clone();
-        let (ok, mut detail) = if let Some(dev) = iwd_device() {
+        let (ok, mut detail) = if detect_net() == NetBackend::NetworkManager {
+            match passphrase.as_ref() {
+                Some(p) => output_with_stdin(
+                    "nmcli",
+                    &["--ask", "dev", "wifi", "connect", ssid.as_str()],
+                    &format!("{p}\n"),
+                ),
+                None => match nm_wifi_profiles()
+                    .into_iter()
+                    .find(|(_, saved)| saved == &ssid)
+                {
+                    Some((name, _)) => output_of("nmcli", &["connection", "up", "id", &name]),
+                    None => {
+                        output_of("nmcli", &["dev", "wifi", "connect", ssid.as_str()])
+                    }
+                },
+            }
+        } else if let Some(dev) = iwd_device() {
             match passphrase.as_ref() {
                 // iwctl's passphrase prompt only appears on a TTY; `script`
                 // gives it a pty and forwards our stdin. The passphrase is on
@@ -1265,24 +1314,26 @@ pub fn net_disconnect(shared: &Arc<Shared>) {
         s.net.busy = false;
     }
     spawn(|| {
-        if let Some(dev) = iwd_device() {
+        if detect_net() == NetBackend::NetworkManager {
+            if let Some(out) = run(
+                "nmcli",
+                &["-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
+            ) {
+                for line in out.lines() {
+                    let name = line.split(':').next().unwrap_or("");
+                    if !name.is_empty() && line.contains("wireless") {
+                        let _ = Command::new("nmcli")
+                            .args(["connection", "down", name])
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        } else if let Some(dev) = iwd_device() {
             let _ = Command::new("iwctl")
                 .args(["station", &dev, "disconnect"])
                 .stderr(Stdio::null())
                 .status();
-        } else if let Some(out) = run(
-            "nmcli",
-            &["-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
-        ) {
-            for line in out.lines() {
-                let name = line.split(':').next().unwrap_or("");
-                if !name.is_empty() && line.contains("wireless") {
-                    let _ = Command::new("nmcli")
-                        .args(["connection", "down", name])
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
         }
     });
 }
@@ -1307,7 +1358,7 @@ pub fn net_radio(shared: &Shared, on: bool) {
         }
     }
     spawn(move || {
-        if run("nmcli", &["general"]).is_some() && iwd_device().is_none() {
+        if detect_net() == NetBackend::NetworkManager {
             let _ = Command::new("nmcli")
                 .args(["radio", "wifi", if on { "on" } else { "off" }])
                 .status();
@@ -1371,6 +1422,7 @@ fn read_nm(st: &mut NetState, full: bool) {
         "nmcli",
         &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi"],
     ) {
+        let saved: Vec<String> = nm_wifi_profiles().into_iter().map(|(_, s)| s).collect();
         for line in wifi.lines() {
             let p: Vec<&str> = line.split(':').collect();
             if p.len() < 4 {
@@ -1380,12 +1432,13 @@ fn read_nm(st: &mut NetState, full: bool) {
             if ssid.is_empty() {
                 continue;
             }
+            let connected = p[0].trim() == "*";
             st.networks.push(Net {
                 ssid: ssid.clone(),
                 signal: p[2].parse().unwrap_or(0),
                 secured: p[3] != "--" && !p[3].is_empty(),
-                known: p[0] == "*",
-                connected: p[0] == "*",
+                known: connected || saved.iter().any(|s| s == &ssid),
+                connected,
             });
             if p[0] == "*" {
                 st.signal = p[2].parse().unwrap_or(0);

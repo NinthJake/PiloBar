@@ -582,16 +582,25 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   window against the one at open, which made the panel vanish when a
   notification or tool took focus without a click (T18 removed it).
 - **The Wi-Fi passphrase never goes in argv.** iwctl only prompts for it on
-  a TTY, so `net_connect` runs `script -qec "iwctl station <dev> connect
-  <ssid>" /dev/null` (a pty) and writes the passphrase on stdin; no
-  `--passphrase` argument exists to show in `/proc/<pid>/cmdline`. `script`
+  a TTY, so the iwd path of `net_connect` runs `script -qec "iwctl station
+  <dev> connect <ssid>" /dev/null` (a pty) and writes the passphrase on stdin;
+  no `--passphrase` argument exists to show in `/proc/<pid>/cmdline`. `script`
   echoes the typed passphrase, so the captured output has it replaced with
   `***` before it can become the row's error. The command runs off the frame
   thread, and a task that never resolves is failed by the UI's 12 s timer
   (`net_connect_timeout`); a slow link that comes up afterwards retires the
   Failed row in `read_net`. The passphrase field is keyed by SSID, not list
   index, because the 2 s scan poll reorders the list. nmcli uses `--ask` with
-  the password on stdin for the same reason.
+  the password on stdin for the same reason. **NetworkManager is preferred
+  over iwd whenever it is running**: with `wifi.backend=iwd`, `iwctl station
+  list` still shows the station, but NetworkManager owns the connection and a
+  direct iwctl connect is rejected ("Operation aborted"), which pilo used to
+  show as "Wrong password or connection failed". Every network action
+  (`net_scan`, `net_connect`, `net_disconnect`, `net_radio`) selects its
+  backend with `detect_net()` — not by checking whether `iwctl` can see a
+  station — and `read_net` re-detects on a full read. A saved NetworkManager
+  profile marks its SSID `known` in `read_nm`, so a tap reconnects it with
+  `nmcli connection up` instead of asking for the password again.
 - **Bluetooth scan is bounded and pairing is interactive.** The section's
   scan is `bluetoothctl --timeout 20 scan on` on its own thread; closing the
   section/panel or the radio sends `scan off`. Pairing runs an interactive
