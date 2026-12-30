@@ -21,12 +21,13 @@ fn bar_icon(app: &AppState, idx: usize, glyph: &str, target: Target, selected: b
 }
 
 fn launcher(app: &AppState, idx: usize) -> Node {
-    bar_icon(
-        app,
-        idx,
-        glyph::LAUNCHER,
+    components::icon_button_content(
+        app.bar_feedback(idx, &Target::Launcher),
         Target::Launcher,
         app.model.panel == Some(Panel::Launcher),
+        theme::t().on_surface,
+        BAR_H,
+        |ink| app.outs[idx].launcher_mark.nodes(BAR_H, ink),
     )
 }
 

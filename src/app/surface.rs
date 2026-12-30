@@ -516,6 +516,8 @@ pub struct Out {
     pub picker_away: Tween,
     /// The bar's active-workspace pill on this output, for its slide.
     pub ws_pill: crate::bar::widgets::WsPill,
+    /// This bar's launcher icon.
+    pub launcher_mark: crate::bar::launcher_mark::Mark,
     /// The dashboard's exclusive zone last sent (0 = closed).
     pub dashboard_zone: i32,
     /// Pointer targets from the last frame, in surface coordinates.
@@ -552,6 +554,7 @@ impl Out {
             bar_zone: -1,
             picker_away: Tween::out_cubic(0.0, crate::config::DUR_SLIDE),
             ws_pill: Default::default(),
+            launcher_mark: Default::default(),
             dashboard_zone: 0,
             bar_hits: Vec::new(),
             overlay_hits: Vec::new(),

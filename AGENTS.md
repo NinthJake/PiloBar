@@ -27,6 +27,14 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   `pilo close`, `pilo volume up|down|set|mute|toggle-mute`,
   `pilo bar open|close|toggle`, `pilo workspace <id>`,
   `pilo wallpaper picker|next|prev|set|auto|interval|dir|status`, `pilo status`.
+- The bar's launcher icon is drawn, not a glyph: `src/bar/launcher_mark.rs`
+  ("Two orbits", pure `pose` in an 18 px box centred in the 32 px cell).
+  Opening swings the two dots, then the two pills, half way round the centre;
+  open has the shape of rest. Each bar has its own `Out::launcher_mark`
+  springs (open, hover lean, press shrink); `step_launcher_marks` heads them
+  from the model, so every way of opening or closing plays it (a close turns
+  it at once, during the fade), and marks only a bar whose mark moved. Colour
+  and disc stay `icon_button_content`'s. Motion off: no travel.
 - The launcher (`Panel::Launcher`): `bar::launcher_data` holds the pure
   parts (search, `Listing::build`, `grid_step`, `reselect`, pins) and
   `panels::launcher` only draws `model.launcher_view` (Home, Results,

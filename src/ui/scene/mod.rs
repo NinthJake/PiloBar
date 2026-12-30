@@ -4,7 +4,9 @@
 pub mod node;
 pub mod style;
 
-pub use node::{Column, Ctx, Frame, ImageNode, Item, Node, Place, RectNode, Row, Stack, TextNode};
+pub use node::{
+    Column, Ctx, Frame, ImageNode, Item, Node, Place, RectNode, Row, ShapeNode, Stack, TextNode,
+};
 pub use style::{Align, Corners, HAlign, Style, VAlign};
 
 use crate::config::Rgba;

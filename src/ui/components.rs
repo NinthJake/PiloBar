@@ -128,6 +128,32 @@ fn icon_button_colored_with(
     size: u32,
     ink_center: bool,
 ) -> Node {
+    icon_button_content(feedback, target, selected, base, size, |ink| {
+        let glyph_node = TextNode::new(glyph)
+            .size(config::ICON_SIZE)
+            .family(Family::Mono)
+            .color(ink);
+        vec![if ink_center {
+            // The frame gives the glyph the whole button rect, so centring its
+            // ink lands exactly on the circle's centre (the Stack centres the
+            // frame itself, whose measure is the full button size).
+            Frame::new(glyph_node.center_ink()).size(size, size).into()
+        } else {
+            glyph_node.into()
+        }]
+    })
+}
+
+/// The icon button's target, disc and state layers, around whatever `content`
+/// draws in the button's ink.
+pub fn icon_button_content(
+    feedback: Feedback,
+    target: Target,
+    selected: bool,
+    base: Rgba,
+    size: u32,
+    content: impl FnOnce(Rgba) -> Vec<Node>,
+) -> Node {
     let t = theme::t();
     let ink = if selected {
         t.on_secondary_container
@@ -148,17 +174,8 @@ fn icon_button_colored_with(
                 .bg(bg),
         );
     }
-    let glyph_node = TextNode::new(glyph)
-        .size(config::ICON_SIZE)
-        .family(Family::Mono)
-        .color(ink);
-    if ink_center {
-        // The frame gives the glyph the whole button rect, so centring its
-        // ink lands exactly on the circle's centre (the Stack centres the
-        // frame itself, whose measure is the full button size).
-        stack = stack.child(Frame::new(glyph_node.center_ink()).size(size, size));
-    } else {
-        stack = stack.child(glyph_node);
+    for node in content(ink) {
+        stack = stack.child(node);
     }
     stack.into()
 }
