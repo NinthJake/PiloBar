@@ -10,6 +10,7 @@
 
 pub mod chrome;
 pub mod icons;
+pub mod launcher_mark;
 pub mod launcher_data;
 pub mod widgets;
 

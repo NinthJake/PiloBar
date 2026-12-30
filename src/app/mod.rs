@@ -37,7 +37,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
 };
 
 use crate::config::{self, Edge};
-use crate::model::{Model, Panel};
+use crate::model::{Model, Panel, Target};
 use crate::services::compositor::{self, CompState};
 use crate::services::{self, Shared, Worker};
 use crate::ui::anim::{Anim, Ease, Tween};
@@ -1331,6 +1331,7 @@ impl AppState {
             || self.wall_scroll.is_active()
             || self.outs.iter().any(|o| o.picker_away.is_active())
             || self.outs.iter().any(|o| o.ws_pill.is_active())
+            || self.outs.iter().any(|o| o.launcher_mark.active())
             || (self.model.panel == Some(Panel::Wallpaper) && self.gallery.is_active())
             || self.model.dashboard.page_t.is_active()
             || self.dash_slider.iter().any(|a| a.is_active())
@@ -1417,6 +1418,22 @@ impl AppState {
         for i in 0..self.outs.len() {
             let (ids, active) = crate::bar::widgets::workspace_row(self, i);
             self.outs[i].ws_pill.sync(&ids, active, dur);
+        }
+    }
+
+    /// Every bar's launcher icon follows the launcher, however it opened or
+    /// closed (a close turns it back at once, not when the fade is over), and
+    /// its own pointer. A step that changes it redraws the bar, which damages
+    /// only the icon's cell.
+    fn step_launcher_marks(&mut self, dt: f32, scale: f32) {
+        let open = self.model.panel == Some(Panel::Launcher) && !self.panel_closing;
+        let target = Some(Target::Launcher);
+        for (i, out) in self.outs.iter_mut().enumerate() {
+            let hover = self.input.active == Some((i, Kind::Bar)) && self.input.hover == target;
+            let press = hover && self.input.pressed.as_ref().map(|p| &p.0) == target.as_ref();
+            if out.launcher_mark.follow(open, hover, press, dt, scale) {
+                out.bar.change = Change::Full;
+            }
         }
     }
 
@@ -1524,6 +1541,7 @@ impl AppState {
             }
         }
 
+        self.step_launcher_marks(dt, scale);
         self.sync_ws_pills();
         for out in &mut self.outs {
             if out.ws_pill.step(dt) {

@@ -576,7 +576,6 @@ pub const MONO_FONTS: &[&str] = &[
 // ---------------------------------------------------------------- glyphs --
 
 pub mod glyph {
-    pub const LAUNCHER: &str = "\u{f00a}";
     pub const WIFI: &str = "\u{f1eb}";
     pub const ETHERNET: &str = "\u{f1e6}";
     pub const BLUETOOTH: &str = "\u{f293}";
