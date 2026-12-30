@@ -581,6 +581,9 @@ pub mod glyph {
     pub const BLUETOOTH: &str = "\u{f293}";
     pub const VOLUME: &str = "\u{f028}";
     pub const VOLUME_MUTE: &str = "\u{f026}";
+    /// The bar's mute: the speaker with a cross, about as wide as [`VOLUME`],
+    /// so the speaker stays put when each is centred.
+    pub const VOLUME_MUTE_CROSS: &str = "\u{eee8}";
     pub const MIC: &str = "\u{f130}";
     pub const SETTINGS: &str = "\u{f013}";
     pub const SEARCH: &str = "\u{f002}";
