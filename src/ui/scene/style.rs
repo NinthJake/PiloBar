@@ -93,6 +93,9 @@ pub struct Style {
     pub bg: Option<Rgba>,
     pub radius: Corners,
     pub border: Option<(f32, Rgba)>,
+    /// Paint only the leftmost `cut` px of the shape, which keeps the
+    /// corners it has at full width (a slider fill inside its rounded track).
+    pub cut: Option<f32>,
 }
 
 impl Style {
