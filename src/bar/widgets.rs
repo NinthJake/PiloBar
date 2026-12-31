@@ -9,24 +9,37 @@ use crate::ui::render::font::Family;
 use crate::ui::scene::{Frame, ImageNode, Node, Place, RectNode, Row, Stack, TextNode};
 use crate::ui::theme;
 
-fn bar_icon(app: &AppState, idx: usize, glyph: &str, target: Target, selected: bool) -> Node {
-    components::icon_button_colored(
-        app.bar_feedback(idx, &target),
-        glyph,
-        target,
-        selected,
-        theme::t().on_surface,
-        BAR_H,
-    )
+/// The disc behind a bar button: inside the bar's height, so no edge of the
+/// bar cuts it flat (the taskbar's size).
+const BAR_DISC: u32 = 28;
+
+/// A round bar button showing one icon glyph, centred on its disc by the ink:
+/// the icons are far wider than the advance of the monospace font.
+fn status_icon(
+    feedback: theme::Feedback,
+    glyph: &str,
+    target: Target,
+    selected: bool,
+    base: config::Rgba,
+) -> Node {
+    components::disc_button(feedback, target, selected, base, BAR_H, BAR_DISC, |ink| {
+        let glyph = TextNode::new(glyph)
+            .size(config::ICON_SIZE)
+            .family(Family::Mono)
+            .color(ink)
+            .center_ink();
+        vec![Frame::new(glyph).size(BAR_H, BAR_H).into()]
+    })
 }
 
 fn launcher(app: &AppState, idx: usize) -> Node {
-    components::icon_button_content(
+    components::disc_button(
         app.bar_feedback(idx, &Target::Launcher),
         Target::Launcher,
         app.model.panel == Some(Panel::Launcher),
         theme::t().on_surface,
         BAR_H,
+        BAR_DISC,
         |ink| app.outs[idx].launcher_mark.nodes(BAR_H, ink),
     )
 }
@@ -423,13 +436,12 @@ fn network(app: &AppState, idx: usize) -> Node {
         t.error
     };
     let selected = app.model.panel == Some(Panel::Dashboard) && !app.settings_side_open();
-    let mut node = components::icon_button_colored(
+    let mut node = status_icon(
         app.bar_feedback(idx, &Target::Network),
         g,
         Target::Network,
         selected,
         base,
-        BAR_H,
     );
     if app.model.bt.devices.iter().any(|d| d.connected) {
         node = Stack::new()
@@ -442,7 +454,7 @@ fn network(app: &AppState, idx: usize) -> Node {
                             .radius(theme::SHAPE_FULL)
                             .bg(t.success),
                     )
-                    .at(24, 3),
+                    .at(22, 4),
                 )
                 .size(32, BAR_H),
             )
@@ -453,16 +465,16 @@ fn network(app: &AppState, idx: usize) -> Node {
 
 fn sound(app: &AppState, idx: usize) -> Node {
     let g = if app.model.audio.muted || app.model.audio.volume <= 0.001 {
-        glyph::VOLUME_MUTE
+        glyph::VOLUME_MUTE_CROSS
     } else {
         glyph::VOLUME
     };
-    bar_icon(
-        app,
-        idx,
+    status_icon(
+        app.bar_feedback(idx, &Target::Sound),
         g,
         Target::Sound,
         app.model.panel == Some(Panel::Dashboard) && !app.settings_side_open(),
+        theme::t().on_surface,
     )
 }
 
@@ -495,7 +507,10 @@ pub fn section(app: &AppState, out_idx: usize, list: &[Widget]) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::glyph;
+    use crate::ui::render::fb::{Buf, Rect};
     use crate::ui::render::font::{FontSet, Painter};
+    use crate::ui::scene::{CpuRenderer, Item};
 
     fn painter() -> Painter {
         for p in crate::config::MONO_FONTS {
@@ -585,5 +600,77 @@ mod tests {
             ws_dot_alpha(pill_x + WS_PILL_W - 1, WS_DOT_OCCUPIED, pill_x),
             0.0
         );
+    }
+
+    /// The button's ink box and its disc, in physical pixels at `scale`.
+    fn ink_and_disc(fonts: &FontSet, node: &Node, scale: f32) -> ([i32; 4], Rect) {
+        let mut items = crate::ui::scene::layout(node, Rect::new(0, 0, BAR_H, BAR_H), fonts);
+        let disc = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Rect { rect, style, .. } if style.bg.is_some() => Some(*rect),
+                _ => None,
+            })
+            .expect("a selected button has a disc");
+        items.retain(|i| matches!(i, Item::Text { .. }));
+        let side = (BAR_H as f32 * scale).round() as u32;
+        let mut px = vec![0u32; (side * side) as usize];
+        CpuRenderer::new(fonts).render(
+            &items,
+            &mut Buf::new(&mut px, side, side, side).with_scale(scale),
+        );
+        let mut ink = [i32::MAX, i32::MAX, 0, 0];
+        for (i, _) in px.iter().enumerate().filter(|(_, p)| **p != 0) {
+            let (x, y) = ((i as u32 % side) as i32, (i as u32 / side) as i32);
+            ink = [
+                ink[0].min(x),
+                ink[1].min(y),
+                ink[2].max(x + 1),
+                ink[3].max(y + 1),
+            ];
+        }
+        (ink, disc)
+    }
+
+    #[test]
+    fn a_bar_icons_ink_is_centred_on_its_disc() {
+        let fonts = FontSet::new(painter(), painter());
+        for g in [
+            glyph::WIFI,
+            glyph::ETHERNET,
+            glyph::VOLUME,
+            glyph::VOLUME_MUTE_CROSS,
+        ] {
+            let node = status_icon(Default::default(), g, Target::Sound, true, [255; 4]);
+            for scale in [1.0, 1.5, 2.0] {
+                let (ink, disc) = ink_and_disc(&fonts, &node, scale);
+                let off = |a: i32, b: i32, at: u32, len: u32| {
+                    (a + b) as f32 / 2.0 - (at as f32 + len as f32 / 2.0) * scale
+                };
+                let (dx, dy) = (
+                    off(ink[0], ink[2], disc.x, disc.w),
+                    off(ink[1], ink[3], disc.y, disc.h),
+                );
+                assert!(
+                    dx.abs() <= 0.5 && dy.abs() <= 0.5,
+                    "U+{:04X} at {scale}: ({dx}, {dy}) off, ink {ink:?}",
+                    g.chars().next().unwrap() as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bar_disc_stays_clear_of_the_bars_edges() {
+        let fonts = FontSet::new(painter(), painter());
+        let node = status_icon(
+            Default::default(),
+            glyph::WIFI,
+            Target::Network,
+            true,
+            [255; 4],
+        );
+        let (_, disc) = ink_and_disc(&fonts, &node, 1.0);
+        assert_eq!(disc, Rect::new(2, 2, BAR_DISC, BAR_DISC));
     }
 }

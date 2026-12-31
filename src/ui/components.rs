@@ -154,6 +154,21 @@ pub fn icon_button_content(
     size: u32,
     content: impl FnOnce(Rgba) -> Vec<Node>,
 ) -> Node {
+    disc_button(feedback, target, selected, base, size, size, content)
+}
+
+/// [`icon_button_content`] with a disc smaller than the button: the target
+/// stays `size`, the disc and its state layers are `disc` wide in its middle
+/// (the bar, whose full-height disc would be cut flat by the bar's edge).
+pub fn disc_button(
+    feedback: Feedback,
+    target: Target,
+    selected: bool,
+    base: Rgba,
+    size: u32,
+    disc: u32,
+    content: impl FnOnce(Rgba) -> Vec<Node>,
+) -> Node {
     let t = theme::t();
     let ink = if selected {
         t.on_secondary_container
@@ -169,7 +184,7 @@ pub fn icon_button_content(
     if let Some(bg) = bg {
         stack = stack.child(
             RectNode::new()
-                .size(size, size)
+                .size(disc, disc)
                 .radius(theme::SHAPE_FULL)
                 .bg(bg),
         );

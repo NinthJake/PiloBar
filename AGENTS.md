@@ -35,6 +35,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   from the model, so every way of opening or closing plays it (a close turns
   it at once, during the fade), and marks only a bar whose mark moved. Colour
   and disc stay `icon_button_content`'s. Motion off: no travel.
+- Round bar buttons (`components::disc_button`) draw a 28 px disc
+  (`BAR_DISC`) in the 32 px cell: a full-height one is cut flat by the bar's
+  edge. Their icon glyphs are centred by drawn ink (`center_ink`), because
+  Nerd Font icons are up to twice as wide as their advance. The bar's mute is
+  `glyph::VOLUME_MUTE_CROSS`, about as wide as the volume glyph, so the
+  speaker stays put; the panels keep `VOLUME_MUTE`.
 - The launcher (`Panel::Launcher`): `bar::launcher_data` holds the pure
   parts (search, `Listing::build`, `grid_step`, `reselect`, pins) and
   `panels::launcher` only draws `model.launcher_view` (Home, Results,
