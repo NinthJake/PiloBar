@@ -94,8 +94,7 @@ fn item_extent(item: &Item) -> Rect {
         | Item::Icon { rect, .. }
         | Item::Backdrop { rect, .. } => *rect,
         Item::Mark { rect, size, dx, .. } => {
-            let b = crate::ui::icons::bounds(*rect, *size);
-            Rect::new((b.x as i32 + dx).max(0) as u32, b.y, b.w, b.h)
+            crate::ui::icons::bounds(*rect, *size, *dx)
         }
         Item::Shadow {
             rect,

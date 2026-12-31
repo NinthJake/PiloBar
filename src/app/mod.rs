@@ -1482,11 +1482,14 @@ impl AppState {
     /// Move the icons' morphs, and mark what shows them.
     fn step_icons(&mut self, dt: f32, scale: f32) {
         let now = self.start.elapsed().as_millis() as u64;
-        if !self.marks.step(dt / scale.max(0.01), now, scale > 0.0) {
+        let moved = self.marks.step(dt / scale.max(0.01), now, scale > 0.0);
+        if !moved.any {
             return;
         }
-        for out in &mut self.outs {
-            out.bar.change = Change::Full;
+        if moved.bar {
+            for out in &mut self.outs {
+                out.bar.change = Change::Full;
+            }
         }
         if let Some(out) = self.outs.get_mut(self.model.panel_out) {
             out.overlay.change = Change::Full;

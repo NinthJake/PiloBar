@@ -4,8 +4,7 @@
 //! Shapes live in an 18×18 box drawn `18/17` of the icon size it replaces, so
 //! a mark sits where the font glyph did. They are rasterized from signed
 //! distances at the surface's physical resolution, so they stay crisp at any
-//! scale. The Bluetooth, bell and Ethernet bodies stay the font's glyphs, with
-//! marks cut into them.
+//! scale. Only the bell's body stays the font's glyph, with marks cut into it.
 
 use crate::config::{glyph, Rgba};
 use crate::ui::render::fb::{premul, Buf, Rect};
@@ -433,6 +432,13 @@ const MONITOR: usize = 3;
 const BLUETOOTH: usize = 4;
 const BELL: usize = 5;
 
+/// What a step moved: any icon at all, and one the bar shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moved {
+    pub any: bool,
+    pub bar: bool,
+}
+
 /// The icons that follow live values. One of each, read by every surface.
 #[derive(Clone, Debug)]
 pub struct Live {
@@ -544,15 +550,17 @@ impl Live {
     /// Advance by `dt` seconds of morph time (real time over the motion
     /// scale); `motion` off holds "connecting" still. True when any icon
     /// looks different.
-    pub fn step(&mut self, dt: f32, now_ms: u64, motion: bool) -> bool {
-        let mut moved = false;
+    pub fn step(&mut self, dt: f32, now_ms: u64, motion: bool) -> Moved {
         if motion && self.joining() && now_ms / JOIN_STEP_MS != self.join_step {
             self.join_step = now_ms / JOIN_STEP_MS;
+            // What it changes starts a morph, which the step below reports.
             self.head(true);
-            moved = true;
         }
-        for t in &mut self.tweens {
-            moved |= t.step(dt / MORPH);
+        let mut moved = Moved::default();
+        for (i, t) in self.tweens.iter_mut().enumerate() {
+            let stepped = t.step(dt / MORPH);
+            moved.any |= stepped;
+            moved.bar |= stepped && (i == NET || i == SOUND);
         }
         moved
     }
@@ -858,10 +866,11 @@ fn ops(mark: Mark) -> Vec<Op> {
 // ---------------------------------------------------------------------------
 
 /// The pixels a mark at `size` centred on `rect` can touch.
-pub fn bounds(rect: Rect, size: f32) -> Rect {
+/// `dx` shifts the centre; only what would lie left of the buffer is cut.
+pub fn bounds(rect: Rect, size: f32, dx: i32) -> Rect {
     // The box, with room for round ends at its edges.
     let half = size * BOX * 0.62;
-    let cx = rect.x as f32 + rect.w as f32 / 2.0;
+    let cx = rect.x as f32 + rect.w as f32 / 2.0 + dx as f32;
     let cy = rect.y as f32 + rect.h as f32 / 2.0;
     let x = (cx - half).floor().max(0.0);
     let y = (cy - half).floor().max(0.0);
@@ -944,13 +953,7 @@ pub fn draw(
     size: f32,
     color: Rgba,
 ) {
-    let area = bounds(rect, size);
-    let area = Rect::new(
-        (area.x as i32 + dx).max(0) as u32,
-        area.y,
-        area.w,
-        area.h,
-    );
+    let area = bounds(rect, size, dx);
     let cx = rect.x as f32 + rect.w as f32 / 2.0 + dx as f32;
     let cy = rect.y as f32 + rect.h as f32 / 2.0;
     let plane = coverage(fonts, mark, cx, cy, size, area);
@@ -960,7 +963,9 @@ pub fn draw(
             let c = (plane[(y * area.w + x) as usize] * 255.0).round() as u8;
             let (px, py) = (area.x + x, area.y + y);
             if c != 0 && px < buf.w && py < buf.h {
-                buf.blend_text(px, py, src, c);
+                // Plain alpha, as the design page draws: in linear light the
+                // unlit parts would come out far from their 28 %.
+                buf.blend_cov(px, py, src, c);
             }
         }
     }
@@ -1024,7 +1029,7 @@ mod tests {
         let size = 17.0 * scale;
         let c = side as f32 / 2.0;
         let plane = coverage(fonts, mark, c, c, size, rect);
-        let inside = bounds(rect, size);
+        let inside = bounds(rect, size, 0);
         let (mut x0, mut y0, mut x1, mut y1) = (side, side, 0, 0);
         for y in 0..side {
             for x in 0..side {
@@ -1183,18 +1188,18 @@ mod tests {
         let mut live = Live::default();
         let mut i = inputs();
         live.sync(i, 0, true);
-        assert!(!live.step(0.016, 0, true));
+        assert!(!live.step(0.016, 0, true).any);
         i.muted = true;
         live.sync(i, 0, true);
         assert!(live.morphing());
-        assert!(live.step(MORPH / 2.0, 90, true));
+        assert!(live.step(MORPH / 2.0, 90, true).any);
         let half = live.sound().pose;
         assert!(half.slash > 0.0 && half.slash < 1.0, "{half:?}");
         assert!(half.lit[0] > 0.0 && half.lit[0] < 1.0, "{half:?}");
-        assert!(live.step(MORPH, 180, true));
+        assert!(live.step(MORPH, 180, true).any);
         assert_eq!(live.sound(), Mark::sound(Level::Muted));
         assert!(!live.morphing());
-        assert!(!live.step(0.016, 200, true));
+        assert!(!live.step(0.016, 200, true).any);
         assert_eq!(live.next_step_in(200, true), None);
         // With motion off it is there at once.
         i.muted = false;
@@ -1212,16 +1217,103 @@ mod tests {
         live.sync(i, 600, true);
         assert_eq!(live.network(), Mark::wifi(Wifi::Joining(2)));
         assert_eq!(live.next_step_in(650, true), Some(250));
-        assert!(!live.step(0.02, 700, true));
-        assert!(live.step(0.02, 900, true));
+        assert!(!live.step(0.02, 700, true).any);
+        assert!(live.step(0.02, 900, true).any);
         live.step(1.0, 900, true);
         assert_eq!(live.network(), Mark::wifi(Wifi::Joining(0)));
         // Motion off holds it still and asks for no wakeups.
         assert_eq!(live.next_step_in(950, false), None);
-        assert!(!live.step(0.02, 1500, false));
+        assert!(!live.step(0.02, 1500, false).any);
         i.net.joining = false;
         i.net.connected = true;
         live.sync(i, 1500, false);
         assert_eq!(live.next_step_in(1500, true), None);
+    }
+
+    /// `mark` drawn in `ink` over `ground`, in a `w`×32 buffer.
+    fn drawn(fonts: &FontSet, mark: Mark, rect: Rect, dx: i32, ink: u8, ground: u8) -> Vec<u8> {
+        let mut px = vec![0xff00_0000 | u32::from(ground) * 0x01_0101; 64 * 32];
+        let mut buf = Buf::new(&mut px, 64, 32, 64);
+        draw(fonts, &mut buf, mark, rect, dx, 17.0, [ink, ink, ink, 255]);
+        px.iter().map(|p| (p & 0xff) as u8).collect()
+    }
+
+    #[test]
+    fn unlit_parts_are_plain_alpha_on_dark_and_light() {
+        let fonts = fonts();
+        // The monitor's screen above its lit band, a solid unlit area.
+        let mark = Mark::monitor(Screen::Low);
+        let rect = Rect::new(0, 0, 32, 32);
+        let at = 13 * 64 + 16;
+        for (ink, ground) in [(255, 0), (0, 255), (211, 30)] {
+            let want = f32::from(ground) + (f32::from(ink) - f32::from(ground)) * UNLIT;
+            let got = drawn(&fonts, mark, rect, 0, ink, ground)[at];
+            assert!(
+                (f32::from(got) - want).abs() <= 2.0,
+                "{ink} on {ground}: {got}, not {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mark_slid_past_the_left_edge_keeps_what_is_still_on_screen() {
+        let fonts = fonts();
+        let mark = Mark::wifi(Wifi::Full);
+        let whole = drawn(&fonts, mark, Rect::new(16, 0, 32, 32), 0, 255, 0);
+        for off in [1, 8, 16] {
+            // As `shift_x` carries a box `off` past the edge: its centre in dx.
+            let cut = drawn(&fonts, mark, Rect::new(0, 0, 0, 32), 16 - off, 255, 0);
+            let shift = 16 + off as usize;
+            for y in 0..32 {
+                for x in 0..64 - shift {
+                    assert_eq!(cut[y * 64 + x], whole[y * 64 + x + shift], "{off}: {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_icons_the_bar_shows_move_the_bar() {
+        let inputs = Inputs {
+            net: NetInput {
+                known: true,
+                powered: true,
+                connected: true,
+                signal: 80,
+                ..NetInput::default()
+            },
+            volume: 50,
+            mic_volume: 50,
+            brightness: Some(50),
+            bt_powered: true,
+            ..Inputs::default()
+        };
+        let moved = |change: fn(&mut Inputs)| {
+            let mut live = Live::default();
+            live.sync(inputs, 0, true);
+            let mut next = inputs;
+            change(&mut next);
+            live.sync(next, 0, true);
+            live.step(MORPH / 2.0, 0, true)
+        };
+        let elsewhere = Moved {
+            any: true,
+            bar: false,
+        };
+        assert_eq!(moved(|i| i.mic_muted = true), elsewhere);
+        assert_eq!(moved(|i| i.brightness = Some(100)), elsewhere);
+        assert_eq!(moved(|i| i.dnd = true), elsewhere);
+        assert_eq!(moved(|i| i.bt_connected = true), elsewhere);
+        assert!(moved(|i| i.muted = true).bar);
+        assert!(moved(|i| i.net.powered = false).bar);
+
+        // A later "connecting" step of Bluetooth is not the bar's either.
+        let mut live = Live::default();
+        let joining = Inputs {
+            bt_joining: true,
+            ..inputs
+        };
+        live.sync(joining, 0, true);
+        assert_eq!(live.step(0.02, JOIN_STEP_MS, true), elsewhere);
     }
 }

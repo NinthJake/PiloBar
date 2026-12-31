@@ -46,12 +46,14 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   side dots), made by one constructor per icon from a stage; `Symbol` is a
   glyph or a mark, so a button or row takes either, and `icons::inline` puts a
   mark in a row's text as wide as a font icon. Unlit parts are at `UNLIT`
-  (28 %). Each mark is centred by its own `Kind::offset`, the same for every
+  (28 %), mixed as plain alpha (`blend_cov`, not text's linear light, which
+  shows 28 % as half on dark). Each mark is centred by its own `Kind::offset`, the same for every
   stage, so nothing shifts sideways between stages.
   - Live icons are `AppState::marks` (`icons::Live`): drop-back thresholds
     and one morph tween per icon, shared by every bar and panel showing it.
     `sync_icons` heads them before each render, `step_icons` advances them on
-    the frame clock and marks what shows them, and only "connecting" schedules
+    the frame clock and marks what shows them (the bars only for network and
+    sound), and only "connecting" schedules
     a wakeup (300 ms steps). Motion off switches in one frame. List rows use
     the constructors (`network_mark(signal)`) with no history.
   - Ethernet is the network sign (three boxes); Bluetooth the bare rune with
