@@ -277,9 +277,10 @@ pub fn slider_feedback(
             )
             .child(
                 RectNode::new()
-                    .size(active, 4)
+                    .size(w, 4)
                     .radius(theme::SHAPE_FULL)
-                    .bg(t.primary),
+                    .bg(t.primary)
+                    .cut(active as f32),
             )
             .child(
                 Place::new(
@@ -594,9 +595,9 @@ fn slider_inset_parts(
 }
 
 /// The sidebar's slider pill: a full-width 52 px capsule whose value fill is
-/// born clipped (its left corners follow the pill, the right edge stays
-/// vertical), the leading icon and label sitting inside the fill, faint
-/// quarter ticks, a right-aligned percentage and an optional trailing `>`.
+/// the capsule itself up to the value (the right edge stays vertical), the
+/// leading icon and label sitting inside the fill, faint quarter ticks, a
+/// right-aligned percentage and an optional trailing `>`.
 pub struct SliderPill<'a> {
     pub width: u32,
     pub height: u32,
@@ -650,30 +651,22 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
     let label = fit(fonts, p.label, theme::TYPE_TITLE_MEDIUM, label_w);
 
     let mut stack = Stack::new().align(Align::Start).vertical(Align::Start);
-    // The value fill: left corners follow the pill, the right stays straight.
+    // The value fill is the pill's own shape cut at `fill_w` (the scene has no
+    // clip): a rect of its own cannot follow the outline, narrow or near full.
     if fill_w > 0 {
-        // The right edge stays straight in the pill's middle; once it reaches
-        // the pill's rounded end it follows the silhouette (there is no clip,
-        // so a square corner at 100 % would paint outside the pill).
-        let round = (h / 2) as f32;
-        // Grows from 0 in the straight middle to the pill's own cap at 100 %.
-        let right = (fill_w as f32 - (w as f32 - round)).clamp(0.0, round);
         stack = stack.child(
             Place::new(
                 RectNode::new()
-                    .size(fill_w, h)
-                    .corners(Corners {
-                        tl: round,
-                        tr: right,
-                        br: right,
-                        bl: round,
-                    })
+                    .size(w, h)
+                    .radius(theme::SHAPE_FULL)
+                    .cut(fill_w as f32)
                     .bg(theme::mix(t.surface_container_high, t.primary, 0.30)),
             )
             .at(0, 0),
         );
-        // The handle tick, 6 px inside the fill's right edge; gone at 0 %.
-        if fill_w > 8 {
+        // The handle tick, 6 px inside the fill's right edge. Gone near 0 %,
+        // where the pill's cap is too narrow to hold it.
+        if fill_w >= 11 {
             stack = stack.child(
                 Place::new(
                     RectNode::new()
@@ -1262,16 +1255,16 @@ mod tests {
     }
 
     #[test]
-    fn the_pill_fill_is_clipped_on_its_left_and_the_tick_stays_inside() {
+    fn a_full_pill_fill_is_the_pill_and_the_tick_stays_inside() {
         let fonts = FontSet::new(painter(), painter());
         let items = layout_at(&pill(&fonts, 1.0), 372, 52, &fonts);
         let (corners, rect) = fill_of(&items).expect("the value fill");
         assert_eq!(rect, Rect::new(0, 0, 372, 52));
-        assert_eq!(corners.tl, 26.0, "left radius follows the pill");
-        assert_eq!(corners.bl, 26.0);
-        // At 100 % the fill takes the pill's own cap, not square ears.
-        assert_eq!(corners.tr, 26.0);
-        assert_eq!(corners.br, 26.0);
+        assert_eq!(
+            corners,
+            crate::ui::scene::style::Corners::all(theme::SHAPE_FULL)
+        );
+        assert_eq!(cut_of(&items), Some(372.0));
         let tick = items
             .iter()
             .find_map(|i| match i {
@@ -1296,12 +1289,12 @@ mod tests {
     }
 
     #[test]
-    fn the_fill_right_corners_grow_only_at_the_pill_end() {
+    fn the_pill_fill_is_cut_at_the_value_and_gone_at_zero() {
         let fonts = FontSet::new(painter(), painter());
         let half = layout_at(&pill(&fonts, 0.5), 372, 52, &fonts);
-        let (corners, rect) = fill_of(&half).expect("half fill");
-        assert_eq!(rect.w, 186);
-        assert_eq!(corners.tr, 0.0, "straight edge in the middle");
+        let (_, rect) = fill_of(&half).expect("half fill");
+        assert_eq!(rect.w, 372, "the pill's own shape");
+        assert_eq!(cut_of(&half), Some(186.0), "painted to the value");
         let tick = half
             .iter()
             .find_map(|i| match i {
@@ -1310,15 +1303,126 @@ mod tests {
             })
             .expect("tick");
         assert_eq!(tick.x, 178);
-        assert!(tick.right() <= rect.right());
+        assert!(tick.right() <= 186);
         let zero = layout_at(&pill(&fonts, 0.0), 372, 52, &fonts);
         assert!(fill_of(&zero).is_none(), "no fill at 0 %");
-        // 10 px before the end: the radius is the 26 px cap minus the gap.
-        let near = 362.0 / 372.0;
-        let almost = layout_at(&pill(&fonts, near), 372, 52, &fonts);
-        let (corners, rect) = fill_of(&almost).expect("near-full fill");
-        assert_eq!(rect.w, 362);
-        assert_eq!(corners.tr, 16.0);
+    }
+
+    fn cut_of(items: &[Item]) -> Option<f32> {
+        items.iter().find_map(|i| match i {
+            Item::Rect { style, .. } => style.cut,
+            _ => None,
+        })
+    }
+
+    /// The alpha of `items` painted solid, alone, at scale `s`.
+    fn coverage(fonts: &FontSet, items: &[Item], s: f32, w: u32, h: u32) -> Vec<u8> {
+        let mut solid = items.to_vec();
+        crate::ui::scene::map_colors(&mut solid, |_| [255, 255, 255, 255]);
+        let mut px = vec![0u32; (w * h) as usize];
+        let mut buf = crate::ui::render::fb::Buf {
+            px: &mut px,
+            w,
+            h,
+            stride: w,
+            x0: 0,
+            y0: 0,
+            s,
+            top: 0,
+        };
+        crate::ui::scene::CpuRenderer::new(fonts).render(&solid, &mut buf);
+        px.iter().map(|p| (p >> 24) as u8).collect()
+    }
+
+    /// No pixel of `fill` is covered more than the same pixel of `track`, and
+    /// the `tick` only touches pixels the track all but fills.
+    fn assert_inside(fonts: &FontSet, track: &Item, fill: &Item, tick: Option<&Item>, what: &str) {
+        for s in [1.0f32, 1.5, 2.0] {
+            let (w, h) = ((400.0 * s) as u32, (70.0 * s) as u32);
+            let one = |i: &Item| coverage(fonts, std::slice::from_ref(i), s, w, h);
+            let outline = one(track);
+            let filled = one(fill);
+            let ticked = tick.map(one);
+            for (i, o) in outline.iter().enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                let f = filled[i];
+                assert!(f <= *o, "{what} fill at scale {s}: ({x},{y}) {f} over {o}");
+                let t = ticked.as_ref().map_or(0, |t| t[i]);
+                assert!(
+                    t == 0 || *o >= 250,
+                    "{what} tick at scale {s}: ({x},{y}) on {o}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_slider_fill_and_its_tick_stay_inside_the_track_at_every_value() {
+        let fonts = FontSet::new(painter(), painter());
+        let t = theme::t();
+        let tint = theme::mix(t.surface_container_high, t.primary, 0.30);
+        let tick = config::alpha(t.on_surface, 0.28);
+        for (width, height) in [(372u32, 52u32), (372, 44), (184, 52)] {
+            for fill_w in 0..=width {
+                let node = slider_pill(
+                    &fonts,
+                    SliderPill {
+                        width,
+                        height,
+                        edge: 18,
+                        glyph: crate::config::glyph::VOLUME,
+                        label: "Volume",
+                        percent: 0,
+                        text: None,
+                        frac: fill_w as f32 / width as f32,
+                        muted: false,
+                        focused: false,
+                        icon_target: None,
+                        track: Target::VolSlider,
+                        action: None,
+                        hover_icon: false,
+                        hover_action: false,
+                    },
+                );
+                // An odd origin, so scaling has to round.
+                let area = Rect::new(7, 3, width, height);
+                let placed = crate::ui::scene::layout(&node, area, &fonts);
+                // As placed, and half way out of a sliding page.
+                for shift in [0i32, -20] {
+                    let mut items = placed.clone();
+                    crate::panels::dashboard::shift_x(&mut items, shift);
+                    let painted = |c: Rgba| {
+                        items[1..]
+                            .iter()
+                            .find(|i| matches!(i, Item::Rect { style, .. } if style.bg == Some(c)))
+                    };
+                    let what = format!("{width}x{height} fill {fill_w} shift {shift}");
+                    match painted(tint) {
+                        Some(fill) => {
+                            // The slide rounds the cut-off pill again at the
+                            // surface's edge, so the tick is checked at rest.
+                            let tick = painted(tick).filter(|_| shift == 0);
+                            assert_inside(&fonts, &items[0], fill, tick, &what)
+                        }
+                        None => assert_eq!(fill_w, 0, "{what}: no fill"),
+                    }
+                }
+            }
+        }
+        // The thin track slider: its value bar against its track bar.
+        for i in 0..=180u32 {
+            let node = slider(180, i as f32 / 180.0, Target::VolSlider);
+            let items = layout_at(&node, 180, 20, &fonts);
+            let bar = |c: Rgba| {
+                items
+                    .iter()
+                    .find(|i| matches!(i, Item::Rect { style, .. } if style.bg == Some(c)))
+                    .expect("a bar")
+            };
+            let track = bar(t.surface_container_highest);
+            let what = format!("track slider {i}");
+            assert_inside(&fonts, track, bar(t.primary), None, &what);
+        }
     }
 
     #[test]

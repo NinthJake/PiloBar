@@ -431,6 +431,11 @@ impl RectNode {
         self.style = self.style.corners(c);
         self
     }
+    /// See [`Style::cut`].
+    pub fn cut(mut self, px: f32) -> Self {
+        self.style.cut = Some(px);
+        self
+    }
     pub fn border(mut self, w: f32, c: Rgba) -> Self {
         self.style = self.style.border(w, c);
         self

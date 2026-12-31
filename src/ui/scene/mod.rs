@@ -505,6 +505,16 @@ fn draw(item: &Item, buf: &mut Buf) {
 }
 
 fn draw_rect(b: &mut Buf, r: Rect, s: &Style) {
+    match s.cut.map(|c| c.round()) {
+        Some(c) if c < r.w as f32 => {
+            let part = Rect::new(r.x, r.y, c.max(0.0) as u32, r.h);
+            fill_rect(&mut b.clipped(part), r, s)
+        }
+        _ => fill_rect(b, r, s),
+    }
+}
+
+fn fill_rect(b: &mut Buf, r: Rect, s: &Style) {
     if r.w == 0 || r.h == 0 {
         return;
     }
@@ -594,6 +604,7 @@ pub fn scale_items(items: &mut [Item], s: f32) {
             Item::Rect { rect, style, .. } => {
                 r(rect);
                 style.radius = style.radius.scaled(s);
+                style.cut = style.cut.map(|c| c * s);
                 if let Some((w, _)) = &mut style.border {
                     *w *= s;
                 }
@@ -676,6 +687,7 @@ pub fn scale_items_about(items: &mut [Item], s: f32, ox: f32, oy: f32) {
                     (y1 - y).round() as u32,
                 );
                 style.radius = style.radius.scaled(s);
+                style.cut = style.cut.map(|c| c * s);
                 if let Some((w, _)) = &mut style.border {
                     *w *= s;
                 }

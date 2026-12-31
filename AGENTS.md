@@ -553,11 +553,13 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   Margins are surface-local/logical; buffers are logical x scale. The
   exclusive zone is the sidebar width alone, not margin plus width: the
   compositor adds the anchored edge's margin itself.
-- **The scene has no clip, so the slider pill's fill is born clipped.** The
-  fill is a `w*frac` rect whose left corners follow the pill and whose right
-  edge stays square; a plain rect would show a square corner at 0-100 %. The
-  handle tick is drawn 6 px inside the fill's right edge (it disappears at 0 %
-  and stays inside at 100 %). The whole pill is the drag target so the fill
+- **The scene has no clip, so a slider fill is its track's shape, cut.**
+  `Style::cut` paints only the leftmost px of a rect that keeps the track's own
+  size and corners. A narrower rect of its own has its radius clamped to half
+  its width and pokes out of the rounded cap, and near full its outline does
+  not match the track's either. The pill's handle tick sits 6 px inside the
+  fill's right edge and is left out below 11 px, where the cap cannot hold it.
+  The whole pill is the drag target so the fill
   tracks the pointer; the icon mute hit and the trailing `>` are appended
   after it, so they win and never start a drag or change the value.
 - **The loop sleeps unless something is moving or can be drawn.** A surface

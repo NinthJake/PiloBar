@@ -243,7 +243,13 @@ pub fn shift_x(items: &mut Vec<Item>, dx: i32) {
                             *off = new_off;
                         }
                     }
-                    Item::Rect { rect, .. } | Item::Icon { rect, .. } => {
+                    Item::Rect { rect, style, .. } => {
+                        // The cut is measured from the left edge that moved.
+                        style.cut = style.cut.map(|c| (c + x as f32).max(0.0));
+                        rect.x = 0;
+                        rect.w = visible;
+                    }
+                    Item::Icon { rect, .. } => {
                         rect.x = 0;
                         rect.w = visible;
                     }
