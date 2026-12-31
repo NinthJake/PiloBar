@@ -85,6 +85,19 @@ const VOLUME_SETTLE: Duration = Duration::from_millis(70);
 const BRIGHTNESS_SETTLE: Duration = Duration::from_millis(150);
 /// Audio events this close together are answered by one read.
 const AUDIO_EVENT_SETTLE: Duration = Duration::from_millis(100);
+/// How long a Wi-Fi connect may run before its row and icon give up on it.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// What the worker still owes the latest Wi-Fi connect.
+#[derive(Default)]
+pub struct Connect {
+    /// When it started, while its timeout can still matter.
+    since: Option<Instant>,
+    /// A connect command returned: read the network now.
+    ended: bool,
+    /// The SSID whose command succeeded; its task ends with that read.
+    joined: Option<String>,
+}
 
 pub struct Shared {
     /// Wakes the audio/network/Bluetooth worker.
@@ -97,6 +110,7 @@ pub struct Shared {
     /// When the first audio event not yet read for arrived.
     pub audio_event: Mutex<Option<Instant>>,
     pub pending_brightness: Mutex<Option<BrightnessCmd>>,
+    pub connect: Mutex<Connect>,
     /// The power profile last read from `powerprofilesctl` (a Python CLI,
     /// ~350 ms a call, so only ever read on a thread).
     pub power: Mutex<String>,
@@ -186,6 +200,7 @@ pub fn start() -> Worker {
         pending_mic: Mutex::new(None),
         audio_event: Mutex::new(None),
         pending_brightness: Mutex::new(None),
+        connect: Mutex::default(),
         power: Mutex::new(String::new()),
         wake: duplicate(&write),
         bt_stdin: Mutex::new(None),
@@ -203,8 +218,7 @@ pub fn start() -> Worker {
     {
         let mut snap = Snapshot::default();
         snap.audio = read_audio(true);
-        let net = read_net(&snap.net, true);
-        snap.net = net;
+        snap.net = read_net(&snap.net, true);
         snap.bt = read_bt(false, &HashSet::new());
         if let Ok(mut s) = shared.state.lock() {
             *s = snap;
@@ -280,14 +294,15 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
             last_bt + bt_every(&shared),
         ];
         let event = audio_event_due(&shared);
+        let timeout = connect_deadline(&shared);
         shared
             .kick
-            .wait(settling.chain(reads).chain(event).min());
+            .wait(settling.chain(reads).chain(event).chain(timeout).min());
         if stop.load(Ordering::Relaxed) {
             return;
         }
 
-        let mut changed = false;
+        let mut changed = expire_connect(&shared, Instant::now());
 
         // Debounced slider writes: one process per settle, not per pixel.
         if let Some(v) = take_settled(&shared.pending_volume, &shared.state, |a| &mut a.volume) {
@@ -316,14 +331,18 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
         }
 
         let fast_net = shared.fast_net.load(Ordering::Relaxed);
-        if last_net.elapsed() >= net_every(&shared) {
+        let (ended, joined) = take_ended(&shared);
+        if ended || last_net.elapsed() >= net_every(&shared) {
             last_net = Instant::now();
             let mut prev = NetState::default();
             if let Ok(s) = shared.state.lock() {
                 prev = s.net.clone();
             }
-            let next = read_net(&prev, fast_net);
+            let read = read_net(&prev, fast_net);
             if let Ok(mut s) = shared.state.lock() {
+                // Merged with the state as it is now: a connect may have
+                // started, failed or timed out during the read.
+                let next = merge_net(&s.net, read, joined.as_deref());
                 if s.net != next {
                     s.net = next;
                     changed = true;
@@ -926,18 +945,23 @@ fn read_net(prev: &NetState, full: bool) -> NetState {
         st.networks = prev.networks.clone();
     }
     keep_signal(prev, &mut st);
-    // The connect task is owned by the UI/command thread, not this poll:
-    // carry it over, and retire it once the link actually came up.
-    st.busy = prev.busy;
-    st.conn = prev.conn.clone();
+    st
+}
+
+/// A read put together with the connect task, which belongs to the connect
+/// threads and not to the read: it is carried over from `now`, and retired
+/// once the link came up or `joined` says its command succeeded.
+fn merge_net(now: &NetState, mut st: NetState, joined: Option<&str>) -> NetState {
+    st.busy = now.busy;
+    st.conn = now.conn.clone();
     // A link that came up is the truth even if the attempt was already
     // marked Failed by the UI timeout (a slow association): retire the row's
     // error instead of leaving "Timed out connecting" under a connected row.
-    if st.connected
-        && !prev.conn.target.is_empty()
-        && st.ssid == prev.conn.target
-        && prev.conn.phase != crate::model::TaskPhase::Idle
-    {
+    let up = st.connected
+        && !now.conn.target.is_empty()
+        && st.ssid == now.conn.target
+        && now.conn.phase != crate::model::TaskPhase::Idle;
+    if up || joined.is_some_and(|ssid| now.conn.running_for(ssid)) {
         st.conn = crate::model::TaskState::succeed();
         st.busy = false;
     }
@@ -1307,6 +1331,11 @@ pub fn net_connect(shared: &Arc<Shared>, ssid: String, passphrase: Option<String
         s.net.conn = crate::model::TaskState::start(&ssid);
         s.net.busy = true;
     }
+    if let Ok(mut c) = shared.connect.lock() {
+        c.since = Some(Instant::now());
+    }
+    // The worker has a new deadline to sleep until.
+    shared.kick.kick();
     let sh = shared.clone();
     spawn(move || {
         let pass = passphrase.clone();
@@ -1369,39 +1398,89 @@ pub fn net_connect(shared: &Arc<Shared>, ssid: String, passphrase: Option<String
                 detail = detail.replace(p, "***");
             }
         }
-        let mut notify_ui = false;
-        if let Ok(mut s) = sh.state.lock() {
-            if s.net.conn.target == ssid
-                && s.net.conn.phase == crate::model::TaskPhase::Running
-                && !ok
-            {
-                let low = detail.to_lowercase();
-                let reason = if low.contains("operation aborted")
-                    || low.contains("authentication")
-                    || low.contains("wrong")
-                    || low.contains("invalid passphrase")
-                {
-                    "Wrong password or connection failed".to_string()
-                } else {
-                    detail
-                        .lines()
-                        .map(str::trim)
-                        // `script` echoes the typed passphrase on the first
-                        // line; the scrub turned it into ***, which is not a
-                        // useful reason.
-                        .find(|l| !l.is_empty() && !l.contains("***"))
-                        .unwrap_or("Could not connect; check the password.")
-                        .to_string()
-                };
-                s.net.conn = crate::model::TaskState::fail(&ssid, reason);
-                s.net.busy = false;
-                notify_ui = true;
-            }
-        }
-        if notify_ui {
-            notify(&sh.wake);
-        }
+        connect_ended(&sh, &ssid, ok, &detail);
     });
+}
+
+/// A connect command returned: a failure goes on its row at once, and the
+/// worker reads the network now rather than at its next poll.
+fn connect_ended(shared: &Shared, ssid: &str, ok: bool, detail: &str) {
+    let mut failed = false;
+    let mut latest = false;
+    if let Ok(mut s) = shared.state.lock() {
+        latest = s.net.conn.target == ssid;
+        if !ok && s.net.conn.running_for(ssid) {
+            let low = detail.to_lowercase();
+            let reason = if low.contains("operation aborted")
+                || low.contains("authentication")
+                || low.contains("wrong")
+                || low.contains("invalid passphrase")
+            {
+                "Wrong password or connection failed".to_string()
+            } else {
+                detail
+                    .lines()
+                    .map(str::trim)
+                    // `script` echoes the typed passphrase on the first
+                    // line; the scrub turned it into ***, which is not a
+                    // useful reason.
+                    .find(|l| !l.is_empty() && !l.contains("***"))
+                    .unwrap_or("Could not connect; check the password.")
+                    .to_string()
+            };
+            s.net.conn = crate::model::TaskState::fail(ssid, reason);
+            s.net.busy = false;
+            failed = true;
+        }
+    }
+    if let Ok(mut c) = shared.connect.lock() {
+        c.ended = true;
+        // An older attempt's end leaves the newer one its timeout.
+        if latest {
+            c.since = None;
+            c.joined = ok.then(|| ssid.to_string());
+        }
+    }
+    shared.kick.kick();
+    if failed {
+        notify(&shared.wake);
+    }
+}
+
+/// Whether a connect command returned since the last read, and the SSID it
+/// joined if it succeeded.
+fn take_ended(shared: &Shared) -> (bool, Option<String>) {
+    shared
+        .connect
+        .lock()
+        .map(|mut c| (std::mem::take(&mut c.ended), c.joined.take()))
+        .unwrap_or_default()
+}
+
+/// When the running connect is to be given up on.
+fn connect_deadline(shared: &Shared) -> Option<Instant> {
+    let since = shared.connect.lock().ok()?.since;
+    since.map(|since| since + CONNECT_TIMEOUT)
+}
+
+/// Fail a connect that has run too long; true when the state changed.
+fn expire_connect(shared: &Shared, now: Instant) -> bool {
+    if !connect_deadline(shared).is_some_and(|due| due <= now) {
+        return false;
+    }
+    if let Ok(mut c) = shared.connect.lock() {
+        c.since = None;
+    }
+    let Ok(mut s) = shared.state.lock() else {
+        return false;
+    };
+    if s.net.conn.phase != crate::model::TaskPhase::Running {
+        return false;
+    }
+    let target = s.net.conn.target.clone();
+    s.net.conn = crate::model::TaskState::fail(&target, "Timed out connecting");
+    s.net.busy = false;
+    true
 }
 
 pub fn net_disconnect(shared: &Arc<Shared>) {
@@ -1429,17 +1508,6 @@ pub fn net_disconnect(shared: &Arc<Shared>) {
                 .status();
         }
     });
-}
-
-/// The UI's connect timer expired while the task was still running.
-pub fn net_connect_timeout(shared: &Shared) {
-    if let Ok(mut s) = shared.state.lock() {
-        if s.net.conn.phase == crate::model::TaskPhase::Running {
-            let target = s.net.conn.target.clone();
-            s.net.conn = crate::model::TaskState::fail(&target, "Timed out connecting");
-            s.net.busy = false;
-        }
-    }
 }
 
 pub fn net_radio(shared: &Shared, on: bool) {
@@ -2290,8 +2358,7 @@ mod tests {
         assert_eq!(kept(&prev, down).0, 0);
     }
 
-    #[test]
-    fn matches_compares_the_worker_state_without_cloning() {
+    fn test_shared() -> (Shared, OwnedFd) {
         let (read, write) = wake_pipe();
         let shared = Shared {
             kick: Kick::default(),
@@ -2301,6 +2368,7 @@ mod tests {
             pending_mic: Mutex::new(None),
             audio_event: Mutex::new(None),
             pending_brightness: Mutex::new(None),
+            connect: Mutex::default(),
             power: Mutex::new(String::new()),
             wake: write,
             bt_stdin: Mutex::new(None),
@@ -2310,6 +2378,86 @@ mod tests {
             fast_audio: AtomicBool::new(false),
             fast_bt: AtomicBool::new(false),
         };
+        (shared, read)
+    }
+
+    fn connecting(ssid: &str) -> Shared {
+        let (shared, _) = test_shared();
+        shared.state.lock().unwrap().net.conn = crate::model::TaskState::start(ssid);
+        shared.state.lock().unwrap().net.busy = true;
+        shared.connect.lock().unwrap().since = Some(Instant::now());
+        shared
+    }
+
+    fn joined_to(ssid: &str) -> NetState {
+        NetState {
+            connected: !ssid.is_empty(),
+            ssid: ssid.into(),
+            ..NetState::default()
+        }
+    }
+
+    #[test]
+    fn a_returned_connect_is_read_at_once_and_shows_its_result() {
+        use crate::model::TaskPhase;
+        // Success ends the task, even when the read names the link otherwise.
+        let sh = connecting("Home");
+        connect_ended(&sh, "Home", true, "");
+        assert_eq!(connect_deadline(&sh), None);
+        let (ended, joined) = take_ended(&sh);
+        assert!(ended);
+        let now = sh.snapshot().net;
+        let next = merge_net(&now, joined_to("Home 1"), joined.as_deref());
+        assert_eq!((next.conn.phase, next.busy), (TaskPhase::Idle, false));
+        assert_eq!(take_ended(&sh), (false, None));
+
+        // Failure is on the row already, and the read keeps it.
+        let sh = connecting("Home");
+        connect_ended(&sh, "Home", false, "Error: no network\n");
+        let now = sh.snapshot().net;
+        assert_eq!(now.conn.error, "Error: no network");
+        assert!(!now.busy);
+        let (ended, joined) = take_ended(&sh);
+        assert_eq!((ended, joined.as_deref()), (true, None));
+        assert_eq!(merge_net(&now, joined_to("Cafe"), None).conn, now.conn);
+    }
+
+    #[test]
+    fn a_read_does_not_undo_what_happened_while_it_ran() {
+        let sh = connecting("Home");
+        assert!(expire_connect(&sh, Instant::now() + CONNECT_TIMEOUT));
+        // The read was begun while the task was still running.
+        let next = merge_net(&sh.snapshot().net, joined_to(""), None);
+        assert_eq!(next.conn.error, "Timed out connecting");
+        // A link that comes up later is the truth.
+        let next = merge_net(&next, joined_to("Home"), None);
+        assert_eq!(next.conn, crate::model::TaskState::succeed());
+    }
+
+    #[test]
+    fn a_hung_connect_times_out_once() {
+        let sh = connecting("Home");
+        assert!(!expire_connect(&sh, Instant::now()));
+        assert!(connect_deadline(&sh).is_some());
+        let later = Instant::now() + CONNECT_TIMEOUT;
+        assert!(expire_connect(&sh, later));
+        assert_eq!(connect_deadline(&sh), None);
+        assert!(!expire_connect(&sh, later));
+        assert!(!sh.snapshot().net.busy);
+    }
+
+    #[test]
+    fn an_older_connect_ending_leaves_the_newer_one_running() {
+        let sh = connecting("Cafe");
+        connect_ended(&sh, "Home", true, "");
+        assert!(connect_deadline(&sh).is_some());
+        assert_eq!(take_ended(&sh), (true, None));
+        assert!(sh.snapshot().net.conn.running_for("Cafe"));
+    }
+
+    #[test]
+    fn matches_compares_the_worker_state_without_cloning() {
+        let (shared, read) = test_shared();
         drop(read);
         let snap = Snapshot::default();
         assert!(shared.matches(&snap.net, &snap.bt, &snap.audio, &snap.brightness));

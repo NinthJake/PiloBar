@@ -1275,7 +1275,6 @@ impl AppState {
                     crate::panels::dashboard::wifi::WifiTap::Connect => {
                         self.model.dashboard.wifi_edit = None;
                         self.model.net.conn = crate::model::TaskState::start(&net.ssid);
-                        self.model.dashboard.wifi_since = Some(Instant::now());
                         services::net_connect(&self.services, net.ssid, None);
                     }
                 }
@@ -1287,7 +1286,6 @@ impl AppState {
                 if !on {
                     self.model.dashboard.wifi_edit = None;
                     self.model.dashboard.wifi_pass.clear();
-                    self.model.dashboard.wifi_since = None;
                 }
                 services::net_radio(&self.services, on);
                 self.dirty_all();
@@ -1298,7 +1296,6 @@ impl AppState {
                 self.dirty_all();
             }
             Target::DashNetDisconnect => {
-                self.model.dashboard.wifi_since = None;
                 self.model.dashboard.wifi_edit = None;
                 services::net_disconnect(&self.services);
                 self.dirty_all();
@@ -1580,7 +1577,6 @@ impl AppState {
                 Key::Enter => {
                     let pass = self.model.dashboard.wifi_pass.clone();
                     self.model.net.conn = crate::model::TaskState::start(&ssid);
-                    self.model.dashboard.wifi_since = Some(Instant::now());
                     services::net_connect(&self.services, ssid, Some(pass));
                     self.model.dashboard.wifi_edit = None;
                     self.model.dashboard.wifi_pass.clear();
