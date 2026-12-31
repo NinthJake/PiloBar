@@ -20,8 +20,9 @@ struct Job {
 }
 
 impl AppState {
-    pub fn render(&mut self, qh: &QueueHandle<Self>) {
-        // Pull fresh service state once per frame; only redraw what changed.
+    /// Take the services' state into the model and repaint if it differs. The
+    /// only way in: a copy made elsewhere would leave nothing to repaint for.
+    pub(super) fn sync_services(&mut self) {
         // The unchanged check locks and compares without cloning (this runs on
         // every loop tick while an animation drains).
         if !self.services.matches(
@@ -30,7 +31,8 @@ impl AppState {
             &self.model.audio,
             &self.model.brightness,
         ) {
-            let snap = self.services.snapshot();
+            // Asked before the state is copied: a write stops being pending
+            // only once the state holds its value.
             let vol_drag = self
                 .services
                 .pending_volume
@@ -45,6 +47,7 @@ impl AppState {
                 .map(|p| p.is_some())
                 .unwrap_or(false)
                 || self.input.dragging_mic;
+            let snap = self.services.snapshot();
             let local_vol = self.model.audio.volume;
             let local_mic = self.model.audio.mic_volume;
             self.model.net = snap.net;
@@ -61,6 +64,10 @@ impl AppState {
             }
             self.dirty_all();
         }
+    }
+
+    pub fn render(&mut self, qh: &QueueHandle<Self>) {
+        self.sync_services();
         self.sync_comp();
         self.sync_ws_pills();
         self.apply_zones();
