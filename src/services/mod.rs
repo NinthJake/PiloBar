@@ -290,38 +290,14 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
         let mut changed = false;
 
         // Debounced slider writes: one process per settle, not per pixel.
-        let pending = shared.pending_volume.lock().ok().and_then(|mut p| {
-            if p.as_ref()
-                .is_some_and(|(_, t)| t.elapsed() >= VOLUME_SETTLE)
-            {
-                p.take()
-            } else {
-                None
-            }
-        });
-        if let Some((v, _)) = pending {
+        if let Some(v) = take_settled(&shared.pending_volume, &shared.state, |a| &mut a.volume) {
             set_volume(v);
-            if let Ok(mut s) = shared.state.lock() {
-                s.audio.volume = v;
-            }
             last_audio = Instant::now();
         }
 
         // The microphone slider uses the same settle window.
-        let pending_mic = shared.pending_mic.lock().ok().and_then(|mut p| {
-            if p.as_ref()
-                .is_some_and(|(_, t)| t.elapsed() >= VOLUME_SETTLE)
-            {
-                p.take()
-            } else {
-                None
-            }
-        });
-        if let Some((v, _)) = pending_mic {
+        if let Some(v) = take_settled(&shared.pending_mic, &shared.state, |a| &mut a.mic_volume) {
             set_mic_volume(v);
-            if let Ok(mut s) = shared.state.lock() {
-                s.audio.mic_volume = v;
-            }
             last_audio = Instant::now();
         }
 
@@ -382,6 +358,26 @@ fn worker_loop(shared: Arc<Shared>, wake: &mut OwnedFd, stop: Arc<AtomicBool>) {
             notify(wake);
         }
     }
+}
+
+/// A slider's value once it has rested. It is in the state before it stops
+/// being pending, so the UI, which holds its own value while one is pending,
+/// never sees the old one in between: a step counted from that would be lost.
+fn take_settled(
+    pending: &Mutex<Option<(f32, Instant)>>,
+    state: &Mutex<Snapshot>,
+    field: fn(&mut AudioState) -> &mut f32,
+) -> Option<f32> {
+    let mut pending = pending.lock().ok()?;
+    let &(value, at) = pending.as_ref()?;
+    if at.elapsed() < VOLUME_SETTLE {
+        return None;
+    }
+    if let Ok(mut s) = state.lock() {
+        *field(&mut s.audio) = value;
+    }
+    *pending = None;
+    Some(value)
 }
 
 /// Put a read into the state; true when anything in it differs.
@@ -1002,26 +998,52 @@ fn detect_net() -> NetBackend {
     NetBackend::Generic
 }
 
+/// The fields of a line of `nmcli -t` or `-g`, which writes a ':' inside a
+/// value as "\:" and a '\' as "\\".
+fn nm_fields(line: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            ':' => {
+                fields.push(String::new());
+                continue;
+            }
+            '\\' => chars.next(),
+            c => Some(c),
+        };
+        if let Some(field) = fields.last_mut() {
+            field.extend(c);
+        }
+    }
+    fields
+}
+
+/// The names of the Wi-Fi profiles in `nmcli -t -f NAME,TYPE connection show`.
+fn parse_nm_wifi_names(list: &str) -> Vec<String> {
+    list.lines()
+        .filter_map(|line| {
+            let mut fields = nm_fields(line).into_iter();
+            let name = fields.next()?;
+            (fields.next()? == "802-11-wireless" && !name.is_empty()).then_some(name)
+        })
+        .collect()
+}
+
 /// Saved Wi-Fi profiles as (connection name, SSID).
 fn nm_wifi_profiles() -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Some(list) = run("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"]) else {
         return out;
     };
-    for line in list.lines() {
-        let Some((name, ty)) = line.split_once(':') else {
-            continue;
-        };
-        if ty != "802-11-wireless" {
-            continue;
-        }
+    for name in parse_nm_wifi_names(&list) {
         if let Some(ssid) = run(
             "nmcli",
-            &["-g", "802-11-wireless.ssid", "connection", "show", name],
+            &["-g", "802-11-wireless.ssid", "connection", "show", &name],
         ) {
-            let ssid = ssid.trim().to_string();
+            let ssid = nm_fields(ssid.trim_end_matches('\n')).join(":");
             if !ssid.is_empty() {
-                out.push((name.to_string(), ssid));
+                out.push((name, ssid));
             }
         }
     }
@@ -1393,14 +1415,11 @@ pub fn net_disconnect(shared: &Arc<Shared>) {
                 "nmcli",
                 &["-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
             ) {
-                for line in out.lines() {
-                    let name = line.split(':').next().unwrap_or("");
-                    if !name.is_empty() && line.contains("wireless") {
-                        let _ = Command::new("nmcli")
-                            .args(["connection", "down", name])
-                            .stderr(Stdio::null())
-                            .status();
-                    }
+                for name in parse_nm_wifi_names(&out) {
+                    let _ = Command::new("nmcli")
+                        .args(["connection", "down", &name])
+                        .stderr(Stdio::null())
+                        .status();
                 }
             }
         } else if let Some(dev) = iwd_device() {
@@ -1471,11 +1490,11 @@ fn read_nm(st: &mut NetState, full: bool) {
     )
     .unwrap_or_default();
     for line in dev.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
+        let parts = nm_fields(line);
         if parts.len() < 4 {
             continue;
         }
-        let (name, ty, state, conn) = (parts[0], parts[1], parts[2], parts[3]);
+        let (name, ty, state, conn) = (&parts[0], &parts[1], &parts[2], &parts[3]);
         if state == "connected" {
             st.connected = true;
             st.iface = name.to_string();
@@ -1498,7 +1517,7 @@ fn read_nm(st: &mut NetState, full: bool) {
                 &[
                     "-t",
                     "-f",
-                    "IN-USE,SIGNAL,SSID",
+                    NM_AP_FIELDS,
                     "dev",
                     "wifi",
                     "list",
@@ -1506,58 +1525,51 @@ fn read_nm(st: &mut NetState, full: bool) {
                     "no",
                 ],
             );
-            if let Some((signal, ssid)) = list.as_deref().and_then(parse_nm_active) {
-                st.signal = signal;
-                if !ssid.is_empty() {
-                    st.ssid = ssid;
-                }
+            let active = list
+                .as_deref()
+                .and_then(|l| parse_nm_access_points(l).into_iter().find(|n| n.connected));
+            if let Some(ap) = active {
+                st.signal = ap.signal;
+                st.ssid = ap.ssid;
             }
         }
         return;
     }
-    if let Some(wifi) = run(
-        "nmcli",
-        &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi"],
-    ) {
+    if let Some(wifi) = run("nmcli", &["-t", "-f", NM_AP_FIELDS, "dev", "wifi"]) {
         let saved: Vec<String> = nm_wifi_profiles().into_iter().map(|(_, s)| s).collect();
-        for line in wifi.lines() {
-            let p: Vec<&str> = line.split(':').collect();
-            if p.len() < 4 {
-                continue;
-            }
-            let ssid = p[1].to_string();
-            if ssid.is_empty() {
-                continue;
-            }
-            let connected = p[0].trim() == "*";
-            st.networks.push(Net {
-                ssid: ssid.clone(),
-                signal: p[2].parse().unwrap_or(0),
-                secured: p[3] != "--" && !p[3].is_empty(),
-                known: connected || saved.iter().any(|s| s == &ssid),
-                connected,
-            });
-            if p[0] == "*" {
-                st.signal = p[2].parse().unwrap_or(0);
-                st.ssid = ssid;
+        for mut ap in parse_nm_access_points(&wifi) {
+            ap.known = ap.connected || saved.contains(&ap.ssid);
+            if ap.connected {
+                st.signal = ap.signal;
+                st.ssid = ap.ssid.clone();
                 st.connected = true;
             }
+            st.networks.push(ap);
         }
     }
 }
 
-/// The access point in use, from `nmcli -t -f IN-USE,SIGNAL,SSID`: its
-/// signal and SSID, the last field, with nmcli's escapes undone.
-fn parse_nm_active(list: &str) -> Option<(i32, String)> {
-    list.lines().find_map(|line| {
-        let (signal, ssid) = line.strip_prefix("*:")?.split_once(':')?;
-        let mut name = String::with_capacity(ssid.len());
-        let mut chars = ssid.chars();
-        while let Some(c) = chars.next() {
-            name.extend(if c == '\\' { chars.next() } else { Some(c) });
-        }
-        Some((signal.parse().ok()?, name))
-    })
+const NM_AP_FIELDS: &str = "IN-USE,SSID,SIGNAL,SECURITY";
+
+/// The access points in `nmcli -t -f NM_AP_FIELDS dev wifi`, hidden ones left
+/// out. Only the one in use is marked known.
+fn parse_nm_access_points(list: &str) -> Vec<Net> {
+    list.lines()
+        .filter_map(|line| {
+            let p = nm_fields(line);
+            if p.len() < 4 || p[1].is_empty() {
+                return None;
+            }
+            let connected = p[0].trim() == "*";
+            Some(Net {
+                ssid: p[1].clone(),
+                signal: p[2].parse().unwrap_or(0),
+                secured: p[3] != "--" && !p[3].is_empty(),
+                known: connected,
+                connected,
+            })
+        })
+        .collect()
 }
 
 /// The signal from `wpa_cli signal_poll`, as a percentage.
@@ -2198,14 +2210,48 @@ mod tests {
     }
 
     #[test]
-    fn the_access_point_in_use_gives_signal_and_name() {
-        let list = " :40:Other\n*:78:Home\\:5G \\\\ net\n :20:\n";
+    fn nmcli_colons_and_backslashes_stay_in_their_field() {
+        assert_eq!(nm_fields(r"*:Home\:5G \\ net:78:WPA2"), [
+            "*",
+            r"Home:5G \ net",
+            "78",
+            "WPA2"
+        ]);
+        assert_eq!(nm_fields(" ::0:"), [" ", "", "0", ""]);
+    }
+
+    #[test]
+    fn access_points_are_read_with_their_whole_name() {
+        let list = " :Other:40:--\n*:My\\:Net:78:WPA2\n ::20:WPA2\n";
+        let found = parse_nm_access_points(list);
+        let read: Vec<_> = found
+            .iter()
+            .map(|n| (n.ssid.as_str(), n.signal, n.secured, n.connected))
+            .collect();
         assert_eq!(
-            parse_nm_active(list),
-            Some((78, "Home:5G \\ net".to_string()))
+            read,
+            [("Other", 40, false, false), ("My:Net", 78, true, true)]
         );
-        assert_eq!(parse_nm_active(" :40:Other\n"), None);
-        assert_eq!(parse_nm_active("*::Home\n"), None);
+    }
+
+    #[test]
+    fn saved_profile_names_keep_their_colons() {
+        let list = "Home\\: upstairs:802-11-wireless\nWired connection 1:802-3-ethernet\n";
+        assert_eq!(parse_nm_wifi_names(list), ["Home: upstairs"]);
+    }
+
+    #[test]
+    fn a_settled_value_is_in_the_state_before_it_stops_being_pending() {
+        let state = Mutex::new(Snapshot::default());
+        let pending = Mutex::new(Some((0.5, Instant::now())));
+        assert_eq!(take_settled(&pending, &state, |a| &mut a.volume), None);
+        assert!(pending.lock().unwrap().is_some());
+
+        let settled = Instant::now().checked_sub(VOLUME_SETTLE).unwrap();
+        *pending.lock().unwrap() = Some((0.5, settled));
+        assert_eq!(take_settled(&pending, &state, |a| &mut a.volume), Some(0.5));
+        assert!(pending.lock().unwrap().is_none());
+        assert_eq!(state.lock().unwrap().audio.volume, 0.5);
     }
 
     #[test]

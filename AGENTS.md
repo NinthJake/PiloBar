@@ -600,6 +600,10 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   child has `PR_SET_PDEATHSIG` and is restarted with backoff, and the 1 s / 5 s
   poll stays as the fallback. Service state reaches the model only through
   `AppState::sync_services`, which is what marks the repaint.
+  A volume or mic write is put in the state before it stops being pending
+  (`take_settled`), and pending is asked before the state is copied, so a
+  repeated step is never counted from the old value. All `nmcli -t`/`-g`
+  output is read with `nm_fields`: it escapes ':' and '\\' inside values.
 - **The Wi-Fi passphrase never goes in argv.** iwctl only prompts for it on
   a TTY, so the iwd path of `net_connect` runs `script -qec "iwctl station
   <dev> connect <ssid>" /dev/null` (a pty) and writes the passphrase on stdin;
