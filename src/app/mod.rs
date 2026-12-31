@@ -497,11 +497,7 @@ impl AppState {
     }
 
     pub fn poll_services(&mut self) {
-        let snap = self.services.snapshot();
-        self.model.net = snap.net;
-        self.model.bt = snap.bt;
-        self.model.audio = snap.audio;
-        self.model.brightness = snap.brightness;
+        self.sync_services();
         // The power profile arrives from its own thread: repaint on a change.
         let power = self.services.power.lock().map(|p| p.clone()).unwrap_or_default();
         if power != self.model.dashboard.set_power {

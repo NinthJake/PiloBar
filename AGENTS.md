@@ -589,6 +589,17 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   deliberately not a close trigger: `sync_comp` used to compare the active
   window against the one at open, which made the panel vanish when a
   notification or tool took focus without a click (T18 removed it).
+- **The bar's Wi-Fi, volume and microphone values are live with every panel
+  closed.** The light network poll (15 s) still reads the link's signal from
+  what the backend already knows (`nmcli … list --rescan no`, `wpa_cli
+  signal_poll`, iwd's RSSI), never scanning; a read that fails keeps the last
+  value of the same link (`keep_signal`). Outside audio changes come from a
+  `pactl subscribe` child (`services/audio_events.rs`): only sink, source and
+  server events count (pilo's own reads are clients, so reacting to those
+  would loop), bursts are answered by one read `AUDIO_EVENT_SETTLE` later, the
+  child has `PR_SET_PDEATHSIG` and is restarted with backoff, and the 1 s / 5 s
+  poll stays as the fallback. Service state reaches the model only through
+  `AppState::sync_services`, which is what marks the repaint.
 - **The Wi-Fi passphrase never goes in argv.** iwctl only prompts for it on
   a TTY, so the iwd path of `net_connect` runs `script -qec "iwctl station
   <dev> connect <ssid>" /dev/null` (a pty) and writes the passphrase on stdin;

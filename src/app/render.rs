@@ -20,8 +20,9 @@ struct Job {
 }
 
 impl AppState {
-    pub fn render(&mut self, qh: &QueueHandle<Self>) {
-        // Pull fresh service state once per frame; only redraw what changed.
+    /// Take the services' state into the model and repaint if it differs. The
+    /// only way in: a copy made elsewhere would leave nothing to repaint for.
+    pub(super) fn sync_services(&mut self) {
         // The unchanged check locks and compares without cloning (this runs on
         // every loop tick while an animation drains).
         if !self.services.matches(
@@ -61,6 +62,10 @@ impl AppState {
             }
             self.dirty_all();
         }
+    }
+
+    pub fn render(&mut self, qh: &QueueHandle<Self>) {
+        self.sync_services();
         self.sync_comp();
         self.sync_ws_pills();
         self.apply_zones();
