@@ -434,7 +434,7 @@ fn row_node(app: &AppState, r: &Row, bw: u32, focus: &mut dyn FnMut(usize) -> Ve
                     width: bw,
                     height: 52,
                     edge: SLIDER_EDGE,
-                    glyph: g,
+                    glyph: g.into(),
                     label,
                     percent: 0,
                     text: Some(&text),

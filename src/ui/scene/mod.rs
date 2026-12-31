@@ -5,7 +5,7 @@ pub mod node;
 pub mod style;
 
 pub use node::{
-    Column, Ctx, Frame, ImageNode, Item, Node, Place, RectNode, Row, ShapeNode, Stack, TextNode,
+    Column, Ctx, Frame, ImageNode, Item, MarkNode, Node, Place, RectNode, Row, ShapeNode, Stack, TextNode,
 };
 pub use style::{Align, Corners, HAlign, Style, VAlign};
 
@@ -93,6 +93,9 @@ fn item_extent(item: &Item) -> Rect {
         | Item::Image { rect, .. }
         | Item::Icon { rect, .. }
         | Item::Backdrop { rect, .. } => *rect,
+        Item::Mark { rect, size, dx, .. } => {
+            crate::ui::icons::bounds(*rect, *size, *dx)
+        }
         Item::Shadow {
             rect,
             skew,
@@ -185,7 +188,7 @@ impl<'a> CpuRenderer<'a> {
         while !rest.is_empty() {
             let run = rest
                 .iter()
-                .position(|i| matches!(i, Item::Text { .. }))
+                .position(|i| matches!(i, Item::Text { .. } | Item::Mark { .. }))
                 .unwrap_or(rest.len());
             if run == 0 {
                 self.render(&rest[..1], buf);
@@ -240,6 +243,14 @@ impl<'a> CpuRenderer<'a> {
                         *ink_center,
                     )
                 }
+                Item::Mark {
+                    rect,
+                    mark,
+                    size,
+                    color,
+                    dx,
+                    ..
+                } => crate::ui::icons::draw(self.fonts, buf, *mark, *rect, *dx, *size, *color),
                 other => draw(other, buf),
             }
         }
@@ -439,7 +450,9 @@ fn draw(item: &Item, buf: &mut Buf) {
         Item::Shape { points, color, .. } => {
             crate::ui::render::path::fill_polygon(buf, points, *color)
         }
-        Item::Text { .. } => unreachable!("text is drawn by the renderer itself"),
+        Item::Text { .. } | Item::Mark { .. } => {
+            unreachable!("text and marks are drawn by the renderer itself")
+        }
         Item::Icon {
             rect, icon, color, ..
         } => crate::ui::render::path::fill_icon(
@@ -538,6 +551,7 @@ pub fn map_colors(items: &mut [Item], f: impl Fn(Rgba) -> Rgba) {
             Item::Text { color, .. }
             | Item::Shape { color, .. }
             | Item::Icon { color, .. }
+            | Item::Mark { color, .. }
             | Item::Line { color, .. }
             | Item::Shadow { color, .. } => *color = f(*color),
             Item::Rect { style, .. } => {
@@ -564,6 +578,7 @@ pub fn translate_items(items: &mut [Item], dx: u32, dy: u32) {
             Item::Rect { rect, .. }
             | Item::Text { rect, .. }
             | Item::Icon { rect, .. }
+            | Item::Mark { rect, .. }
             | Item::Backdrop { rect, .. }
             | Item::Shadow { rect, .. } => r(rect),
             Item::Image { rect, clip, .. } => {
@@ -625,6 +640,11 @@ pub fn scale_items(items: &mut [Item], s: f32) {
                 *dx = (*dx as f32 * s).round() as i32;
             }
             Item::Icon { rect, .. } | Item::Backdrop { rect, .. } => r(rect),
+            Item::Mark { rect, size, dx, .. } => {
+                r(rect);
+                *size *= s;
+                *dx = (*dx as f32 * s).round() as i32;
+            }
             Item::Shadow {
                 rect,
                 skew,
@@ -743,6 +763,10 @@ pub fn scale_items_about(items: &mut [Item], s: f32, ox: f32, oy: f32) {
                     (x1 - x).round() as u32,
                     (y1 - y).round() as u32,
                 );
+            }
+            Item::Mark { rect, size, .. } => {
+                *rect = scale_rect_about(*rect, s, ox, oy);
+                *size *= s;
             }
             Item::Image {
                 rect,

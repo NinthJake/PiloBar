@@ -5,6 +5,7 @@
 //! the scan/disconnect actions and the connect state. Material 3: list items
 //! with a trailing connect action, and a filled text field for the passphrase.
 
+use crate::ui::icons::{self};
 use crate::app::AppState;
 use crate::config::{self, glyph};
 use crate::model::{NetState, Target};
@@ -187,15 +188,13 @@ pub fn build(app: &AppState, inner: u32) -> Node {
         } else {
             String::new()
         };
-        let leading: Node = TextNode::new(glyph::WIFI)
-            .size(config::FONT_SIZE)
-            .family(Family::Mono)
-            .color(if net.connected {
-                tk.success
-            } else {
-                tk.on_surface_variant
-            })
-            .into();
+        let ink = if net.connected {
+            tk.success
+        } else {
+            tk.on_surface_variant
+        };
+        let mark = icons::network_mark(net.signal);
+        let leading = icons::inline(&app.fonts, mark, config::FONT_SIZE, ink);
         let trail: Node = if net.connected {
             TextNode::new(glyph::CHECK)
                 .size(config::FONT_CAPTION)

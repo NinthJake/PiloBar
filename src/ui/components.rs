@@ -10,6 +10,7 @@
 //! full-width row — [`slider`], [`list_item`] and [`divider`] — take their
 //! layout width in pixels; the card's inner width is what the panels pass.
 
+use crate::ui::icons::Symbol;
 use crate::app::AppState;
 use crate::config::{self, Rgba};
 use crate::model::Target;
@@ -72,6 +73,22 @@ pub fn icon_button(app: &AppState, glyph: &str, target: Target, selected: bool) 
         base,
         40,
     )
+}
+
+/// [`icon_button`] showing a [`Symbol`], centred in the button.
+pub fn icon_button_symbol(
+    app: &AppState,
+    symbol: Symbol,
+    target: Target,
+    selected: bool,
+) -> Node {
+    let base = theme::t().on_surface_variant;
+    let feedback = app.panel_feedback(&target);
+    icon_button_content(feedback, target, selected, base, 40, |ink| {
+        vec![Frame::new(symbol.node(config::ICON_SIZE, ink))
+            .size(40, 40)
+            .into()]
+    })
 }
 
 /// The same button at another square size (the 32 px bar, a 24 px toast).
@@ -311,7 +328,7 @@ pub fn slider_feedback(
 pub struct SplitRow<'a> {
     pub width: u32,
     pub height: u32,
-    pub glyph: &'a str,
+    pub glyph: Symbol<'a>,
     pub title: &'a str,
     pub supporting: &'a str,
     /// The radio is on: the circle takes the primary fill.
@@ -412,13 +429,7 @@ pub fn split_row(fonts: &crate::ui::render::font::FontSet, r: SplitRow) -> Node 
     };
     stack = stack.child(
         Place::new(
-            Frame::new(
-                TextNode::new(r.glyph)
-                    .size(config::FONT_SIZE)
-                    .family(Family::Mono)
-                    .color(circle_ink)
-                    .center_ink(),
-            )
+            Frame::new(r.glyph.node(config::FONT_SIZE, circle_ink))
             .size(SPLIT_CIRCLE, SPLIT_CIRCLE)
             .radius(theme::SHAPE_FULL)
             .bg(circle_bg),
@@ -603,7 +614,7 @@ pub struct SliderPill<'a> {
     pub height: u32,
     /// The icon's centre from the left edge, and the `>`'s from the right.
     pub edge: u32,
-    pub glyph: &'a str,
+    pub glyph: Symbol<'a>,
     pub label: &'a str,
     /// The real value shown at the right (may exceed 100 for volume).
     pub percent: u32,
@@ -702,14 +713,7 @@ pub fn slider_pill(fonts: &crate::ui::render::font::FontSet, p: SliderPill) -> N
     stack = stack.child(Place::new(RectNode::new().size(w, h).tag(p.track)).at(0, 0));
     stack = stack.child(
         Place::new(
-            Frame::new(
-                TextNode::new(p.glyph)
-                    .size(config::FONT_SIZE)
-                    .family(Family::Mono)
-                    .color(icon_ink)
-                    .width(20)
-                    .center_ink(),
-            )
+            Frame::new(p.glyph.node(config::FONT_SIZE, icon_ink))
             .size(20, h),
         )
         .at(p.edge as i32 - 10, 0),
@@ -1109,7 +1113,7 @@ mod tests {
             SplitRow {
                 width,
                 height: 48,
-                glyph: crate::config::glyph::WIFI,
+                glyph: crate::config::glyph::LOCK.into(),
                 title: "Wi-Fi",
                 supporting: "Not connected",
                 on: true,
@@ -1159,7 +1163,7 @@ mod tests {
             SplitRow {
                 width: 184,
                 height: 48,
-                glyph: crate::config::glyph::WIFI,
+                glyph: crate::config::glyph::LOCK.into(),
                 title: "VPN",
                 supporting: "Not connected",
                 on: false,
@@ -1192,8 +1196,8 @@ mod tests {
         let node = slider_inset_parts(
             false,
             348,
-            crate::config::glyph::VOLUME,
-            crate::config::glyph::VOLUME_MUTE,
+            crate::config::glyph::KEY,
+            crate::config::glyph::LOCK,
             false,
             0.0,
             Target::VolSlider,
@@ -1225,7 +1229,7 @@ mod tests {
                 width: 372,
                 height: 52,
                 edge: 18,
-                glyph: crate::config::glyph::VOLUME,
+                glyph: crate::config::glyph::KEY.into(),
                 label: "Volume",
                 percent: 100,
                 text: None,
@@ -1370,7 +1374,7 @@ mod tests {
                         width,
                         height,
                         edge: 18,
-                        glyph: crate::config::glyph::VOLUME,
+                        glyph: crate::config::glyph::KEY.into(),
                         label: "Volume",
                         percent: 0,
                         text: None,

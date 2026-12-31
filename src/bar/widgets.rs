@@ -1,7 +1,8 @@
 //! The bar's widgets, built as scene nodes.
 
 use crate::app::AppState;
-use crate::config::{self, glyph, Widget, BAR_H};
+use crate::ui::icons::Symbol;
+use crate::config::{self, Widget, BAR_H};
 use crate::model::{weekday_string, Panel, Target};
 use crate::ui::anim::Tween;
 use crate::ui::components;
@@ -17,18 +18,15 @@ const BAR_DISC: u32 = 28;
 /// the icons are far wider than the advance of the monospace font.
 fn status_icon(
     feedback: theme::Feedback,
-    glyph: &str,
+    symbol: impl Into<Symbol<'static>>,
     target: Target,
     selected: bool,
     base: config::Rgba,
 ) -> Node {
+    let symbol = symbol.into();
     components::disc_button(feedback, target, selected, base, BAR_H, BAR_DISC, |ink| {
-        let glyph = TextNode::new(glyph)
-            .size(config::ICON_SIZE)
-            .family(Family::Mono)
-            .color(ink)
-            .center_ink();
-        vec![Frame::new(glyph).size(BAR_H, BAR_H).into()]
+        let icon = symbol.node(config::ICON_SIZE, ink);
+        vec![Frame::new(icon).size(BAR_H, BAR_H).into()]
     })
 }
 
@@ -425,11 +423,6 @@ fn clock(app: &AppState, idx: usize) -> Node {
 
 fn network(app: &AppState, idx: usize) -> Node {
     let t = theme::t();
-    let g = if app.model.net.wired {
-        glyph::ETHERNET
-    } else {
-        glyph::WIFI
-    };
     let base = if app.model.net.connected {
         t.on_surface
     } else {
@@ -438,7 +431,7 @@ fn network(app: &AppState, idx: usize) -> Node {
     let selected = app.model.panel == Some(Panel::Dashboard) && !app.settings_side_open();
     let mut node = status_icon(
         app.bar_feedback(idx, &Target::Network),
-        g,
+        app.marks.network(),
         Target::Network,
         selected,
         base,
@@ -464,14 +457,9 @@ fn network(app: &AppState, idx: usize) -> Node {
 }
 
 fn sound(app: &AppState, idx: usize) -> Node {
-    let g = if app.model.audio.muted || app.model.audio.volume <= 0.001 {
-        glyph::VOLUME_MUTE_CROSS
-    } else {
-        glyph::VOLUME
-    };
     status_icon(
         app.bar_feedback(idx, &Target::Sound),
-        g,
+        app.marks.sound(),
         Target::Sound,
         app.model.panel == Some(Panel::Dashboard) && !app.settings_side_open(),
         theme::t().on_surface,
@@ -507,7 +495,7 @@ pub fn section(app: &AppState, out_idx: usize, list: &[Widget]) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::glyph;
+    use crate::ui::icons::{Level, Mark, Wifi};
     use crate::ui::render::fb::{Buf, Rect};
     use crate::ui::render::font::{FontSet, Painter};
     use crate::ui::scene::{CpuRenderer, Item};
@@ -612,7 +600,7 @@ mod tests {
                 _ => None,
             })
             .expect("a selected button has a disc");
-        items.retain(|i| matches!(i, Item::Text { .. }));
+        items.retain(|i| matches!(i, Item::Mark { .. }));
         let side = (BAR_H as f32 * scale).round() as u32;
         let mut px = vec![0u32; (side * side) as usize];
         CpuRenderer::new(fonts).render(
@@ -635,13 +623,12 @@ mod tests {
     #[test]
     fn a_bar_icons_ink_is_centred_on_its_disc() {
         let fonts = FontSet::new(painter(), painter());
-        for g in [
-            glyph::WIFI,
-            glyph::ETHERNET,
-            glyph::VOLUME,
-            glyph::VOLUME_MUTE_CROSS,
+        for mark in [
+            Mark::wifi(Wifi::Full),
+            Mark::ethernet(true),
+            Mark::sound(Level::High),
         ] {
-            let node = status_icon(Default::default(), g, Target::Sound, true, [255; 4]);
+            let node = status_icon(Default::default(), mark, Target::Sound, true, [255; 4]);
             for scale in [1.0, 1.5, 2.0] {
                 let (ink, disc) = ink_and_disc(&fonts, &node, scale);
                 let off = |a: i32, b: i32, at: u32, len: u32| {
@@ -653,8 +640,7 @@ mod tests {
                 );
                 assert!(
                     dx.abs() <= 0.5 && dy.abs() <= 0.5,
-                    "U+{:04X} at {scale}: ({dx}, {dy}) off, ink {ink:?}",
-                    g.chars().next().unwrap() as u32
+                    "{mark:?} at {scale}: ({dx}, {dy}) off, ink {ink:?}"
                 );
             }
         }
@@ -665,7 +651,7 @@ mod tests {
         let fonts = FontSet::new(painter(), painter());
         let node = status_icon(
             Default::default(),
-            glyph::WIFI,
+            Mark::wifi(Wifi::Full),
             Target::Network,
             true,
             [255; 4],

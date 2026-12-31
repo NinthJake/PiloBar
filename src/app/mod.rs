@@ -150,6 +150,8 @@ pub struct AppState {
     pub settings_win: Option<crate::settings_window::SettingsWindow>,
 
     pub fonts: FontSet,
+    /// The live status icons: their drop-back state and morphs.
+    pub marks: crate::ui::icons::Live,
     pub outs: Vec<Out>,
     /// `setup_surfaces` has run: outputs that appear later build their own
     /// layers as soon as their `Done` arrives.
@@ -263,6 +265,7 @@ impl AppState {
             qh: None,
             settings_win: None,
             fonts,
+            marks: Default::default(),
             outs: Vec::new(),
             surfaces_up: false,
             model,
@@ -1316,6 +1319,7 @@ impl AppState {
 
     pub fn any_active(&self) -> bool {
         self.slide.is_active()
+            || self.marks.morphing()
             || self.feedback_active()
             || self.flare.is_active()
             || self.panel_t.is_active()
@@ -1366,6 +1370,11 @@ impl AppState {
             soon = self.hide_at;
         }
         if let Some(at) = self.identify_until {
+            soon = Some(soon.map_or(at, |s| s.min(at)));
+        }
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        if let Some(ms) = self.marks.next_step_in(elapsed, config::motion_on()) {
+            let at = now + std::time::Duration::from_millis(ms);
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
         if let Some(since) = self.model.dashboard.wifi_since {
@@ -1433,6 +1442,61 @@ impl AppState {
         }
     }
 
+    /// The live values the status icons are drawn from.
+    fn icon_inputs(&self) -> crate::ui::icons::Inputs {
+        use crate::model::{BtTaskKind, NetBackend, TaskPhase};
+        let (net, bt, audio) = (&self.model.net, &self.model.bt, &self.model.audio);
+        let percent = |v: f32| (v.max(0.0) * 100.0).round() as u32;
+        let brightness = &self.model.brightness;
+        crate::ui::icons::Inputs {
+            net: crate::ui::icons::NetInput {
+                known: net.backend != NetBackend::Unknown,
+                powered: net.powered,
+                wired: net.wired,
+                connected: net.connected,
+                joining: net.conn.phase == TaskPhase::Running
+                    && !(net.connected && net.ssid == net.conn.target),
+                signal: net.signal,
+            },
+            volume: percent(audio.volume),
+            muted: audio.muted,
+            mic_volume: percent(audio.mic_volume),
+            mic_muted: audio.mic_muted,
+            brightness: (brightness.ready && brightness.available).then_some(brightness.percent),
+            bt_powered: bt.available && bt.powered,
+            bt_joining: bt.conn.phase == TaskPhase::Running
+                && matches!(bt.task_kind, BtTaskKind::Connect | BtTaskKind::Pair),
+            bt_connected: bt.devices.iter().any(|d| d.connected),
+            dnd: crate::settings::dnd(),
+        }
+    }
+
+    /// Hand the icons what the model says now; a changed stage starts its
+    /// morph on the next step.
+    pub fn sync_icons(&mut self) {
+        let inputs = self.icon_inputs();
+        let now = self.start.elapsed().as_millis() as u64;
+        self.marks.sync(inputs, now, config::motion_on());
+    }
+
+    /// Move the icons' morphs, and mark what shows them.
+    fn step_icons(&mut self, dt: f32, scale: f32) {
+        let now = self.start.elapsed().as_millis() as u64;
+        let moved = self.marks.step(dt / scale.max(0.01), now, scale > 0.0);
+        if !moved.any {
+            return;
+        }
+        if moved.bar {
+            for out in &mut self.outs {
+                out.bar.change = Change::Full;
+            }
+        }
+        if let Some(out) = self.outs.get_mut(self.model.panel_out) {
+            out.overlay.change = Change::Full;
+            out.dashboard.change = Change::Full;
+        }
+    }
+
     /// Advance animations. `dt` is 0 on the first frame after an idle wake.
     pub fn step(&mut self, dt: f32) {
         // The overview captures while it is the panel, close fade included,
@@ -1459,6 +1523,7 @@ impl AppState {
         // the compositor to draw and answer the copy.
         let scale = config::motion_scale();
         self.step_feedback(dt, scale);
+        self.step_icons(dt, scale);
         let bar_moving = self.slide.is_active() || self.flare.is_active();
         let panel_moving = self.panel_t.is_active();
         self.slide.step(dt);

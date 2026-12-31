@@ -460,6 +460,17 @@ impl FontSet {
     pub fn ink_box(&self, f: Family, ch: char, size: f32) -> Option<(f32, f32, f32, f32)> {
         self.pick(f).ink_box(ch, size)
     }
+    /// The coverage bitmap of `ch`'s drawn glyph: width, height and one byte
+    /// per pixel, the box [`ink_box`](Self::ink_box) measures.
+    pub fn glyph_coverage(&self, f: Family, ch: char, size: f32) -> Option<(u32, u32, Vec<u8>)> {
+        let g = self.pick(f).glyph(ch, size);
+        let (x0, y0, x1, y1) = g.ink?;
+        let (w, h) = (x1 - x0, y1 - y0);
+        let cov = (y0..y1)
+            .flat_map(|y| g.cov[(y * g.w + x0) as usize..(y * g.w + x1) as usize].to_vec())
+            .collect();
+        Some((w, h, cov))
+    }
     /// `s` shortened with a trailing "…" so it fits `max_w` px (QML
     /// `elide: Text.ElideRight`). Returned unchanged if it already fits.
     pub fn elide(&self, f: Family, s: &str, size: f32, max_w: u32) -> String {

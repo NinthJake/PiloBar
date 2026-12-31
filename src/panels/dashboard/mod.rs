@@ -22,6 +22,7 @@
 pub mod bt;
 pub mod wifi;
 
+use crate::ui::icons::{self, Mark, Symbol};
 use crate::app::surface::Hit;
 use crate::app::AppState;
 use crate::config::{self, glyph, Edge};
@@ -214,7 +215,10 @@ pub fn shift_x(items: &mut Vec<Item>, dx: i32) {
     let mut keep = Vec::with_capacity(items.len());
     for mut it in items.drain(..) {
         let (x, w) = match &it {
-            Item::Rect { rect, .. } | Item::Text { rect, .. } | Item::Icon { rect, .. } => {
+            Item::Rect { rect, .. }
+            | Item::Text { rect, .. }
+            | Item::Icon { rect, .. }
+            | Item::Mark { rect, .. } => {
                 (rect.x as i32 + dx, rect.w as i32)
             }
             Item::Image { rect, .. } => (rect.x as i32 + dx, rect.w as i32),
@@ -253,6 +257,12 @@ pub fn shift_x(items: &mut Vec<Item>, dx: i32) {
                         rect.x = 0;
                         rect.w = visible;
                     }
+                    Item::Mark { rect, dx: off, .. } => {
+                        // Only the centre matters: carry it in `dx`.
+                        *off = x + w / 2;
+                        rect.x = 0;
+                        rect.w = 0;
+                    }
                     Item::Image { rect, clip, .. } => {
                         rect.x = 0;
                         rect.w = visible;
@@ -266,7 +276,10 @@ pub fn shift_x(items: &mut Vec<Item>, dx: i32) {
                 continue;
             }
             match &mut it {
-                Item::Rect { rect, .. } | Item::Text { rect, .. } | Item::Icon { rect, .. } => {
+                Item::Rect { rect, .. }
+                | Item::Text { rect, .. }
+                | Item::Icon { rect, .. }
+                | Item::Mark { rect, .. } => {
                     rect.x = x as u32;
                 }
                 Item::Image { rect, .. } => rect.x = x as u32,
@@ -767,7 +780,7 @@ fn split_grid(app: &AppState, inner: u32) -> Node {
     let wifi = row(c0, SplitRow {
         width: 0,
         height: ROW_H,
-        glyph: glyph::WIFI,
+        glyph: app.marks.network().into(),
         title: "Wi-Fi",
         supporting: &wifi_summary(n),
         on: n.powered,
@@ -780,7 +793,7 @@ fn split_grid(app: &AppState, inner: u32) -> Node {
     let bluetooth = row(c1, SplitRow {
         width: 0,
         height: ROW_H,
-        glyph: glyph::BLUETOOTH,
+        glyph: app.marks.bluetooth().into(),
         title: "Bluetooth",
         supporting: &bt_summary(bt),
         on: bt.available && bt.powered,
@@ -794,7 +807,7 @@ fn split_grid(app: &AppState, inner: u32) -> Node {
     let vpn = row(c2, SplitRow {
         width: 0,
         height: ROW_H,
-        glyph: glyph::KEY,
+        glyph: glyph::KEY.into(),
         title: "VPN",
         supporting: "Not connected",
         on: false,
@@ -807,7 +820,7 @@ fn split_grid(app: &AppState, inner: u32) -> Node {
     let energy = row(c3, SplitRow {
         width: 0,
         height: ROW_H,
-        glyph: glyph::BOLT,
+        glyph: glyph::BOLT.into(),
         title: "Energy",
         supporting: &energy_summary(&quick::power_state()),
         on: quick::power_state().available(),
@@ -902,14 +915,15 @@ fn quick_tiles(app: &AppState, inner: u32) -> Node {
     )
 }
 
-fn quick_glyph(kind: QuickKind) -> &'static str {
+/// A tile's icon; the eased on/off value `t` strikes the bell through.
+fn quick_symbol(kind: QuickKind, t: f32) -> Symbol<'static> {
     match kind {
-        QuickKind::Airplane => glyph::AIRPLANE,
-        QuickKind::Dnd => glyph::DND,
-        QuickKind::Dark => glyph::MOON,
-        QuickKind::Awake => glyph::AWAKE,
-        QuickKind::Night => glyph::NIGHT,
-        QuickKind::Shot => glyph::CAMERA,
+        QuickKind::Airplane => glyph::AIRPLANE.into(),
+        QuickKind::Dnd => Mark::bell_at(t).into(),
+        QuickKind::Dark => Mark::moon().into(),
+        QuickKind::Awake => glyph::AWAKE.into(),
+        QuickKind::Night => Mark::sun().into(),
+        QuickKind::Shot => glyph::CAMERA.into(),
     }
 }
 
@@ -974,13 +988,12 @@ fn quick_tile(
     } else {
         ring
     };
-    let face: Node = Frame::new(
-        TextNode::new(quick_glyph(kind))
-            .size(config::FONT_SIZE)
-            .family(Family::Mono)
-            .color(ink)
-            .center_ink(),
-    )
+    let on = if state == QuickState::Unavailable {
+        0.0
+    } else {
+        t
+    };
+    let face: Node = Frame::new(quick_symbol(kind, on).node(config::FONT_SIZE, ink))
     .size(TILE, TILE)
     .radius(theme::SHAPE_FULL)
     .bg(fill)
@@ -1175,23 +1188,32 @@ fn power_menu(app: &AppState, w: u32) -> Option<(Node, Node)> {
         }
         None => {
             let mut col = Column::new().gap(theme::SPACE_XS).align(Align::Stretch);
-            for (g, label, action) in [
-                (glyph::SHUTDOWN, "Shut down", PowerAction::Shutdown),
-                (glyph::REBOOT, "Reboot", PowerAction::Reboot),
-                (glyph::SUSPEND, "Suspend", PowerAction::Suspend),
+            for (symbol, label, action) in [
+                (
+                    Symbol::from(glyph::SHUTDOWN),
+                    "Shut down",
+                    PowerAction::Shutdown,
+                ),
+                (glyph::REBOOT.into(), "Reboot", PowerAction::Reboot),
+                (Mark::moon().into(), "Suspend", PowerAction::Suspend),
             ] {
                 let target = Target::Power(action);
+                let ink = tk.on_surface_variant;
+                let leading: Node = match symbol {
+                    Symbol::Mark(mark) => {
+                        icons::inline(&app.fonts, mark, config::FONT_SIZE, ink)
+                    }
+                    Symbol::Glyph(g) => TextNode::new(g)
+                        .size(config::FONT_SIZE)
+                        .family(Family::Mono)
+                        .color(ink)
+                        .into(),
+                };
                 col = col.child(dash_item(
                     app,
                     POWER_W.saturating_sub(2 * theme::SPACE_MD),
                     44,
-                    Some(
-                        TextNode::new(g)
-                            .size(config::FONT_SIZE)
-                            .family(Family::Mono)
-                            .color(tk.on_surface_variant)
-                            .into(),
-                    ),
+                    Some(leading),
                     label,
                     "",
                     None,
@@ -1325,26 +1347,23 @@ fn slider_card(app: &AppState, inner: u32) -> Node {
 fn slider_row(app: &AppState, width: u32, i: usize) -> Node {
     let value = slider_value(app, i);
     let percent = (value * 100.0).round().clamp(0.0, 999.0) as u32;
-    let (glyph, muted_glyph, label, icon_target, track, muted) = match i {
+    let (mark, label, icon_target, track, muted) = match i {
         0 => (
-            glyph::MONITOR,
-            glyph::MONITOR,
+            app.marks.monitor(),
             "Brightness",
             None,
             Target::DashBright,
             false,
         ),
         1 => (
-            glyph::VOLUME,
-            glyph::VOLUME_MUTE,
+            app.marks.sound(),
             "Volume",
             Some(Target::VolMute),
             Target::VolSlider,
             app.model.audio.muted,
         ),
         _ => (
-            glyph::MIC,
-            glyph::VOLUME_MUTE,
+            app.marks.mic(),
             "Microphone",
             Some(Target::MicMute),
             Target::MicSlider,
@@ -1367,7 +1386,7 @@ fn slider_row(app: &AppState, width: u32, i: usize) -> Node {
             width,
             height: SLIDER_H,
             edge: SLIDER_EDGE,
-            glyph: if muted { muted_glyph } else { glyph },
+            glyph: mark.into(),
             label,
             percent,
             text: unread.then_some("…"),
@@ -1407,7 +1426,7 @@ fn dash_item(
 fn plain_head(
     app: &AppState,
     inner: u32,
-    icon: &str,
+    icon: Symbol,
     icon_color: config::Rgba,
     title: &str,
     supporting: &str,
@@ -1434,14 +1453,8 @@ fn plain_head(
             .color(tk.on_surface_variant),
         );
     }
-    let mut row = Row::new().gap(12).child(
-        TextNode::new(icon)
-            .size(config::FONT_SIZE)
-            .family(Family::Mono)
-            .color(icon_color)
-            .width(24)
-            .halign(scene::HAlign::Center),
-    );
+    let icon = Frame::new(icon.node(config::FONT_SIZE, icon_color)).size(24, 0);
+    let mut row = Row::new().gap(12).child(icon);
     row = row.child(text).spacer();
     if let Some(n) = trailing {
         row = row.child(n);
@@ -1496,7 +1509,7 @@ fn notifications_group(app: &AppState, inner: u32, rows: usize) -> Node {
     let head = plain_head(
         app,
         inner,
-        glyph::NOTIFICATIONS,
+        app.marks.bell().into(),
         tk.on_surface_variant,
         "Notifications",
         supporting,
@@ -1861,6 +1874,8 @@ mod tests {
     use crate::model::PageStack as DashStack;
     use crate::ui::render::font::{FontSet, Painter};
 
+    use crate::ui::icons::{Bt, Wifi};
+
     fn fonts() -> FontSet {
         let first = |list: &[&str]| {
             list.iter()
@@ -1953,9 +1968,7 @@ mod tests {
                 let ink = items
                     .iter()
                     .find_map(|i| match i {
-                        Item::Text { text, color, .. } if text == quick_glyph(kind) => {
-                            Some(*color)
-                        }
+                        Item::Text { color, .. } | Item::Mark { color, .. } => Some(*color),
                         _ => None,
                     })
                     .unwrap_or_else(|| panic!("{kind:?} glyph"));
@@ -2013,12 +2026,16 @@ mod tests {
         items: &[Item],
         w: u32,
         h: u32,
-        glyph_text: &str,
+        symbol: Symbol,
     ) -> (f32, f32) {
         let item = items
             .iter()
-            .find(|i| matches!(i, Item::Text { text, .. } if text == glyph_text))
-            .unwrap_or_else(|| panic!("no glyph {glyph_text:?}"))
+            .find(|i| match (i, symbol) {
+                (Item::Text { text, .. }, Symbol::Glyph(g)) => text == g,
+                (Item::Mark { mark, .. }, Symbol::Mark(m)) => *mark == m,
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("no icon {symbol:?}"))
             .clone();
         let mut fb = crate::ui::render::fb::Framebuf::new(w, h);
         fb.view().fill(0);
@@ -2037,7 +2054,7 @@ mod tests {
                 }
             }
         }
-        assert!(x1 > x0 && y1 > y0, "glyph {glyph_text:?} drew no ink");
+        assert!(x1 > x0 && y1 > y0, "{symbol:?} drew no ink");
         ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0)
     }
 
@@ -2048,9 +2065,9 @@ mod tests {
         w: u32,
         h: u32,
         circle: Rect,
-        glyph_text: &str,
+        symbol: impl Into<Symbol<'static>>,
     ) {
-        let ink = ink_bbox_centre(fonts, items, w, h, glyph_text);
+        let ink = ink_bbox_centre(fonts, items, w, h, symbol.into());
         let cx = circle.x as f32 + circle.w as f32 / 2.0;
         let cy = circle.y as f32 + circle.h as f32 / 2.0;
         assert!(
@@ -2086,17 +2103,17 @@ mod tests {
                     TILE_CELL,
                     TILE_CELL,
                     circle,
-                    quick_glyph(kind),
+                    quick_symbol(kind, t),
                 );
             }
         }
 
         // The four split-row circles (Wi-Fi, Bluetooth, VPN, Energy).
         for (glyph_text, title, enabled) in [
-            (glyph::WIFI, "Wi-Fi", true),
-            (glyph::BLUETOOTH, "Bluetooth", true),
-            (glyph::KEY, "VPN", false),
-            (glyph::BOLT, "Energy", true),
+            (Mark::wifi(Wifi::Full).into(), "Wi-Fi", true),
+            (Mark::bluetooth(Bt::On).into(), "Bluetooth", true),
+            (Symbol::from(glyph::KEY), "VPN", false),
+            (glyph::BOLT.into(), "Energy", true),
         ] {
             let node = components::split_row(
                 &fonts,
