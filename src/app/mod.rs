@@ -1377,12 +1377,6 @@ impl AppState {
             let at = now + std::time::Duration::from_millis(ms);
             soon = Some(soon.map_or(at, |s| s.min(at)));
         }
-        if let Some(since) = self.model.dashboard.wifi_since {
-            if self.model.panel == Some(Panel::Dashboard) {
-                let at = since + std::time::Duration::from_secs(12);
-                soon = Some(soon.map_or(at, |s| s.min(at)));
-            }
-        }
         // Only while the picker is up: `step` acts on it nowhere else.
         if let Some(at) = self.gallery.deadline() {
             if self.model.panel == Some(Panel::Wallpaper) {
@@ -1698,21 +1692,6 @@ impl AppState {
                 // The bar is on its own again: resume auto-hide on the normal
                 // delay instead of waiting for the pointer to visit it.
                 self.schedule_hide();
-            }
-        }
-
-        // A connect that never resolves must not leave the row spinning: the
-        // worker's iwctl/nmlci call has no timeout of its own.
-        if self.model.panel == Some(Panel::Dashboard) {
-            if let Some(since) = self.model.dashboard.wifi_since {
-                let running = self.model.net.conn.phase == crate::model::TaskPhase::Running;
-                if !running || self.model.net.connected {
-                    self.model.dashboard.wifi_since = None;
-                } else if since.elapsed() >= std::time::Duration::from_secs(12) {
-                    services::net_connect_timeout(&self.services);
-                    self.model.dashboard.wifi_since = None;
-                    self.dirty_all();
-                }
             }
         }
 
@@ -2122,7 +2101,6 @@ impl AppState {
             self.model.dashboard.bt_near_scroll = 0;
             self.model.dashboard.wifi_edit = None;
             self.model.dashboard.wifi_pass.clear();
-            self.model.dashboard.wifi_since = None;
             // It opens on its root page, with nothing left open from before.
             self.dash_reset();
             // The quick controls' snapshot is read at startup only: read it
@@ -2176,7 +2154,6 @@ impl AppState {
             services::bt_scan_stop(&self.services);
             self.model.dashboard.wifi_edit = None;
             self.model.dashboard.wifi_pass.clear();
-            self.model.dashboard.wifi_since = None;
             self.model.dashboard.power_menu = false;
             self.model.dashboard.name_edit = None;
         }

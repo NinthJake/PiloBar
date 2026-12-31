@@ -479,8 +479,6 @@ pub struct DashboardState {
     pub wifi_scroll: usize,
     pub bt_pair_scroll: usize,
     pub bt_near_scroll: usize,
-    /// Start of the connect attempt, for the "not stuck on connecting" timer.
-    pub wifi_since: Option<Instant>,
 }
 
 /// A decoded icon (premultiplied ARGB, square-ish `w`×`h`).

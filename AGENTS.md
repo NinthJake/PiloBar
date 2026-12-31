@@ -628,9 +628,12 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   no `--passphrase` argument exists to show in `/proc/<pid>/cmdline`. `script`
   echoes the typed passphrase, so the captured output has it replaced with
   `***` before it can become the row's error. The command runs off the frame
-  thread, and a task that never resolves is failed by the UI's 12 s timer
-  (`net_connect_timeout`); a slow link that comes up afterwards retires the
-  Failed row in `read_net`. The passphrase field is keyed by SSID, not list
+  thread, and a task that never resolves is failed after 12 s by the services
+  worker (`expire_connect`), sidebar open or not; a returned command makes the
+  worker read the network at once (`connect_ended`), and a slow link that
+  comes up after the timeout retires the Failed row. A read is merged with the
+  task as it is when the read is done (`merge_net`), never the copy from
+  before it. The passphrase field is keyed by SSID, not list
   index, because the 2 s scan poll reorders the list. nmcli uses `--ask` with
   the password on stdin for the same reason. **NetworkManager is preferred
   over iwd whenever it is running**: with `wifi.backend=iwd`, `iwctl station
