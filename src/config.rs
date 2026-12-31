@@ -576,8 +576,6 @@ pub const MONO_FONTS: &[&str] = &[
 // ---------------------------------------------------------------- glyphs --
 
 pub mod glyph {
-    pub const ETHERNET: &str = "\u{f1e6}";
-    pub const BLUETOOTH: &str = "\u{f293}";
     pub const SETTINGS: &str = "\u{f013}";
     pub const SEARCH: &str = "\u{f002}";
     pub const CLOSE: &str = "\u{f00d}";

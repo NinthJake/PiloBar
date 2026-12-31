@@ -152,8 +152,16 @@ impl Mark {
     }
 
     pub fn ethernet(connected: bool) -> Self {
-        let bang = if connected { 0.0 } else { 1.0 };
-        Self::new(Kind::Ethernet, Pose { bang, ..PLAIN })
+        let pose = if connected {
+            PLAIN
+        } else {
+            Pose {
+                body: FADED,
+                bang: 1.0,
+                ..PLAIN
+            }
+        };
+        Self::new(Kind::Ethernet, pose)
     }
 
     pub fn sound(stage: Level) -> Self {
@@ -197,7 +205,11 @@ impl Mark {
 
     pub fn bluetooth(stage: Bt) -> Self {
         let pose = match stage {
-            Bt::Off => Pose { slash: 1.0, ..PLAIN },
+            Bt::Off => Pose {
+                body: FADED,
+                slash: 1.0,
+                ..PLAIN
+            },
             Bt::On => PLAIN,
             Bt::Joining(step) => Pose {
                 dots: if step % 2 == 0 {
@@ -598,6 +610,8 @@ enum Shape {
     Fill([f32; 4], f32, f32),
     /// A filled polygon grown by a round stroke.
     Poly(&'static [P], f32),
+    /// An open line through the points, with round ends and joins.
+    Path(&'static [P], f32),
     Moon,
 }
 
@@ -682,6 +696,11 @@ impl Shape {
             Shape::Frame(rect, r, w) => rect_distance(p, rect, r).abs() - w / 2.0,
             Shape::Fill(rect, r, top) => rect_distance(p, rect, r).max(top - p.1),
             Shape::Poly(points, w) => poly_distance(p, points) - w / 2.0,
+            Shape::Path(points, w) => {
+                let segments = points.windows(2);
+                let d = segments.map(|s| line_distance(p, s[0], s[1]));
+                d.fold(f32::MAX, f32::min) - w / 2.0
+            }
             Shape::Moon => moon_distance(p) - 0.7,
         }
     }
@@ -695,6 +714,8 @@ enum Op {
     Cut(Shape, f32),
     /// The kept font glyph, its ink centred on the box.
     Glyph(&'static str),
+    /// Fade all that is drawn so far as one, so overlaps do not show.
+    Fade(f32),
 }
 
 const CONE: &[P] = &[
@@ -705,6 +726,18 @@ const CONE: &[P] = &[
     (3.4, 11.2),
     (1.6, 11.2),
 ];
+
+const RUNE: &[P] = &[
+    (5.0, 5.4),
+    (13.0, 12.6),
+    (9.0, 16.0),
+    (9.0, 2.0),
+    (13.0, 5.4),
+    (5.0, 12.6),
+];
+
+/// The wires from the network sign's upper box to its lower two.
+const BUS: &[P] = &[(4.2, 11.8), (4.2, 9.0), (13.8, 9.0), (13.8, 11.8)];
 
 /// How much wider than a stroke the gap cut around the slash and "!" is.
 const GAP: f32 = 4.4;
@@ -725,7 +758,7 @@ impl Kind {
 }
 
 fn ops(mark: Mark) -> Vec<Op> {
-    use Op::{Cut, Glyph, Paint};
+    use Op::{Cut, Fade, Glyph, Paint};
     let p = mark.pose;
     let lit = |i: usize| UNLIT + (1.0 - UNLIT) * p.lit[i];
     let mut ops = Vec::with_capacity(16);
@@ -782,11 +815,19 @@ fn ops(mark: Mark) -> Vec<Op> {
             }
         }
         Kind::Moon => ops.push(Paint(Shape::Moon, 1.0)),
-        Kind::Ethernet => ops.push(Glyph(glyph::ETHERNET)),
+        Kind::Ethernet => {
+            for [x, y] in [[5.7, 1.2], [0.9, 11.6], [10.5, 11.6]] {
+                ops.push(Paint(Shape::Rect([x, y, 6.6, 5.2], 1.2), 1.0));
+            }
+            ops.push(Paint(Shape::Line((9.0, 6.4), (9.0, 9.0), LINE), 1.0));
+            ops.push(Paint(Shape::Path(BUS, LINE), 1.0));
+            ops.push(Fade(p.body));
+        }
         Kind::Bell => ops.push(Glyph(glyph::NOTIFICATIONS)),
         Kind::Bluetooth => {
-            ops.push(Glyph(glyph::BLUETOOTH));
-            for (x, a) in [(0.6, p.dots[0]), (17.4, p.dots[1])] {
+            ops.push(Paint(Shape::Path(RUNE, LINE), 1.0));
+            ops.push(Fade(p.body));
+            for (x, a) in [(1.6, p.dots[0]), (16.4, p.dots[1])] {
                 ops.push(Paint(Shape::Disc((x, 9.0), 1.3), a));
             }
         }
@@ -794,7 +835,10 @@ fn ops(mark: Mark) -> Vec<Op> {
     if p.slash > 0.0 {
         let a = (2.5, 2.5);
         let end = 2.5 + 13.0 * p.slash.min(1.0);
-        ops.push(Cut(Shape::Line(a, (end, end), GAP), 1.0));
+        // A gap would cut away the rune's stroke, which the slash runs along.
+        if mark.kind != Kind::Bluetooth {
+            ops.push(Cut(Shape::Line(a, (end, end), GAP), 1.0));
+        }
         ops.push(Paint(Shape::Line(a, (end, end), LINE), 1.0));
     }
     if p.bang > 0.0 {
@@ -815,7 +859,7 @@ fn ops(mark: Mark) -> Vec<Op> {
 
 /// The pixels a mark at `size` centred on `rect` can touch.
 pub fn bounds(rect: Rect, size: f32) -> Rect {
-    // The box, and the Bluetooth dots just outside it.
+    // The box, with room for round ends at its edges.
     let half = size * BOX * 0.62;
     let cx = rect.x as f32 + rect.w as f32 / 2.0;
     let cy = rect.y as f32 + rect.h as f32 / 2.0;
@@ -842,6 +886,10 @@ fn coverage(fonts: &FontSet, mark: Mark, cx: f32, cy: f32, size: f32, area: Rect
         let (shape, alpha, cut) = match op {
             Op::Paint(s, a) => (s, a, false),
             Op::Cut(s, a) => (s, a, true),
+            Op::Fade(a) => {
+                plane.iter_mut().for_each(|p| *p *= a);
+                continue;
+            }
             Op::Glyph(g) => {
                 let Some(ch) = g.chars().next() else { continue };
                 let Some((gw, gh, cov)) = fonts.glyph_coverage(Family::Mono, ch, size) else {

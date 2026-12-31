@@ -54,8 +54,9 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
     the frame clock and marks what shows them, and only "connecting" schedules
     a wakeup (300 ms steps). Motion off switches in one frame. List rows use
     the constructors (`network_mark(signal)`) with no history.
-  - Ethernet and Bluetooth are still the font glyph with a "!" or dots added,
-    each in one arm of `ops()`.
+  - Ethernet is the network sign (three boxes); Bluetooth the bare rune with
+    side dots, and when off the slash lies over the faded rune with no gap,
+    only there. The bell is still the font glyph.
 - The launcher (`Panel::Launcher`): `bar::launcher_data` holds the pure
   parts (search, `Listing::build`, `grid_step`, `reselect`, pins) and
   `panels::launcher` only draws `model.launcher_view` (Home, Results,
