@@ -10,6 +10,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use crate::ui::icons::{Mark, Symbol};
 use crate::app::surface::Hit;
 use crate::app::AppState;
 use crate::config::{self, alpha, glyph};
@@ -791,7 +792,8 @@ fn clip_rows(items: &mut Vec<Item>, rows: &std::ops::Range<u32>) {
         | Item::Icon { rect, .. }
         | Item::Image { rect, .. }
         | Item::Backdrop { rect, .. }
-        | Item::Shadow { rect, .. } => rect.y >= rows.start && rect.bottom() <= rows.end,
+        | Item::Shadow { rect, .. }
+        | Item::Mark { rect, .. } => rect.y >= rows.start && rect.bottom() <= rows.end,
         Item::Shape { .. } | Item::Line { .. } => true,
     });
 }
@@ -1315,23 +1317,23 @@ fn footer(app: &AppState, inner: u32) -> Node {
             .child(yes)
             .into();
     }
-    let buttons = [
+    let buttons: [(Symbol, &str, Target); 4] = [
         (
-            glyph::SHUTDOWN,
+            glyph::SHUTDOWN.into(),
             "Shut down",
             Target::Power(PowerAction::Shutdown),
         ),
-        (glyph::REBOOT, "Reboot", Target::Power(PowerAction::Reboot)),
-        (glyph::SIGNOUT, "Sign out", Target::PowerLogout),
+        (glyph::REBOOT.into(), "Reboot", Target::Power(PowerAction::Reboot)),
+        (glyph::SIGNOUT.into(), "Sign out", Target::PowerLogout),
         (
-            glyph::SUSPEND,
+            Mark::moon().into(),
             "Suspend",
             Target::Power(PowerAction::Suspend),
         ),
     ];
     let mut row = Row::new().gap(theme::SPACE_XS);
     let mut named = None;
-    for (glyph_text, label, target) in buttons {
+    for (symbol, label, target) in buttons {
         let ink = if target == Target::Power(PowerAction::Shutdown) {
             t.error
         } else {
@@ -1340,7 +1342,7 @@ fn footer(app: &AppState, inner: u32) -> Node {
         if app.input.hover.as_ref() == Some(&target) {
             named = Some(label);
         }
-        row = row.child(power_button(app, glyph_text, target, ink));
+        row = row.child(power_button(app, symbol, target, ink));
     }
     let text = match named {
         Some(name) => name,
@@ -1361,7 +1363,7 @@ fn footer(app: &AppState, inner: u32) -> Node {
         .into()
 }
 
-fn power_button(app: &AppState, glyph_text: &str, target: Target, ink: config::Rgba) -> Node {
+fn power_button(app: &AppState, symbol: Symbol, target: Target, ink: config::Rgba) -> Node {
     let mut face = RectNode::new()
         .size(40, 40)
         .radius(theme::SHAPE_FULL)
@@ -1372,13 +1374,7 @@ fn power_button(app: &AppState, glyph_text: &str, target: Target, ink: config::R
     scene::Stack::new()
         .child(face)
         .child(
-            Frame::new(
-                TextNode::new(glyph_text)
-                    .size(theme::TYPE_TITLE_LARGE)
-                    .family(Family::Mono)
-                    .color(ink)
-                    .center_ink(),
-            )
+            Frame::new(symbol.node(theme::TYPE_TITLE_LARGE, ink))
             .size(40, 40),
         )
         .into()

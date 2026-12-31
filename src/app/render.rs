@@ -72,6 +72,7 @@ impl AppState {
         self.sync_ws_pills();
         self.apply_zones();
         self.sync_launcher();
+        self.sync_icons();
 
         let Some(shm) = self.shm.clone() else { return };
         let Some(comp) = self.comp.clone() else {

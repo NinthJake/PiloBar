@@ -6,8 +6,9 @@
 //! Material 3: list items, a text-button scan control and secondary text for
 //! the bounded scan.
 
+use crate::ui::icons::{self, Bt, Mark};
 use crate::app::AppState;
-use crate::config::{self, glyph};
+use crate::config;
 use crate::model::{BtDevice, BtTaskKind, Target, TaskPhase};
 use crate::ui::components::{self, Button};
 use crate::ui::render::font::Family;
@@ -59,15 +60,17 @@ fn device_row(app: &AppState, inner: u32, d: &BtDevice, target: Target) -> Node 
     } else {
         d.name.clone()
     };
-    let leading: Node = TextNode::new(glyph::BLUETOOTH)
-        .size(config::FONT_SIZE)
-        .family(Family::Mono)
-        .color(if d.connected {
-            tk.success
-        } else {
-            tk.on_surface_variant
-        })
-        .into();
+    let ink = if d.connected {
+        tk.success
+    } else {
+        tk.on_surface_variant
+    };
+    let mark = Mark::bluetooth(if d.connected {
+        Bt::Connected
+    } else {
+        Bt::On
+    });
+    let leading = icons::inline(&app.fonts, mark, config::FONT_SIZE, ink);
     let title = crate::panels::elide(
         Family::Sans,
         &name,

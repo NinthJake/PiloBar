@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::ui::icons::Mark;
 use crate::config::Rgba;
 use crate::model::{IconPx, Target};
 use crate::ui::render::fb::Rect;
@@ -54,6 +55,17 @@ pub enum Item {
         rect: Rect,
         icon: Icon,
         color: Rgba,
+        tag: Option<Target>,
+    },
+    /// One of Pilo's own status icons, drawn centred on `rect` in place of a
+    /// font icon of `size`.
+    Mark {
+        rect: Rect,
+        mark: Mark,
+        size: f32,
+        color: Rgba,
+        /// A signed shift, as `Text::dx`.
+        dx: i32,
         tag: Option<Target>,
     },
     Image {
@@ -114,6 +126,7 @@ pub enum Node {
     Shape(ShapeNode),
     Text(TextNode),
     Icon(IconNode),
+    Mark(MarkNode),
     Image(ImageNode),
     Row(Row),
     Column(Column),
@@ -143,6 +156,10 @@ impl Node {
                 Size::new(w, lh * lines.len().max(1) as u32)
             }
             Node::Icon(i) => Size::new(i.size, i.size),
+            Node::Mark(m) => {
+                let s = m.size.ceil() as u32;
+                Size::new(s, s)
+            }
             Node::Image(i) => Size::new(i.size, i.size),
             Node::Row(r) => {
                 let mut w = 0;
@@ -235,6 +252,16 @@ impl Node {
                 dx: 0,
                 ink_center: t.ink_center,
                 tag: t.tag.clone(),
+            }),
+            // The mark is centred on all of its area, so no rounding of its
+            // own box moves it.
+            Node::Mark(m) => out.push(Item::Mark {
+                rect: area,
+                mark: m.mark,
+                size: m.size,
+                color: m.color,
+                dx: 0,
+                tag: m.tag.clone(),
             }),
             Node::Icon(i) => {
                 let s = i.size.min(area.w).min(area.h);
@@ -545,6 +572,39 @@ impl TextNode {
     pub fn tag(mut self, t: Target) -> Self {
         self.tag = Some(t);
         self
+    }
+}
+
+#[derive(Clone)]
+pub struct MarkNode {
+    pub mark: Mark,
+    pub size: f32,
+    pub color: Rgba,
+    pub tag: Option<Target>,
+}
+
+impl MarkNode {
+    pub fn new(mark: Mark) -> Self {
+        Self {
+            mark,
+            size: crate::config::ICON_SIZE,
+            color: crate::config::scheme().fg,
+            tag: None,
+        }
+    }
+    pub fn size(mut self, s: f32) -> Self {
+        self.size = s;
+        self
+    }
+    pub fn color(mut self, c: Rgba) -> Self {
+        self.color = c;
+        self
+    }
+}
+
+impl From<MarkNode> for Node {
+    fn from(n: MarkNode) -> Node {
+        Node::Mark(n)
     }
 }
 

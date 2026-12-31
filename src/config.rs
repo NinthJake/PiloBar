@@ -576,15 +576,8 @@ pub const MONO_FONTS: &[&str] = &[
 // ---------------------------------------------------------------- glyphs --
 
 pub mod glyph {
-    pub const WIFI: &str = "\u{f1eb}";
     pub const ETHERNET: &str = "\u{f1e6}";
     pub const BLUETOOTH: &str = "\u{f293}";
-    pub const VOLUME: &str = "\u{f028}";
-    pub const VOLUME_MUTE: &str = "\u{f026}";
-    /// The bar's mute: the speaker with a cross, about as wide as [`VOLUME`],
-    /// so the speaker stays put when each is centred.
-    pub const VOLUME_MUTE_CROSS: &str = "\u{eee8}";
-    pub const MIC: &str = "\u{f130}";
     pub const SETTINGS: &str = "\u{f013}";
     pub const SEARCH: &str = "\u{f002}";
     pub const CLOSE: &str = "\u{f00d}";
@@ -593,8 +586,6 @@ pub mod glyph {
     pub const CHEVRON_UP: &str = "\u{f077}";
     pub const CHEVRON_DOWN: &str = "\u{f078}";
     pub const PLUS: &str = "\u{f067}";
-    pub const MINUS: &str = "\u{f068}";
-    pub const REFRESH: &str = "\u{f021}";
     pub const CALENDAR: &str = "\u{f073}";
     pub const LOCK: &str = "\u{f023}";
     /// The control center header's placeholder avatar, rename pencil and
@@ -602,25 +593,19 @@ pub mod glyph {
     pub const USER: &str = "\u{f007}";
     pub const PENCIL: &str = "\u{f040}";
     pub const KEY: &str = "\u{f084}";
-    pub const BLUETOOTH_OFF: &str = "\u{f00d}";
     pub const NOTIFICATIONS: &str = "\u{f0f3}";
     pub const SHUTDOWN: &str = "\u{f011}";
     pub const REBOOT: &str = "\u{f021}";
     pub const SIGNOUT: &str = "\u{f08b}";
-    pub const SUSPEND: &str = "\u{f186}";
     pub const THEME: &str = "\u{f1fc}";
     pub const BOLT: &str = "\u{f0e7}";
-    pub const APPS: &str = "\u{f009}";
     pub const CHECK: &str = "\u{f00c}";
     pub const MONITOR: &str = "\u{f108}";
     pub const LAYOUT: &str = "\u{f00a}";
     pub const PIN: &str = "\u{f08d}";
     pub const FILE: &str = "\u{f15b}";
-    /// The control center's quick tiles.
+    /// The control center's quick tiles that keep a font icon.
     pub const AIRPLANE: &str = "\u{f072}";
-    pub const DND: &str = "\u{f1f6}";
-    pub const MOON: &str = "\u{f186}";
     pub const AWAKE: &str = "\u{f0f4}";
-    pub const NIGHT: &str = "\u{f185}";
     pub const CAMERA: &str = "\u{f030}";
 }

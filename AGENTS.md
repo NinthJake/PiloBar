@@ -37,10 +37,25 @@ configuration, `src/bar/` the chrome/widgets, `src/panels/` the panels,
   and disc stay `icon_button_content`'s. Motion off: no travel.
 - Round bar buttons (`components::disc_button`) draw a 28 px disc
   (`BAR_DISC`) in the 32 px cell: a full-height one is cut flat by the bar's
-  edge. Their icon glyphs are centred by drawn ink (`center_ink`), because
-  Nerd Font icons are up to twice as wide as their advance. The bar's mute is
-  `glyph::VOLUME_MUTE_CROSS`, about as wide as the volume glyph, so the
-  speaker stays put; the panels keep `VOLUME_MUTE`.
+  edge. Icon glyphs there are centred by drawn ink (`center_ink`), because
+  Nerd Font icons are up to twice as wide as their advance.
+- The status icons that show a state (Wi-Fi, ethernet, sound, microphone,
+  monitor brightness, Bluetooth, bell, moon, sun) are drawn by
+  `src/ui/icons.rs`, not by a font glyph; no panel keeps its own shapes or
+  thresholds. A `Mark` is a `Kind` and a `Pose` (lit parts, level, slash, "!",
+  side dots), made by one constructor per icon from a stage; `Symbol` is a
+  glyph or a mark, so a button or row takes either, and `icons::inline` puts a
+  mark in a row's text as wide as a font icon. Unlit parts are at `UNLIT`
+  (28 %). Each mark is centred by its own `Kind::offset`, the same for every
+  stage, so nothing shifts sideways between stages.
+  - Live icons are `AppState::marks` (`icons::Live`): drop-back thresholds
+    and one morph tween per icon, shared by every bar and panel showing it.
+    `sync_icons` heads them before each render, `step_icons` advances them on
+    the frame clock and marks what shows them, and only "connecting" schedules
+    a wakeup (300 ms steps). Motion off switches in one frame. List rows use
+    the constructors (`network_mark(signal)`) with no history.
+  - Ethernet and Bluetooth are still the font glyph with a "!" or dots added,
+    each in one arm of `ops()`.
 - The launcher (`Panel::Launcher`): `bar::launcher_data` holds the pure
   parts (search, `Listing::build`, `grid_step`, `reselect`, pins) and
   `panels::launcher` only draws `model.launcher_view` (Home, Results,

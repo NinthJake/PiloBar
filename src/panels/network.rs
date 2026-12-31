@@ -1,6 +1,7 @@
 //! Network panel: backend status, Wi-Fi list, connect / radio / scan.
 //! The legacy popup next to the dashboard; the same M3 roles and list items.
 
+use crate::ui::icons::{self, Bt, Mark, Symbol};
 use crate::app::AppState;
 use crate::config::{self, glyph};
 use crate::model::Target;
@@ -39,16 +40,7 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     let status = Row::new()
         .gap(12)
         .child(
-            Frame::new(
-                TextNode::new(if n.wired {
-                    glyph::ETHERNET
-                } else {
-                    glyph::WIFI
-                })
-                .size(config::FONT_TITLE)
-                .family(Family::Mono)
-                .color(tk.on_surface),
-            )
+            Frame::new(Symbol::from(app.marks.network()).node(config::FONT_TITLE, tk.on_surface))
             .size(40, 40)
             .radius(theme::SHAPE_FULL)
             .bg(tk.surface_container_high),
@@ -171,19 +163,21 @@ pub fn build(app: &AppState, inner: u32) -> Node {
             } else {
                 String::new()
             };
-            let leading: Node = TextNode::new(if net.secured {
-                glyph::LOCK
-            } else {
-                glyph::WIFI
-            })
-            .size(config::FONT_SIZE)
-            .family(Family::Mono)
-            .color(if net.connected {
+            let ink = if net.connected {
                 tk.success
             } else {
                 tk.on_surface_variant
-            })
-            .into();
+            };
+            let leading: Node = if net.secured {
+                TextNode::new(glyph::LOCK)
+                    .size(config::FONT_SIZE)
+                    .family(Family::Mono)
+                    .color(ink)
+                    .into()
+            } else {
+                let fan = icons::network_mark(net.signal);
+                icons::inline(&app.fonts, fan, config::FONT_SIZE, ink)
+            };
             let title = crate::panels::elide(
                 Family::Sans,
                 &net.ssid,
@@ -211,16 +205,16 @@ pub fn build(app: &AppState, inner: u32) -> Node {
     } else {
         let head = Row::new()
             .gap(theme::SPACE_MD)
-            .child(
-                TextNode::new(glyph::BLUETOOTH)
-                    .size(config::FONT_SIZE)
-                    .family(Family::Mono)
-                    .color(if bt.powered {
-                        tk.on_surface
-                    } else {
-                        tk.on_surface_variant
-                    }),
-            )
+            .child(icons::inline(
+                &app.fonts,
+                app.marks.bluetooth(),
+                config::FONT_SIZE,
+                if bt.powered {
+                    tk.on_surface
+                } else {
+                    tk.on_surface_variant
+                },
+            ))
             .child(
                 TextNode::new(if bt.adapter.is_empty() {
                     "Bluetooth".to_string()
@@ -248,15 +242,17 @@ pub fn build(app: &AppState, inner: u32) -> Node {
                 col = col.child(hint("No paired devices"));
             }
             for (i, d) in bt.devices.iter().take(5).enumerate() {
-                let leading: Node = TextNode::new(glyph::BLUETOOTH)
-                    .size(config::FONT_SIZE)
-                    .family(Family::Mono)
-                    .color(if d.connected {
-                        tk.success
-                    } else {
-                        tk.on_surface_variant
-                    })
-                    .into();
+                let mark = Mark::bluetooth(if d.connected {
+                    Bt::Connected
+                } else {
+                    Bt::On
+                });
+                let ink = if d.connected {
+                    tk.success
+                } else {
+                    tk.on_surface_variant
+                };
+                let leading = icons::inline(&app.fonts, mark, config::FONT_SIZE, ink);
                 let title = crate::panels::elide(
                     Family::Sans,
                     &d.name,
